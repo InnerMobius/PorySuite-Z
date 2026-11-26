@@ -84,9 +84,14 @@ class StructureLoopTest(GuiProjectCase):
         self.assertEqual([n for n in after if dict(n)["tick"] < new_end], before)
 
     def test_create_then_remove_a_loop_and_undo(self):
-        label = "mus_castle_town"                   # plays once, no loop
+        label = "mus_castle_town"
         win = self.open_song(label)
         c = win._piano_roll.canvas
+        # The song may ship with a loop (it gained one 2026-11-25, on purpose);
+        # the scenario needs a loop-free baseline, so clear any shipped loop
+        # first instead of assuming the song's current state.
+        if c._loop_start is not None:
+            win._structure_panel._btn_remove.click()
         self.assertEqual((c._loop_start, c._loop_end), (None, None))
         win._structure_panel.loop_requested.emit(192, 96 * 40)   # what "Set Loop…" emits
         self.assertEqual((c._loop_start, c._loop_end), (192, 3840))

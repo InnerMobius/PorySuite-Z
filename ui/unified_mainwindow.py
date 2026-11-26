@@ -604,13 +604,19 @@ class UnifiedMainWindow(QMainWindow):
 
         tools_menu.addSeparator()
 
-        expand_rom_action = QAction("Expand ROM to 32 MB...", self)
-        expand_rom_action.setToolTip(
-            "Patch the Makefile to allow the ROM to grow up to 32 MB.\n"
-            "Needed when adding new voicegroups, samples, or other data\n"
-            "that pushes the ROM past the default 16 MB limit.")
-        expand_rom_action.triggered.connect(self._on_expand_rom)
-        tools_menu.addAction(expand_rom_action)
+        # ONE entry for every engine patch. Each of these used to have its own
+        # "Install X…" menu item, and the list only grew as features needed
+        # engine support — the menu was turning into a wall of setup buttons
+        # with the real tools buried among them. The window reads its list
+        # from `core.engine_patches` and explains each patch in place.
+        engine_patches_action = QAction("Engine Patches…", self)
+        engine_patches_action.setToolTip(
+            "Everything PorySuite patches into your game's source so its\n"
+            "features work — what each change is, whether it's installed,\n"
+            "and an undo where one is safe. Opening the window changes\n"
+            "nothing.")
+        engine_patches_action.triggered.connect(self._on_engine_patches)
+        tools_menu.addAction(engine_patches_action)
 
         cleanup_sound_action = QAction("Clean Up Sound Files...", self)
         cleanup_sound_action.setToolTip(
@@ -618,14 +624,6 @@ class UnifiedMainWindow(QMainWindow):
             "are no longer used but still compiled into every ROM build.")
         cleanup_sound_action.triggered.connect(self._on_cleanup_sound)
         tools_menu.addAction(cleanup_sound_action)
-
-        song_guard_action = QAction("Song Build Protection...", self)
-        song_guard_action.setToolTip(
-            "Optional. Makes builds check each song before replacing or deleting it —\n"
-            "also when you build from a command prompt (make, make clean) with\n"
-            "PorySuite closed. Explains what it changes and asks before installing.")
-        song_guard_action.triggered.connect(self._on_song_guard)
-        tools_menu.addAction(song_guard_action)
 
         vars_flags_action = QAction("Variables && Flags...", self)
         vars_flags_action.setToolTip(
@@ -642,15 +640,6 @@ class UnifiedMainWindow(QMainWindow):
             "Flags entries that point at a renamed/missing map.")
         heal_loc_action.triggered.connect(self._open_heal_locations)
         tools_menu.addAction(heal_loc_action)
-
-        deunown_action = QAction("Remove Unown Letter-Form System…", self)
-        deunown_action.setToolTip(
-            "Strip the Unown letter-form mechanism from this project's game\n"
-            "source, turning the mon that used it into a normal single-sprite\n"
-            "mon. For projects that don't want Unown-style forms. Does nothing\n"
-            "on a project that doesn't use the Unown system.")
-        deunown_action.triggered.connect(self._on_deunown)
-        tools_menu.addAction(deunown_action)
 
         fulldex_action = QAction("Export Full Dex Sheet…", self)
         fulldex_action.setToolTip(
@@ -673,25 +662,6 @@ class UnifiedMainWindow(QMainWindow):
             "before changing anything.")
         repair_action.triggered.connect(self._open_repair_dialog)
         tools_menu.addAction(repair_action)
-
-        sprite_swap_action = QAction("Install Sprite Swap Command…", self)
-        sprite_swap_action.setToolTip(
-            "Add a `setobjectgraphics` script command to this project, so a\n"
-            "script can change any event's sprite mid-scene — the player's\n"
-            "included. Vanilla pokefirered has no way to do this from a\n"
-            "script at all. Shows what it would change before writing.")
-        sprite_swap_action.triggered.connect(self._on_install_sprite_swap)
-        tools_menu.addAction(sprite_swap_action)
-
-        pose_action = QAction("Add Player Pose…", self)
-        pose_action.setToolTip(
-            "Register a new player sprite pose from a red/green pair of\n"
-            "sheets — a carry pose, an emotion, a get-item hold. The engine\n"
-            "picks the right one by gender on its own. Add New Sprite cannot\n"
-            "do this: it writes NPC graphics and knows nothing about the\n"
-            "player's avatar states.")
-        pose_action.triggered.connect(self._on_add_player_pose)
-        tools_menu.addAction(pose_action)
 
         tools_menu.addSeparator()
 
@@ -2485,320 +2455,28 @@ class UnifiedMainWindow(QMainWindow):
         QMessageBox.information(self, "Repair Map Script Damage",
                                 "\n".join(lines))
 
-    def _on_install_sprite_swap(self):
-        """Add the `setobjectgraphics` script command to the open project.
+    def _on_engine_patches(self):
+        """Tools → Engine Patches: every patch PorySuite applies, one window.
 
-        Engine work, so it says what it will touch and waits for a yes. The
-        patcher itself is idempotent and refuses rather than guessing, but the
-        user should still get a chance to commit their game repo first.
+        Replaced the per-patch "Install X…" menu items (sprite swap, expand
+        ROM, song build protection, de-unown). The window reads its list from
+        `core.engine_patches` and explains each change; opening it writes
+        nothing.
         """
         if not self.project_info:
-            QMessageBox.information(self, "Install Sprite Swap Command",
+            QMessageBox.information(self, "Engine Patches",
                                     "No project is open.")
             return
         root = self.project_info.get("dir", "")
         if not root:
-            QMessageBox.information(self, "Install Sprite Swap Command",
+            QMessageBox.information(self, "Engine Patches",
                                     "No project folder is set.")
             return
+        from ui.dialogs.engine_patches_dialog import EnginePatchesDialog
+        dlg = EnginePatchesDialog(root, parent=self, log=self.log_message,
+                                  on_project_changed=self._refresh_project)
+        dlg.exec()
 
-        from core.sprite_swap_patch import (
-            ensure_sprite_swap_support, is_installed, describe,
-            SpriteSwapPatchError)
-
-        if is_installed(root):
-            QMessageBox.information(
-                self, "Install Sprite Swap Command",
-                "This project already has the `setobjectgraphics` command.\n\n"
-                "It is in EVENTide's command list as \"Change Graphic\".")
-            return
-
-        try:
-            summary = describe(root)
-        except Exception as exc:
-            QMessageBox.critical(self, "Install Sprite Swap Command",
-                                 f"Could not read the project:\n{exc}")
-            return
-
-        ret = QMessageBox.question(
-            self, "Install Sprite Swap Command",
-            "<b>Back up or commit your game project first.</b><br><br>"
-            "This adds a new script command to the game's own source:"
-            "<ul>"
-            "<li><code>asm/macros/event.inc</code> — the command itself</li>"
-            "<li><code>src/scrcmd.c</code> — what it does</li>"
-            "<li><code>data/script_cmd_table.inc</code> — registers it</li>"
-            "</ul>"
-            f"{summary}<br><br>"
-            "Afterwards EVENTide's command list gains <b>Change Graphic</b>, "
-            "which can swap any event's sprite — including the player's, for "
-            "carry poses and emotions.<br><br>Go ahead?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if ret != QMessageBox.StandardButton.Yes:
-            self.log_message("Install Sprite Swap Command: cancelled.")
-            return
-
-        try:
-            result = ensure_sprite_swap_support(root)
-        except SpriteSwapPatchError as exc:
-            QMessageBox.warning(
-                self, "Install Sprite Swap Command",
-                f"Nothing was changed.\n\n{exc}")
-            return
-        except Exception as exc:
-            QMessageBox.critical(self, "Install Sprite Swap Command",
-                                 f"The install failed:\n{exc}")
-            return
-
-        self.log_message("Install Sprite Swap Command: " +
-                         result.splitlines()[0])
-        QMessageBox.information(self, "Install Sprite Swap Command", result)
-
-    def _on_add_player_pose(self):
-        """Register a player avatar pose from a red/green sprite pair.
-
-        Offers the pairs already sitting in the project's people/ folder that
-        are not registered yet — which is how the two hands-up sheets were
-        found in the first place: drawn, dropped in, and referenced by nothing.
-        """
-        if not self.project_info:
-            QMessageBox.information(self, "Add Player Pose", "No project is open.")
-            return
-        root = self.project_info.get("dir", "")
-        if not root:
-            QMessageBox.information(self, "Add Player Pose",
-                                    "No project folder is set.")
-            return
-
-        import os as _os
-        import re as _re
-        from PyQt6.QtWidgets import QInputDialog
-        from core.player_pose_patch import (
-            ensure_player_pose, describe, project_supports_poses,
-            PlayerPosePatchError)
-
-        if not project_supports_poses(root):
-            QMessageBox.information(
-                self, "Add Player Pose",
-                "This project doesn't use the player avatar-state table, so "
-                "there's nothing to add a pose to.")
-            return
-
-        # Find red_*/green_* pairs whose sheets exist but which nothing
-        # references yet.
-        pics = _os.path.join(root, "graphics", "object_events", "pics", "people")
-        try:
-            names = {f[:-4] for f in _os.listdir(pics) if f.endswith(".png")}
-        except OSError:
-            names = set()
-        try:
-            with open(_os.path.join(root, "src", "data", "object_events",
-                                    "object_event_graphics.h"),
-                      encoding="utf-8") as fh:
-                registered = fh.read()
-        except OSError:
-            registered = ""
-        pairs = sorted(
-            n[len("red_"):] for n in names
-            if n.startswith("red_") and f"green_{n[4:]}" in names
-            and f"{n}.4bpp" not in registered)
-
-        if not pairs:
-            QMessageBox.information(
-                self, "Add Player Pose",
-                "No unregistered red_*/green_* sprite pairs found in\n"
-                "graphics/object_events/pics/people.\n\n"
-                "Put both sheets there first, named red_<pose>.png and\n"
-                "green_<pose>.png, 16px wide with frames stacked vertically.")
-            return
-
-        pair, ok = QInputDialog.getItem(
-            self, "Add Player Pose",
-            "Which sprite pair? (unregistered red_*/green_* pairs)",
-            pairs, editable=False)
-        if not ok or not pair:
-            return
-
-        default_state = _re.sub(r"[^A-Za-z0-9]+", "_", pair).upper().strip("_")
-        state, ok = QInputDialog.getText(
-            self, "Add Player Pose",
-            "Name for this pose state (becomes PLAYER_AVATAR_GFX_…):",
-            text=default_state)
-        state = (state or "").strip().upper()
-        if not ok or not state:
-            return
-
-        try:
-            summary = describe(root, state, f"red_{pair}", f"green_{pair}")
-        except Exception as exc:
-            QMessageBox.critical(self, "Add Player Pose", str(exc))
-            return
-
-        ret = QMessageBox.question(
-            self, "Add Player Pose",
-            "<b>Back up or commit your game project first.</b><br><br>"
-            f"{summary}<br><br>"
-            "Registering the pose doesn't make anything use it — afterwards "
-            "you can reach it from a script with <b>Change Graphic</b>, or "
-            "point a cutscene at it.<br><br>Go ahead?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if ret != QMessageBox.StandardButton.Yes:
-            self.log_message("Add Player Pose: cancelled.")
-            return
-
-        try:
-            result = ensure_player_pose(root, state, f"red_{pair}",
-                                        f"green_{pair}")
-        except PlayerPosePatchError as exc:
-            QMessageBox.warning(self, "Add Player Pose",
-                                f"Nothing was changed.\n\n{exc}")
-            return
-        except Exception as exc:
-            QMessageBox.critical(self, "Add Player Pose",
-                                 f"The install failed:\n{exc}")
-            return
-
-        self.log_message("Add Player Pose: " + result.splitlines()[0])
-        QMessageBox.information(self, "Add Player Pose", result)
-        try:
-            from eventide.backend.constants_manager import ConstantsManager
-            ConstantsManager.load(root)
-            self._refresh_eventide_constants()
-        except Exception:
-            pass
-
-    def _on_deunown(self):
-        """Remove the Unown letter-form mechanism from the project's game source.
-
-        Gated on `has_unown_mechanism` (a project without it is never touched),
-        confirmed loudly (it's a one-way engine change), then applied and the
-        user is nudged to rebuild. Mirrors the other project-level tool actions.
-        """
-        if not self.project_info:
-            QMessageBox.information(self, 'Remove Unown System', 'No project is open.')
-            return
-        root = self.project_info.get('dir', '')
-        try:
-            from core.deunown_patch import (
-                has_unown_mechanism, apply_deunown, DeUnownError)
-        except Exception as e:
-            QMessageBox.critical(self, 'Remove Unown System',
-                                 f'Could not load the de-unown module:\n{e}')
-            return
-
-        if not has_unown_mechanism(root):
-            QMessageBox.information(
-                self, 'Nothing to remove',
-                "This project doesn't use the Unown letter-form system, so "
-                "there's nothing to remove.")
-            return
-
-        reply = QMessageBox.warning(
-            self, 'Remove Unown letter-form system?',
-            "This permanently removes the Unown letter-form mechanism from this "
-            "project's game source — the 27 letter-form slots, the "
-            "letter-from-personality machinery, and every engine special-case "
-            "that referenced them.\n\n"
-            "The mon that used the mechanism becomes a normal single-sprite mon. "
-            "The base Unown species and the numeric OLD_UNOWN slots are kept.\n\n"
-            "This edits the game engine and can't be undone from the app "
-            "(use Git to revert if needed). Proceed?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No)
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-
-        try:
-            res = apply_deunown(root)
-        except DeUnownError as e:
-            QMessageBox.critical(
-                self, 'De-unown failed',
-                "The Unown system was NOT changed — the tool hit source it "
-                "couldn't safely edit and stopped before writing anything, so "
-                "your project is untouched.\n\n"
-                f"Details:\n{e}")
-            return
-        except Exception as e:
-            QMessageBox.critical(self, 'De-unown failed',
-                                 f'An unexpected error occurred:\n{e}')
-            return
-
-        n = len(res.get('changed', [])) if isinstance(res, dict) else 0
-        QMessageBox.information(
-            self, 'Unown system removed',
-            f"Done — updated {n} source file(s). The mon that used the Unown "
-            "mechanism is now a normal single-sprite mon.\n\n"
-            "Build with Make (or Make Modern) to compile the change, then check "
-            "it in-game. If the build fails, use Git to revert.")
-        # The species set / engine changed — drop caches so the app re-reads.
-        try:
-            self._refresh_project()
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception("post-deunown refresh failed")
-
-    def _on_expand_rom(self):
-        """Patch the project's Makefile to allow 32 MB ROMs."""
-        if not self.project_info:
-            QMessageBox.information(self, 'Expand ROM', 'No project is open.')
-            return
-
-        project_dir = self.project_info.get('dir', '')
-        makefile_path = os.path.join(project_dir, 'Makefile')
-        if not os.path.isfile(makefile_path):
-            QMessageBox.warning(
-                self, 'Expand ROM',
-                f'Makefile not found at:\n{makefile_path}')
-            return
-
-        # Read the Makefile
-        with open(makefile_path, 'r', encoding='utf-8') as f:
-            content = f.read()
-
-        # Check current state
-        PAD_16MB = '--pad-to 0x9000000'
-        PAD_32MB = '--pad-to 0xA000000'
-
-        if PAD_32MB in content:
-            QMessageBox.information(
-                self, 'Expand ROM',
-                'This project is already set to 32 MB.\n\n'
-                'The Makefile already uses --pad-to 0xA000000.')
-            return
-
-        if PAD_16MB not in content:
-            QMessageBox.warning(
-                self, 'Expand ROM',
-                'Could not find the expected --pad-to line in the Makefile.\n\n'
-                f'Expected: {PAD_16MB}\n\n'
-                'The Makefile may have been modified manually.')
-            return
-
-        reply = QMessageBox.question(
-            self, 'Expand ROM to 32 MB?',
-            'This will change the Makefile so the compiled ROM is padded\n'
-            'to 32 MB instead of 16 MB.\n\n'
-            'This is needed when adding new voicegroups, samples, or\n'
-            'other data that pushes the ROM past 16 MB.\n\n'
-            'The change is a single line in the Makefile:\n'
-            f'  {PAD_16MB}  →  {PAD_32MB}\n\n'
-            'Continue?',
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        if reply != QMessageBox.StandardButton.Yes:
-            return
-
-        # Apply the patch
-        new_content = content.replace(PAD_16MB, PAD_32MB, 1)
-        with open(makefile_path, 'w', encoding='utf-8', newline='\n') as f:
-            f.write(new_content)
-
-        self.log_message("[ROM] Makefile patched: ROM padded to 32 MB")
-        QMessageBox.information(
-            self, 'ROM Expanded',
-            'Done! The Makefile now pads the ROM to 32 MB.\n\n'
-            'Rebuild with Make Modern to create the larger ROM.')
 
     def _open_heal_locations(self):
         """Tools → Heal Locations: edit respawn points + coordinates."""
@@ -2951,13 +2629,6 @@ class UnifiedMainWindow(QMainWindow):
             except Exception:
                 pass
 
-    def _on_song_guard(self):
-        """Tools → Song Build Protection: install or remove the opt-in guard."""
-        if not self.project_info:
-            QMessageBox.warning(self, "No Project", "Open a project first.")
-            return
-        from ui.dialogs.song_guard_dialog import open_song_guard_dialog
-        open_song_guard_dialog(self, self.project_info.get("dir", ""))
 
     def _on_cleanup_sound(self):
         """Open the Sound Cleanup dialog to find and delete orphaned audio data."""

@@ -297,3 +297,108 @@ def ensure_sprite_swap_support(project_root: str) -> str:
     return (f"Installed `{COMMAND_NAME}`:\n  • "
             + "\n  • ".join(done)
             + "\n\nRebuild the game for the new command to take effect.")
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Remove
+# ─────────────────────────────────────────────────────────────────────────────
+
+def _scripts_still_using(project_root: str) -> str | None:
+    """The first script file that still calls the command, or None.
+
+    Removing the command while a script uses it turns into an assembler error
+    at the next build, so removal refuses until the scripts are cleaned up.
+    """
+    data_dir = os.path.join(project_root, "data")
+    pattern = re.compile(rf"^\s*{COMMAND_NAME}\b", re.M)
+    for dirpath, _dirnames, filenames in os.walk(data_dir):
+        for fname in filenames:
+            if not fname.endswith((".inc", ".s")):
+                continue
+            path = os.path.join(dirpath, fname)
+            if os.path.abspath(path) == os.path.abspath(
+                    os.path.join(project_root, _MACROS_REL)):
+                continue   # the macro definition itself is not a use
+            try:
+                if pattern.search(_read(path)):
+                    return os.path.relpath(path, project_root)
+            except OSError:
+                continue
+    return None
+
+
+def remove_sprite_swap_support(project_root: str) -> str:
+    """Delete the three sentinel-fenced edits. Refuses on anything else.
+
+    Only blocks this module wrote (recognized by their sentinels) are removed;
+    a project that defined its own command is left alone.
+    """
+    if not is_installed(project_root):
+        return f"`{COMMAND_NAME}` is not installed — nothing to do."
+
+    used_in = _scripts_still_using(project_root)
+    if used_in:
+        raise SpriteSwapPatchError(
+            f"A script still uses `{COMMAND_NAME}` ({used_in}), so removing "
+            f"the command would break the next build. Remove those script "
+            f"lines first. Nothing was changed.")
+
+    macros_path = os.path.join(project_root, _MACROS_REL)
+    scrcmd_path = os.path.join(project_root, _SCRCMD_REL)
+    table_path = os.path.join(project_root, _TABLE_REL)
+
+    # Validate ALL three shapes before writing anything, so a refusal can
+    # honestly say nothing was changed — a half-removed command would both
+    # fail to build and read as "not installed" to a retry.
+    macros = _read(macros_path)
+    m = re.search(
+        rf"\n?\t@ {re.escape(_MACRO_SENTINEL)}\n(?:\t@[^\n]*\n)*"
+        rf"\t\.macro {COMMAND_NAME}\b.*?\n\t\.endm\n",
+        macros, re.S)
+    if not m:
+        raise SpriteSwapPatchError(
+            "The macro block is not in the shape this patch wrote. Nothing "
+            "was changed — remove it by hand.")
+
+    scrcmd = _read(scrcmd_path)
+    h = re.search(
+        rf"\n?// {re.escape(_HANDLER_SENTINEL)}\n(?://[^\n]*\n)*"
+        rf"bool8 ScrCmd_{COMMAND_NAME}\(struct ScriptContext \*\s*ctx\)\s*\n\{{.*?\n\}}\n?",
+        scrcmd, re.S)
+    if not h:
+        raise SpriteSwapPatchError(
+            "The scrcmd.c handler is not in the shape this patch wrote. "
+            "Nothing was changed — remove it by hand.")
+
+    table = _read(table_path)
+    rows = [ln for ln in table.splitlines(keepends=True)
+            if _TABLE_SENTINEL in ln]
+    if len(rows) != 1:
+        raise SpriteSwapPatchError(
+            f"Expected exactly one sentinel table row, found {len(rows)}. "
+            f"Nothing was changed — fix the table by hand.")
+    body = table.split(_TABLE_END_ANCHOR, 1)[0]
+    last = re.findall(r"^\s*\.4byte\s+ScrCmd_\w+", body, re.M)[-1]
+    if COMMAND_NAME not in last:
+        raise SpriteSwapPatchError(
+            f"`{COMMAND_NAME}` is no longer the last opcode in the table — "
+            f"commands added after it would be renumbered by removing it. "
+            f"Nothing was changed — resolve the table by hand.")
+
+    # All three recognized — now write. The row sits at the end of the
+    # table, so deleting it cannot renumber any other opcode. Install wrote
+    # the row plus one blank line before the end anchor; take both back out
+    # when that exact shape is still there, so the file round-trips.
+    _write(macros_path, macros.replace(m.group(0), "\n", 1))
+    _write(scrcmd_path, scrcmd.replace(h.group(0), "\n", 1))
+    row_and_blank = rows[0] + "\n"
+    if row_and_blank + _TABLE_END_ANCHOR in table:
+        _write(table_path, table.replace(row_and_blank, "", 1))
+    else:
+        _write(table_path, table.replace(rows[0], "", 1))
+
+    return (f"Removed `{COMMAND_NAME}`:\n"
+            f"  • removed the macro\n"
+            f"  • removed the handler from scrcmd.c\n"
+            f"  • removed the table entry\n\n"
+            f"Rebuild the game for the change to take effect.")

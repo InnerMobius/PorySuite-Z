@@ -40,6 +40,38 @@ from PyQt6.QtWidgets import (
     QMenu, QStackedWidget,
 )
 
+
+# ---------------------------------------------------------------------------
+# File logger — writes to porysuite/eventide.log
+#
+# The Log panel inside the window is not a usable place to report a diagnostic:
+# the person who hits a bug is not necessarily looking at it, and cannot be
+# asked to find it. A file can be opened afterwards, and sent. Same shape as
+# the Sound Editor's logger, including the reasons for them: appended rather
+# than overwritten, because importing this module (the test suite, a second
+# window) would otherwise wipe the running app's log, and capped at 2 MB with
+# one previous file kept.
+# ---------------------------------------------------------------------------
+
+_log = logging.getLogger("EVENTide.EventEditor")
+_log.setLevel(logging.DEBUG)
+_log_path = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "eventide.log")
+try:
+    from logging.handlers import RotatingFileHandler as _RFH
+    if not any(getattr(h, 'baseFilename', None) == _log_path
+               for h in _log.handlers):
+        _efh = _RFH(_log_path, mode="a", maxBytes=2_000_000, backupCount=1,
+                    encoding="utf-8")
+        _efh.setFormatter(
+            logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))
+        _log.addHandler(_efh)
+except Exception:
+    # A log file that cannot be opened (read-only folder, no permission) must
+    # not stop the editor from running.
+    pass
+
 from eventide.backend.constants_manager import ConstantsManager
 from eventide.backend import var_flag_manager
 from eventide.ui.widgets import (ConstantPicker, MapPicker, SpritePreview,
@@ -105,6 +137,20 @@ def _strip_sentinel_blocks(path) -> bool:
         except OSError:
             return False
     return changed
+
+
+def _find_sentinel_blocks(path) -> list[str]:
+    """Detection-only twin of ``_strip_sentinel_blocks``: the sentinel label
+    names (without ``::``) found in the file, in order, without writing."""
+    try:
+        text = path.read_text(encoding='utf-8')
+    except OSError:
+        return []
+    found: list[str] = []
+    for line in text.splitlines():
+        if _SENTINEL_BLOCK_LABEL_RE.match(line):
+            found.append(line.strip().rstrip(':'))
+    return found
 
 
 def _strip_label_blocks(path, labels) -> int:
@@ -241,6 +287,10 @@ _CURRENT_PAGES: list[dict] = []    # Current object's pages — for setflag→pa
 # one button would be worse than a single module-level hook, which is the same
 # shape as _CURRENT_PAGES and _DIALOG_CONTEXT above.
 _FIND_UNUSED_FLAG_CB = None
+# Same shape for variables: Callable[[], str] returning a free lasting
+# variable or '' (the tab's _claim_free_variable, registered beside the flag
+# hook). One rule for every place that hands out variables.
+_FIND_UNUSED_VAR_CB = None
 
 # ── Display name resolution ─────────────────────────────────────────────────
 # Populated by EventEditorTab.set_display_names() when the unified window
@@ -919,7 +969,7 @@ _COMMAND_HELP: dict[str, str] = {
     'playbgm': 'Changes the background music.',
     'fadeoutbgm': 'Fades the background music out to silence.',
     'fadeinbgm': 'Fades the background music back in.',
-    'savebgm': 'Makes this song play instead of the map’s own music, here and on every map after, until it is cleared. Needs a song; save MUS_DUMMY to clear it.',
+    'savebgm': 'Overrides the map’s music: the song plays instead of the map’s own for the rest of the visit and comes back after battles, until it is cleared (MUS_DUMMY clears it; so does leaving the map). In stock pokefirered the song is not started at this line — install the Music Override patch (Tools > Engine Patches) to make it start here, or use Play Music. Needs a song.',
     'fadedefaultbgm': 'Fades back to the music the map normally plays.',
     'playmoncry': 'Plays a creature’s cry.',
 
@@ -2045,7 +2095,12 @@ class _CheckFlagWidget(_CommandWidget):
 
 
 class _SetVarWidget(_CommandWidget):
-    """Set Variable — var picker + value."""
+    """Set Variable — var picker + value, plus a shortcut to a spare variable.
+
+    The same shortcut Set Flag has had: picking a variable by hand means
+    scrolling a list of thousands and hoping the one chosen is not already
+    doing a job somewhere else in the project.
+    """
     def __init__(self, var='', value='0', parent=None):
         super().__init__(parent)
         layout = QHBoxLayout(self)
@@ -2056,10 +2111,36 @@ class _SetVarWidget(_CommandWidget):
         if var:
             self.picker.set_constant(var)
         layout.addWidget(self.picker, 1)
+
+        self._btn_find = QPushButton('Find unused')
+        self._btn_find.setMaximumWidth(92)
+        self._btn_find.setToolTip(_tt(
+            'Pick a lasting variable nothing else in the project uses.\n'
+            'Saves scrolling the list and hoping.'))
+        self._btn_find.clicked.connect(self._on_find_unused)
+        layout.addWidget(self._btn_find)
+        # No tab to ask when the editor has not registered its hook (tests,
+        # or a widget built before a project is open) — hide rather than
+        # offer a button that cannot do anything.
+        self._btn_find.setVisible(_FIND_UNUSED_VAR_CB is not None)
+
         layout.addWidget(QLabel('Value:'))
         self.value_combo = _make_value_combo(value)
         self.value_combo.setToolTip(_tt('The value to store in the variable (0–65535)'))
         layout.addWidget(self.value_combo)
+
+    def _on_find_unused(self):
+        if _FIND_UNUSED_VAR_CB is None:
+            return
+        found = _FIND_UNUSED_VAR_CB()
+        if not found:
+            QMessageBox.information(
+                self, 'Find Unused Variable',
+                'No free variable could be found in this project.\n\n'
+                'Use Variables & Flags to review which ones could be '
+                'reclaimed.')
+            return
+        self.picker.set_constant(found)
 
     def to_tuple(self):
         return ('setvar', f'{self.picker.selected_constant()}, {self.value_combo.selected_value()}')
@@ -4585,11 +4666,14 @@ class _PlayBGMWidget(_CommandWidget):
             Overworld_SetSavedMusic(songId);
         PlayNewMapMusic(songId);
 
-    and the saved song then overrides EVERY map's own music on each map load
-    (`overworld.c:1104`) until something clears it. Ticking a box labelled
-    "Loop" — a reasonable thing to want during a cutscene — therefore made the
-    cutscene's music follow the player around for the rest of the game, and
-    "Back to Map Music" does not undo it.
+    The saved song replaces this map's own music whenever the game restarts
+    the map's music during this visit (`Overworld_PlaySpecialMapMusic`, e.g.
+    returning from a script battle), so it comes back instead of the map's
+    song (in a stock engine even after "Back to Map Music"; a project may
+    refactor ScrCmd_fadedefaultbgm to clear it). It does NOT follow the player to
+    other maps: every map load clears it (`LoadMapFromWarp` and
+    `LoadMapFromCameraTransition` both call `Overworld_ClearSavedMusic`).
+    An earlier label, "Keep playing on other maps", claimed the opposite.
 
     It also defaulted to ticked. The game's own scripts pass 0 forty-nine times
     and 1 three times, so the default was backwards as well as mislabelled.
@@ -4604,13 +4688,15 @@ class _PlayBGMWidget(_CommandWidget):
         if music:
             self.picker.set_constant(music)
         layout.addWidget(self.picker, 1)
-        self.persist_check = QCheckBox('Keep playing on other maps')
+        self.persist_check = QCheckBox('Keep after battles on this map')
         self.persist_check.setToolTip(_tt(
             'Normally OFF. Music loops by itself — this does not control that.\n'
-            'Ticked, this song replaces the music of every map the player goes '
-            'to from here, until something clears it, which is rarely what a '
-            'cutscene wants.\nTo go back to normal afterwards, leave this off '
-            'and finish with "Back to Map Music".'))
+            'Ticked, this song also becomes this map’s music for the rest of '
+            'the visit: when the game puts the map’s music back (after a '
+            'battle the script starts, for example) this song plays instead '
+            'of the map’s own.\n'
+            'Leaving the map forgets it.\nFor a cutscene, leave this off and '
+            'finish with "Back to Map Music".'))
         self.persist_check.setChecked(persist)
         layout.addWidget(self.persist_check)
 
@@ -6022,23 +6108,44 @@ class _HealPlayerTeamWidget(_CommandWidget):
 
 
 class _SaveBgmWidget(_CommandWidget):
-    """savebgm — a persistent override of every map's music. Requires a song."""
+    """savebgm — Override Map Music. Requires a song.
+
+    In stock pokefirered, `ScrCmd_savebgm` only stores the song
+    (`Overworld_SetSavedMusic`); the one reader,
+    `Overworld_PlaySpecialMapMusic`, runs when the game (re)starts the map's
+    music (arrival, returning from a script battle), and every map load
+    clears it first — so the line itself is silent, and the override lasts
+    one visit at most. The Music Override engine patch (Tools → Engine
+    Patches, `core/music_override_patch.py`) refactors `ScrCmd_savebgm` /
+    `ScrCmd_fadedefaultbgm` so the song also starts at this line and "Back
+    to Map Music" ends the override. The wording below stays true either
+    way by stating plainly what a stock engine does and naming the patch.
+    """
     def __init__(self, song='', parent=None):
         super().__init__(parent)
-        layout = QHBoxLayout(self)
+        layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 2, 4, 2)
-        layout.addWidget(QLabel('Override map music with:'))
+        row = QHBoxLayout()
+        row.addWidget(QLabel('Song to override the map’s music:'))
         self.picker = ConstantPicker(ConstantsManager.MUSIC, prefix='MUS_')
         self.picker.setToolTip(_tt(
-            'This song plays INSTEAD of the map’s own music, on this map '
-            'and every map after it, until something clears it (choose '
-            'MUS_DUMMY to clear).\n'
-            'It is not what "Back to Map Music" fades to — that reads the '
-            'map’s own setting and ignores this.\n'
+            'This song plays INSTEAD of the map’s own music for the rest of '
+            'the visit and comes back after battles, until something clears '
+            'it (MUS_DUMMY clears it; so does leaving the map).\n'
+            'Stock pokefirered does not start the song at this line — '
+            'install the Music Override patch (Tools > Engine Patches), or '
+            'use Play Music.\n'
             'A song is required.'))
         if song:
             self.picker.set_constant(song)
-        layout.addWidget(self.picker, 1)
+        row.addWidget(self.picker, 1)
+        layout.addLayout(row)
+        note = QLabel('In stock pokefirered this line does not start the '
+                      'song — install the Music Override patch (Tools > '
+                      'Engine Patches), or add Play Music.')
+        note.setStyleSheet('color:#ffb74d;font-size:10px;')
+        note.setWordWrap(True)
+        layout.addWidget(note)
 
     def to_tuple(self):
         return ('savebgm', self.picker.selected_constant())
@@ -6048,12 +6155,12 @@ class _SaveBgmWidget(_CommandWidget):
         # no song, so an empty picker has to be caught here.
         if not self.picker.selected_constant().strip():
             return ('Override Map Music needs a song.\n\n'
-                    'This command does not stash whatever is playing. It names '
-                    'a song that then plays instead of the map’s own music, '
-                    'on this map and every map after it, until something '
-                    'clears it — choosing MUS_DUMMY clears it.\n\n'
-                    'To go back to normal after a cutscene, you want '
-                    '"Back to Map Music" instead.')
+                    'It names the song that overrides the map’s music for '
+                    'the rest of the visit (MUS_DUMMY clears it). In stock '
+                    'pokefirered it does not start the song by itself — '
+                    'install the Music Override patch (Tools > Engine '
+                    'Patches) or use "Play Music" — and "Back to Map Music" '
+                    'fades back to the map’s own song.')
         return None
 
     def friendly_name(self):
@@ -6177,7 +6284,7 @@ class _SetObjectGraphicsWidget(_CommandWidget):
     """Change Graphic — swap any event's overworld sprite mid-script.
 
     Needs the `setobjectgraphics` command, which vanilla pokefirered does not
-    have. Tools → Install Sprite Swap Command adds it. The widget does not
+    have. The Sprite Swap patch (Tools → Engine Patches) adds it. The widget does not
     check for that: a project may legitimately have added the command another
     way, and refusing to show the editor for a command the user can see in
     their own script would be worse than letting them edit it.
@@ -7316,10 +7423,15 @@ _CMD_TOOLTIPS: dict[str, str] = {
     'setobjectmovementtype': 'Change an NPC\'s movement behavior\n(e.g. from standing still to walking a route)',
     'setobjectgraphics': 'Swap any event\'s sprite mid-script — the player too.\n'
                          'Use it for carry poses, emotions, a door opening.\n'
-                         'Needs Tools > Install Sprite Swap Command once per project.',
+                         'Needs the Sprite Swap patch (Tools > Engine Patches) once per project.',
     'getplayerxy': 'Store the player\'s X and Y position into two variables',
     'random': 'Generate a random number from 0 to (max-1)\nResult stored in VAR_RESULT',
-    'savebgm': 'Override every map’s music with a chosen song until cleared',
+    'savebgm': 'Override the map’s music: the song plays instead of the map’s\n'
+               'own for the rest of the visit and comes back after battles\n'
+               '(MUS_DUMMY or leaving the map clears it).\n'
+               'Stock pokefirered does not start the song at this line —\n'
+               'install the Music Override patch (Tools > Engine Patches),\n'
+               'or use Play Music.',
     'fadedefaultbgm': 'Fade back to the music this map normally plays',
     'healplayerteam': 'Fully heal the player\'s entire party\n(HP, PP, status — like visiting a healing center)',
     'buffernumberstring': 'Store a number as text in a buffer\nUse {STR_VAR_1}, {STR_VAR_2}, or {STR_VAR_3} in messages',
@@ -7970,6 +8082,96 @@ class _AddMapScriptDialog(QDialog):
         return self._var.selected_constant().strip(), int(self._value.value())
 
 
+class _ContentWidthScrollArea(QScrollArea):
+    """A vertical-only scroll area that can never be squished narrower than
+    its content's minimum width.
+
+    QScrollArea's own minimumSizeHint ignores its widget even when the
+    horizontal scrollbar is AlwaysOff (measured: 68px for a form whose rows
+    need 620px), so a splitter is free to shrink the pane and silently clip
+    the right edge of every row — there is no scrollbar to reveal what was
+    cut off. Reporting the content's minimum width (plus frame and the
+    vertical scrollbar) as our own makes the splitter honour it, both for the
+    initial layout and when the user drags the handle. The hint is re-queried
+    whenever the content relayouts, so rows that appear later (condition
+    pages, state appearance) widen the floor with them.
+    """
+
+    def setWidget(self, widget: QWidget) -> None:  # noqa: N802 (Qt API)
+        super().setWidget(widget)
+        if widget is not None:
+            widget.installEventFilter(self)
+
+    def eventFilter(self, obj, ev):  # noqa: N802 (Qt API)
+        if obj is self.widget() and ev.type() == QEvent.Type.LayoutRequest:
+            self.updateGeometry()
+        return super().eventFilter(obj, ev)
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 (Qt API)
+        hint = super().minimumSizeHint()
+        inner = self.widget()
+        if inner is not None:
+            needed = inner.minimumSizeHint().width() + 2 * self.frameWidth()
+            bar = self.verticalScrollBar()
+            if bar is not None:
+                needed += bar.sizeHint().width()
+            hint.setWidth(max(hint.width(), needed))
+        return hint
+
+
+class _NewTriggerDialog(QDialog):
+    """Create a walking trigger: where it sits, and how often it runs.
+
+    Deliberately small — the full condition controls (the "Fires while" row,
+    Run once, Find unused) live in the editor itself and apply to the new
+    trigger the moment it is created. This asks only what cannot be defaulted:
+    the tile.
+    """
+    def __init__(self, parent=None, *, x=0, y=0, elevation=3):
+        super().__init__(parent)
+        self.setWindowTitle('New Walking Trigger')
+        form = QFormLayout(self)
+        self.x_spin = QSpinBox()
+        self.x_spin.setRange(0, 999)
+        self.x_spin.setValue(int(x))
+        self.x_spin.setToolTip(_tt(
+            'Tile column, counted from the map’s left edge — the same '
+            'X Porymap shows'))
+        self.y_spin = QSpinBox()
+        self.y_spin.setRange(0, 999)
+        self.y_spin.setValue(int(y))
+        self.y_spin.setToolTip(_tt(
+            'Tile row, counted from the map’s top edge — the same '
+            'Y Porymap shows'))
+        pos_row = QHBoxLayout()
+        pos_row.addWidget(QLabel('X:'))
+        pos_row.addWidget(self.x_spin)
+        pos_row.addWidget(QLabel('Y:'))
+        pos_row.addWidget(self.y_spin)
+        pos_row.addStretch()
+        form.addRow('Tile:', pos_row)
+        self.elev_spin = QSpinBox()
+        self.elev_spin.setRange(0, 15)
+        self.elev_spin.setValue(int(elevation))
+        self.elev_spin.setToolTip(_tt(
+            'Height layer the player must be on — 3 is the ordinary ground '
+            'level and almost always right'))
+        form.addRow('Elevation:', self.elev_spin)
+        self.run_once = QCheckBox('Run once, then never again')
+        self.run_once.setToolTip(_tt(
+            'Claims a free saved variable so the trigger stays done forever\n'
+            '(even after saving and reloading the game). Leave unchecked\n'
+            'for a trigger that fires every time the player steps on the\n'
+            'tile. Either way you can change it later in the editor.'))
+        form.addRow('', self.run_once)
+        bb = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok |
+            QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+
+
 # ═════════════════════════════════════════════════════════════════════════════
 # Main Event Editor Tab
 # ═════════════════════════════════════════════════════════════════════════════
@@ -8026,19 +8228,83 @@ class EventEditorTab(QWidget):
         self._script_index = None  # Built in load_project()
         # Let command widgets inside modal dialogs reach the project's flag
         # search without every widget needing a pointer back here.
-        global _FIND_UNUSED_FLAG_CB
+        global _FIND_UNUSED_FLAG_CB, _FIND_UNUSED_VAR_CB
         _FIND_UNUSED_FLAG_CB = self._find_unused_flags
+        _FIND_UNUSED_VAR_CB = self._claim_free_variable
         self._build_ui()
 
     def _mark_dirty(self):
         """Mark the project as having unsaved changes."""
         if not self._loading:
+            self._touch_current_labels()
+            self._log_first_dirty()
             # Commit the active page's live command edits back into both
             # the per-event page dict AND _all_scripts[label] so other
             # tabs (e.g. Trainers → Dialogue) can see in-RAM script edits
             # without needing the user to save first.
             self._sync_live_script_state()
             self.data_changed.emit()
+
+    def _touch_current_labels(self) -> None:
+        """Record which script labels the current edit may have changed.
+
+        The save path only re-renders labels the user touched (or whose
+        commands actually differ from the load-time baseline); everything
+        else keeps its exact bytes on disk. Touching is deliberately
+        coarse — the whole displayed object's labels — because the equality
+        check against the baseline filters out the ones that did not really
+        change.
+        """
+        if not hasattr(self, '_touched_labels'):
+            self._touched_labels = set()
+        if not (0 <= getattr(self, '_current_obj_idx', -1)
+                < len(self._objects or [])):
+            return
+        obj = self._objects[self._current_obj_idx]
+        script = str(obj.get('script') or '')
+        if script and not _is_no_script(script):
+            self._touched_labels.add(script)
+        for page in obj.get('_pages', []) or []:
+            lbl = str(page.get('_label') or '')
+            if lbl and not _is_no_script(lbl):
+                self._touched_labels.add(lbl)
+            for sub in page.get('_sub_labels', []) or []:
+                if sub and not _is_no_script(str(sub)):
+                    self._touched_labels.add(str(sub))
+
+    def _log_first_dirty(self) -> None:
+        """Record WHERE the first unsaved change came from, and on which map.
+
+        A map that is only being looked at must never come up dirty, and when
+        one does the question is always the same: what marked it? Without this
+        the only answer is a debugger, which rules out the people who hit it.
+
+        It goes to `porysuite/eventide.log`, not only to the window's Log
+        panel: the panel is no use to someone who is not already looking at
+        it, while a file can be opened after the fact and sent on.
+
+        Only the clean -> dirty transition is logged, so this is one line per
+        editing session, not one per keystroke, and it records code positions
+        and the map's name — never the project's own content. It can never
+        raise: a diagnostic must not be able to break an edit.
+        """
+        try:
+            if self._mw.isWindowModified():
+                return
+            import traceback
+            chain = [f for f in traceback.extract_stack()[:-2]
+                     if f.name not in ('_mark_dirty', '_log_first_dirty')]
+            where = ' < '.join(
+                f'{f.name}:{f.lineno}' for f in reversed(chain[-3:]))
+            mapname = self._map_dir.name if self._map_dir else 'no map'
+            line = f'FIRST UNSAVED CHANGE on {mapname} — {where}'
+            try:
+                _log.info(line)
+            except Exception:
+                pass
+            self._mw.log_message(f'Event Editor: {line}')
+        except Exception:
+            pass
 
     def _sync_live_script_state(self) -> None:
         """Push live script edits into _all_scripts so cross-tab readers
@@ -8343,6 +8609,23 @@ class EventEditorTab(QWidget):
             'strings (including {COLOR}/{SHADOW} blocks you want to remove).\n'
             'Save applies your edits; Cancel discards them.'))
         self._btn_edit_raw.clicked.connect(self._on_edit_raw_code)
+        self._btn_new_event = QPushButton('New Event ▾')
+        self._btn_new_event.setToolTip(_tt(
+            'Create a new event on this map — no Porymap needed.\n'
+            'A walking trigger runs its script when the player steps on\n'
+            'a tile you choose.'))
+        self._btn_new_event.clicked.connect(self._on_new_event_menu)
+        self._btn_dup_event = QPushButton('Duplicate Event')
+        self._btn_dup_event.setToolTip(_tt(
+            'Make a copy of this whole event — its map entry AND its\n'
+            'script, under a new name of its own. The copy starts on the\n'
+            'same tile; move it or change when it fires afterwards.\n'
+            '(The Duplicate button below copies one command, not the '
+            'event.)'))
+        self._btn_dup_event.clicked.connect(self._on_duplicate_event)
+        page_ctrl.addWidget(self._btn_new_event)
+        page_ctrl.addWidget(self._btn_dup_event)
+        page_ctrl.addWidget(self._divider_line())
         page_ctrl.addWidget(btn_add)
         page_ctrl.addWidget(btn_rename)
         page_ctrl.addWidget(btn_del)
@@ -8366,6 +8649,28 @@ class EventEditorTab(QWidget):
         self.btn_save.clicked.connect(self._on_save)
         page_ctrl.addWidget(self.btn_save)
         root.addLayout(page_ctrl)
+
+        # ── Map-file repair banner ───────────────────────────────────────
+        # Shown when this map's files carry known damage an older version
+        # left behind (a NULL:: stub block, a text block duplicated between
+        # scripts.inc and text.inc). Saving NEVER fixes these silently —
+        # the user reads what is wrong here and chooses Repair themselves.
+        self.repair_banner = QWidget()
+        _rb = QHBoxLayout(self.repair_banner)
+        _rb.setContentsMargins(4, 2, 4, 2)
+        self.repair_lbl = QLabel('')
+        self.repair_lbl.setWordWrap(True)
+        self.repair_lbl.setStyleSheet('color:#ffb74d;font-size:11px;')
+        _rb.addWidget(self.repair_lbl, 1)
+        self._btn_repair = QPushButton('Repair…')
+        self._btn_repair.setToolTip(_tt(
+            'Remove the damaged blocks listed in this notice.\n'
+            'Nothing else in the files is touched, and nothing happens\n'
+            'until you confirm.'))
+        self._btn_repair.clicked.connect(self._on_repair_script_issues)
+        _rb.addWidget(self._btn_repair)
+        self.repair_banner.hide()
+        root.addWidget(self.repair_banner)
 
         # ── Page tabs (script labels as RMXP event pages) ────────────────
         self.page_tabs = QTabWidget()
@@ -8677,6 +8982,18 @@ class EventEditorTab(QWidget):
         self.trigger_val_combo.setToolTip(_tt(
             'The trigger fires only while the variable holds this value.'))
         trig_lay.addWidget(self.trigger_val_combo)
+        # The flag side has this shortcut in three places (top bar, Hide when
+        # flag, Set Flag); the variable a trigger fires on had none, so
+        # picking one meant scrolling thousands of names and hoping.
+        self._btn_find_trigger_var = QPushButton('Find unused')
+        self._btn_find_trigger_var.setMaximumWidth(92)
+        self._btn_find_trigger_var.setToolTip(_tt(
+            'Pick a lasting variable nothing else in the project uses.\n'
+            'Same rule as Run once: never VAR_TEMP_*, plain numbered slots '
+            'preferred over named ones.'))
+        self._btn_find_trigger_var.clicked.connect(
+            self._on_find_unused_trigger_var)
+        trig_lay.addWidget(self._btn_find_trigger_var)
         pf.addRow('Fires while:', self.trigger_row)
         self.trigger_row_label = pf.labelForField(self.trigger_row)
 
@@ -8817,18 +9134,34 @@ class EventEditorTab(QWidget):
         self._xref_label.hide()
         ll.addWidget(self._xref_label)
 
+        # Shown for an event whose script EVENTide cannot re-render exactly
+        # as written (an unusual hand-written shape). While untouched it is
+        # preserved byte-for-byte; this says, BEFORE the user edits, that an
+        # edit will rewrite the script's structure.
+        self.fragile_warn_lbl = QLabel('')
+        self.fragile_warn_lbl.setStyleSheet(
+            'color:#ffb74d;font-size:11px;padding:2px 4px;')
+        self.fragile_warn_lbl.setWordWrap(True)
+        self.fragile_warn_lbl.hide()
+        ll.addWidget(self.fragile_warn_lbl)
+
         ll.addStretch()
         # Wrap the properties column in a scroll area so it NEVER squishes its
         # contents (Conditions + State Appearance + Event Properties can exceed
         # the window height on a condition page — without this the Event
         # Properties form rows compress until they overlap and become unusable).
-        left_scroll = QScrollArea()
+        left_scroll = _ContentWidthScrollArea()
+        left_scroll.setObjectName('event_left_scroll')
         left_scroll.setWidgetResizable(True)
         left_scroll.setFrameShape(QFrame.Shape.NoFrame)
         left_scroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         left_scroll.setWidget(left)
-        left_scroll.setMinimumWidth(360)
+        # No setMinimumWidth here: an explicit minimum OVERRIDES the
+        # content-tracking minimumSizeHint above, which is exactly how the
+        # panel got squished to a fixed 360px while its rows needed more
+        # (2026-11-25 regression; the same panel squished vertically in July
+        # 2026, which the scroll area itself fixed).
         splitter.addWidget(left_scroll)
 
         # ── Right: RMXP-style command list (primary area) ────────────────
@@ -9008,6 +9341,33 @@ class EventEditorTab(QWidget):
         splitter.addWidget(self._right_stack)
         splitter.setStretchFactor(0, 1)
         splitter.setStretchFactor(1, 2)
+
+        # The mouse wheel must never change a value. CLAUDE.md states this for
+        # every spin box and dropdown in the project, and this tab was the one
+        # place that imported the guard and then only used it on the command
+        # dialog — the Event Properties panel itself was bare.
+        #
+        # What that cost (2026-11-25): the user scrolls this panel with a
+        # two-finger gesture over Chrome Remote Desktop. The cursor passing
+        # across the X box silently stepped the NPC's position and marked the
+        # map dirty, so every map came up with unsaved changes it had never
+        # been given. The reported symptom was the warning; the real damage was
+        # that characters were being moved on maps nobody had edited.
+        install_scroll_guard_recursive(self)
+
+    def _guard_new_widgets(self) -> None:
+        """Re-guard after widgets are built that did not exist at start-up.
+
+        `install_scroll_guard_recursive` is a snapshot of the tree it is given.
+        Page tabs, condition rows and parameter widgets are created as events
+        are opened, so each arrives unguarded. Re-running is explicitly safe —
+        one shared filter, re-installing is a no-op in effect.
+        """
+        try:
+            install_scroll_guard_recursive(self)
+        except Exception:
+            # A guard that cannot install must not stop a map from opening.
+            pass
 
     # ─────────────────────────────────────────────────────────────────────
     # Project loading
@@ -9443,9 +9803,18 @@ class EventEditorTab(QWidget):
         # external save (Porymap, a git pull, the repair tool) puts them back
         # on the same event and page instead of bouncing to the first NPC.
         # Captured here because _current_obj_idx is about to be reset.
+        #
+        # Only for a RELOAD OF THE SAME MAP. "Where the user was" is a place in
+        # the map being left; a different map has no such place, and matching
+        # into it restores onto whatever event happens to key the same —
+        # scriptless NPCs and shared map scripts (CableClub_OnResume is in
+        # every Pokemon Center) key identically across maps, so opening a map
+        # landed the user on an arbitrary event instead of its first one.
+        same_map = self._map_dir is not None and Path(self._map_dir) == Path(map_dir)
         prev_key = (self._object_identity(self._objects[self._current_obj_idx])
-                    if 0 <= self._current_obj_idx < len(self._objects) else None)
-        prev_page = self._current_page_idx
+                    if same_map and 0 <= self._current_obj_idx < len(self._objects)
+                    else None)
+        prev_page = self._current_page_idx if same_map else 0
 
         self._current_obj_idx = -1
         # Every external-script record is per-map — clear all four together or
@@ -9481,6 +9850,13 @@ class EventEditorTab(QWidget):
             local_texts = parse_text_inc(map_dir / 'text.inc')
             self._local_text_labels = set(local_texts.keys())
             self._texts = parse_all_texts(map_dir, self._root_dir)
+            # Verbatim-unless-edited, text side: the map's own text as
+            # parsed. An untouched text.inc is not rewritten on save (the
+            # writer re-renders wrapping and quoting, which changed bytes on
+            # 80+ maps of the reference sweep without a single edit).
+            self._texts_baseline = {
+                k: v for k, v in self._texts.items()
+                if k in self._local_text_labels}
             scripts, self._hidden_lines = parse_scripts_inc(map_dir, self._texts)
             self._pages, self._page_types = parse_script_pages(map_dir, self._texts)
         except Exception as e:
@@ -9554,6 +9930,17 @@ class EventEditorTab(QWidget):
             if label not in self._all_scripts and page_list:
                 if isinstance(page_list[0], dict):
                     self._all_scripts[label] = page_list[0].get('commands', [])
+
+        # Verbatim-unless-edited baseline (Phase 0 of the pages redesign):
+        # a pristine copy of every label's commands AS PARSED. At save time,
+        # any label whose commands still equal this — or that the user never
+        # touched — is left out of the rewrite so its bytes on disk survive
+        # untouched. _all_scripts itself mutates during editing, so the
+        # snapshot must be taken here, before anything runs.
+        self._script_baseline: dict[str, list] = {
+            label: [tuple(c) for c in cmds]
+            for label, cmds in self._all_scripts.items()}
+        self._touched_labels: set[str] = set()
 
         # ── Resolve external scripts (item balls, shared scripts) ────
         # Collect all script labels referenced by map events, then find
@@ -9781,6 +10168,11 @@ class EventEditorTab(QWidget):
                             short = target_label.split(f'{name}_', 1)[-1]
                         self.obj_combo.addItem(f'[MapScript] {script_type}: {short}')
 
+            # Each hook now has its own row; hide the table's row when it
+            # would only repeat them (see the method's docstring).
+            self._update_map_script_table_row_visibility(
+                ms_entry, self._objects.index(ms_entry))
+
         # Fold any existing On Transition scene states into the NPCs' condition
         # pages so the State Appearance boxes show them (and round-trip cleanly).
         self._fold_scene_appearance(name)
@@ -9822,6 +10214,16 @@ class EventEditorTab(QWidget):
 
         # ── Self-verification: warn about problems the user should know ──
         self._verify_loaded_events(name)
+
+        # Detect known file damage (NULL:: stubs, duplicated text blocks)
+        # and SHOW it — repairing is a deliberate user action, never a save
+        # side effect. The at-load duplicate set also tells the save path
+        # which duplicates are pre-existing (left alone) versus introduced
+        # by the save itself (still cleaned up).
+        from eventide.backend.eventide_utils import find_duplicate_text_blocks
+        self._dup_texts_at_load = set(find_duplicate_text_blocks(
+            map_dir / 'scripts.inc', self._local_text_labels))
+        self._refresh_repair_banner()
 
         if self._objects:
             # Put the user back where they were if that event still exists
@@ -10381,6 +10783,50 @@ class EventEditorTab(QWidget):
                 conds, page_label, f'{entry_label}_Skip{skip_n}'))
         return entry_label, condition_gotos
 
+    def _event_rewrites_unfaithfully(self, obj: dict) -> bool:
+        """Would saving this event's pages change a script nobody edited?
+
+        Compares what the save path would write for this object against the
+        load-time baseline. True means the script's shape is one the page
+        pipeline re-renders differently from what is on disk (an inline
+        guard chain, an unusual hand-written structure). Such a script is
+        preserved byte-for-byte while untouched (the verbatim-unless-edited
+        rule); this check exists so the user can be told BEFORE they edit
+        that an edit will rewrite the structure.
+        """
+        baseline = getattr(self, '_script_baseline', {}) or {}
+        if not baseline:
+            return False
+        try:
+            blocks = self._object_to_save_pages(obj)
+        except Exception:
+            return False
+        for label, cmds in blocks.items():
+            if label not in baseline:
+                return True  # would mint a label that is not on disk
+            if [tuple(c) for c in (cmds or [])] != baseline[label]:
+                return True
+        return False
+
+    def _update_fragile_banner(self, obj: dict) -> None:
+        lbl = getattr(self, 'fragile_warn_lbl', None)
+        if lbl is None:
+            return
+        try:
+            fragile = self._event_rewrites_unfaithfully(obj)
+        except Exception:
+            fragile = False
+        if fragile:
+            lbl.setText(
+                'This script is written in a shape EVENTide cannot rewrite '
+                'exactly as-is. It is kept byte-for-byte as long as you do '
+                'not edit it here; editing and saving will restructure it '
+                '(same behavior, different layout). To keep the exact '
+                'layout, edit the .inc file directly instead.')
+            lbl.show()
+        else:
+            lbl.hide()
+
     def _object_to_save_pages(self, obj: dict) -> "OrderedDict":
         """Flatten ONE object's pages into an ``{label: commands}`` map, exactly
         as the main Save path does (condition-page goto re-insertion, preamble
@@ -10400,13 +10846,22 @@ class EventEditorTab(QWidget):
         self._normalize_page_labels(obj, script)
         entry_label, condition_gotos = self._lower_page_conditions(pages, script)
 
+        # Mirror of _on_save: only the FIRST default page is the entry; a
+        # later condition-less page keeps its own label (BUGS.md 2026-11-25
+        # — writing every default under the entry label erased Page 1).
+        first_default = next(
+            (p for p in pages if self._page_is_default(p)), None)
+
         _PREAMBLE = frozenset({'lock', 'lockall', 'faceplayer', 'textcolor'})
         for page in pages:
             page_label = page.get('_label', script)
             if _is_no_script(page_label):
                 continue
             all_cmds = page.get('commands', [])
-            is_default = self._page_is_default(page)
+            is_default = page is first_default
+            if self._page_is_default(page) and not is_default:
+                if page_label == entry_label:
+                    page_label = f'{entry_label}_{pages.index(page) + 1}'
 
             if is_default and condition_gotos:
                 preamble_end = 0
@@ -10419,7 +10874,7 @@ class EventEditorTab(QWidget):
                             + list(condition_gotos)
                             + list(all_cmds[preamble_end:]))
                 page_label = entry_label
-            elif not is_default:
+            elif not self._page_is_default(page):
                 # Condition page inherits the entry's lock/faceplayer — strip any
                 # leading copy so it doesn't run twice (which breaks facing).
                 all_cmds = self._strip_leading_preamble(all_cmds)
@@ -10641,17 +11096,46 @@ class EventEditorTab(QWidget):
 
         Returns None when nothing stable identifies the event, in which case
         the caller falls back to the first one rather than guessing.
+
+        "NULL" is not an identity. map.json writes `"script": "NULL"` for an
+        event that has no script at all, so it is the ABSENCE of a name, not a
+        name — and an event with no local_id either used to key as
+        ('object', 'NULL'), which 62 of this project's maps can produce. Any
+        two of them then looked like the same event, so switching maps
+        "restored" the user onto an unrelated scriptless NPC instead of
+        starting at the first event. Positions disambiguate it the same way
+        they already do for triggers and signs.
         """
         etype = obj.get('_event_type', 'object')
+        placeholders = ('', 'NULL', '0')
         if etype == 'object':
-            key = str(obj.get('local_id') or '') or str(obj.get('script') or '')
-            return ('object', key) if key else None
-        if etype in ('coord', 'bg'):
-            # Triggers and signs often share a script, so position disambiguates.
+            lid = str(obj.get('local_id') or '').strip()
+            if lid and lid not in placeholders:
+                return ('object', lid)
+            script = str(obj.get('script') or '').strip()
+            if script and script not in placeholders:
+                return ('object', script)
+            # Nameless and scriptless: where it stands is all there is.
+            return ('object_at', int(obj.get('x', -1) or -1),
+                    int(obj.get('y', -1) or -1))
+        if etype == 'coord':
+            # Triggers often share a script, so position disambiguates — and
+            # two triggers can legitimately share one TILE (the engine fires
+            # whichever one's variable matches its value; vanilla stacks
+            # stages this way in Oak's Lab and on Route 22), so the gate
+            # disambiguates the stack. Without it, selection-restore after a
+            # reload always landed on the first trigger of a stack.
+            return (etype, str(obj.get('script') or ''),
+                    int(obj.get('x', -1) or -1), int(obj.get('y', -1) or -1),
+                    str(obj.get('var') or ''), str(obj.get('var_value') or ''))
+        if etype == 'bg':
+            # Signs share scripts too; position disambiguates.
             return (etype, str(obj.get('script') or ''),
                     int(obj.get('x', -1) or -1), int(obj.get('y', -1) or -1))
-        script = str(obj.get('script') or '')
-        return ('map_script', script) if script else None
+        script = str(obj.get('script') or '').strip()
+        if not script or script in placeholders:
+            return None
+        return ('map_script', script)
 
     def _find_object_by_identity(self, key) -> int:
         """Index of the event matching *key*, or -1."""
@@ -10778,13 +11262,24 @@ class EventEditorTab(QWidget):
             self._set_trigger_row_visible(etype == 'coord')
             self.x_spin.setValue(int(obj.get('x', 0)))
             self.y_spin.setValue(int(obj.get('y', 0)))
-            self.x_spin.setEnabled(False)
-            self.y_spin.setEnabled(False)
+            # A trigger IS a tile — moving it is an ordinary edit (Phase 1),
+            # so its position spinboxes are live. Signs stay read-only here.
+            self.x_spin.setEnabled(etype == 'coord')
+            self.y_spin.setEnabled(etype == 'coord')
             self.gfx_combo.setEditText('')
             self.gfx_combo.setEnabled(False)
             self.movement_combo.setEditText('')
             self.movement_combo.setEnabled(False)
             self._set_object_only_fields_enabled(False)
+            if etype == 'coord':
+                # Triggers do have a height layer (elevation 3 is ground
+                # level); _set_object_only_fields_enabled just zeroed and
+                # disabled the shared spinbox for the NPC-only fields, so
+                # bring it back with the trigger's real value.
+                self.elev_spin.blockSignals(True)
+                self.elev_spin.setValue(int(obj.get('elevation', 3) or 0))
+                self.elev_spin.blockSignals(False)
+                self.elev_spin.setEnabled(True)
             self.movement_warn_lbl.setText('')
             self.sprite_preview.set_sprite(None)
         else:  # map_script
@@ -10833,12 +11328,16 @@ class EventEditorTab(QWidget):
 
         # Scan for cross-references (other scripts that modify this object)
         self._update_xref(obj)
+        self._update_fragile_banner(obj)
         # Trigger warnings and the Run-once box read the COMMAND LIST, which is
         # only filled in above — asking earlier (from the properties branch)
         # read the previous event's commands, so a correctly arranged trigger
         # showed as not-run-once and a repeating one showed no warning.
         if obj.get('_event_type') == 'coord':
             self._update_trigger_warning()
+        # Page tabs and condition rows were built just now, so they are not
+        # covered by the sweep done when the tab itself was built.
+        self._guard_new_widgets()
         self._loading = False
 
     def _refresh_current_object(self):
@@ -11651,6 +12150,15 @@ class EventEditorTab(QWidget):
         if self._current_obj_idx < 0 or self._current_obj_idx >= len(self._objects):
             return
         obj = self._objects[self._current_obj_idx]
+        # A hidden item is edited in its own panel; the command list is not
+        # its UI and still holds whatever was displayed before — including
+        # the PREVIOUS MAP's commands. Syncing those into its page made the
+        # save auto-create a phantom script for it and write a stray
+        # "script" key into map.json (caught by the untouched-save sweep,
+        # 2026-11-25). There is nothing of a hidden item's to collect here.
+        if (obj.get('_event_type') == 'bg'
+                and str(obj.get('type') or '') == 'hidden_item'):
+            return
         pages = obj.get('_pages', [])
         if 0 <= self._current_page_idx < len(pages):
             from eventide.backend.eventide_utils import desugar_choices
@@ -11967,6 +12475,55 @@ class EventEditorTab(QWidget):
             self._mark_dirty()
         self._update_trigger_warning()
 
+    def _on_find_unused_trigger_var(self):
+        """Hand "Fires while:" a variable nothing else in the project uses.
+
+        Same picking rule as the Run-once tick box (`_claim_free_variable`):
+        a lasting variable, plain numbered slots preferred over named ones,
+        anything already handed out this session skipped.
+        """
+        current = self.trigger_var_picker.selected_constant().strip()
+        if (current.startswith('VAR_')
+                and not current.upper().startswith('VAR_TEMP')):
+            body = f'This trigger already fires on {current}.\n\n'
+            if self._run_once_setvar_index(current) is not None:
+                body += ('Its script sets that variable at the end (the '
+                         'Run-once arrangement). The Set Variable step will '
+                         'be moved to the new variable along with it.\n\n')
+            body += 'Find a different variable anyway?'
+            if QMessageBox.question(
+                    self, 'Find Unused Variable', body,
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel
+            ) != QMessageBox.StandardButton.Yes:
+                return
+        claimed = self._claim_free_variable()
+        if not claimed:
+            QMessageBox.information(
+                self, 'Find Unused Variable',
+                'No free variable could be found in this project.\n\n'
+                'Open Variables & Flags to review which ones could be '
+                'reclaimed.')
+            return
+        # Keep the Run-once pair together: the script's closing Set Variable
+        # must name the variable the trigger fires on, or the scene plays
+        # forever and the tick box quietly unticks itself.
+        idx = self._run_once_setvar_index(current) if current else None
+        if idx is not None:
+            # Undo covers the command list only, so push a snapshot just when
+            # the list is about to change.
+            self._push_undo()
+            old_val = str(self._cmd_tuples[idx][1]).split(',', 1)[1].strip()
+            self._cmd_tuples[idx] = ('setvar', f'{claimed}, {old_val}')
+            self._refresh_item(idx)
+        self.trigger_var_picker.set_constant(claimed)
+        self._mark_dirty()
+        self._sync_run_once_check()
+        self._mw.log_message(
+            f'Event Editor: trigger variable set to {claimed}'
+            + (f' (was {current})' if current else ''))
+
     def _update_trigger_warning(self):
         """Explain the three ways a trigger's condition goes wrong.
 
@@ -12005,7 +12562,6 @@ class EventEditorTab(QWidget):
         obj = self._objects[self._current_obj_idx]
         etype = obj.get('_event_type', 'object')
         if etype == 'coord':
-            # A trigger's condition is the only thing editable about it here.
             # Blank variable is left alone rather than written as an empty
             # string, which the build rejects.
             var = self.trigger_var_picker.selected_constant().strip()
@@ -12013,8 +12569,24 @@ class EventEditorTab(QWidget):
                 obj['var'] = var
                 obj['var_value'] = str(
                     self.trigger_val_combo.selected_value()).strip() or '0'
+            # Position and height layer are editable for triggers (Phase 1)
+            # — the spinboxes show the real values, so writing them back is
+            # a no-op until the user actually moves the trigger.
+            obj['x'] = self.x_spin.value()
+            obj['y'] = self.y_spin.value()
+            obj['elevation'] = self.elev_spin.value()
         # Only write back editable properties for NPC object events
         if etype == 'object':
+            # A clone mirrors an object that lives on ANOTHER map: it has no
+            # script, flag or elevation of its own, and its x can be
+            # negative (a border object drawn beyond this map's edge). The
+            # NPC widgets cannot represent that — the X spinbox clamps -8
+            # to 0 — so writing them back MOVED the clone and stamped NPC
+            # keys onto it on a save with no edits (caught by the
+            # untouched-save sweep, 2026-11-25). Until the editor has real
+            # clone fields, a clone's map.json entry is read-only here.
+            if str(obj.get('type') or '') == 'clone':
+                return
             # Only write local_id if non-empty.  An empty string causes
             # the build to fail with "local_id cannot be empty".  Objects
             # that never had a local_id should not get one added.
@@ -12858,17 +13430,25 @@ class EventEditorTab(QWidget):
         if cmd in ('goto', 'call') and len(cmd_tuple) > 1:
             return str(cmd_tuple[1]).strip()
 
-        # Conditional compare variants — target is the last meaningful arg
+        # Conditional variants — target is the LAST argument. Two parsed
+        # shapes exist: dedicated regexes split some variants into
+        # ('cmd', a, b, target), while the generic fallback keeps
+        # ('cmd', 'a, b, target') as one string. The old arity checks only
+        # handled the split shape — and call_if_le / call_if_gt were missing
+        # from the list entirely — so a sub-label reached only through a
+        # generically-parsed conditional was invisible to page merging and
+        # never written on save (BUGS.md 2026-11-25). Taking the last
+        # argument covers every variant in both shapes.
         if cmd in ('goto_if_eq', 'goto_if_ne', 'goto_if_lt',
                    'goto_if_ge', 'goto_if_le', 'goto_if_gt',
                    'call_if_eq', 'call_if_ne', 'call_if_lt',
-                   'call_if_ge') and len(cmd_tuple) > 3:
-            return str(cmd_tuple[3]).strip()
-
-        # Conditional flag variants — target is arg[2]
-        if cmd in ('goto_if_set', 'goto_if_unset',
-                   'call_if_set', 'call_if_unset') and len(cmd_tuple) > 2:
-            return str(cmd_tuple[2]).strip()
+                   'call_if_ge', 'call_if_le', 'call_if_gt',
+                   'goto_if_set', 'goto_if_unset',
+                   'call_if_set', 'call_if_unset') and len(cmd_tuple) > 1:
+            if len(cmd_tuple) == 2:
+                parts = str(cmd_tuple[1]).split(',')
+                return parts[-1].strip() if parts else None
+            return str(cmd_tuple[-1]).strip()
 
         # Trainer battle — may have a continue script label
         # trainerbattle TYPE, TRAINER, INTRO_TEXT, DEFEAT_TEXT[, CONTINUE_SCRIPT]
@@ -14045,6 +14625,12 @@ class EventEditorTab(QWidget):
         self.obj_combo.addItem(caption)
         self.obj_combo.blockSignals(False)
         self._register_labels([label])
+        # A programmatic creation is a real edit: without this the verbatim
+        # filter treats the new label as an untouched object's synthetic
+        # and never writes it.
+        if not hasattr(self, '_touched_labels'):
+            self._touched_labels = set()
+        self._touched_labels.add(label)
         return len(self._objects) - 1
 
     def _on_add_map_script(self):
@@ -14186,6 +14772,11 @@ class EventEditorTab(QWidget):
     def _refresh_map_script_table_caption(self, table: dict):
         """Re-summarise the moments the map's script table holds.
 
+        Called from the Add Map Script and delete flows right after they
+        change the table's rows — so it also marks the table's label touched
+        for the verbatim filter (a programmatic row change is a real edit;
+        the load path does not come through here).
+
         The dropdown row for the table reads "Script Table (On Transition, On
         Frame)". Adding or removing an entry changes that list, and a stale
         caption is how a user concludes the entry did not take.
@@ -14194,6 +14785,11 @@ class EventEditorTab(QWidget):
             idx = self._objects.index(table)
         except ValueError:
             return
+        _tbl_label = str(table.get('script') or '')
+        if _tbl_label:
+            if not hasattr(self, '_touched_labels'):
+                self._touched_labels = set()
+            self._touched_labels.add(_tbl_label)
         kinds: list[str] = []
         for ct in table.get('_pages', [{}])[0].get('commands', []) or []:
             if not ct:
@@ -14208,6 +14804,72 @@ class EventEditorTab(QWidget):
         self.obj_combo.setItemText(
             idx, f'[MapScript] Script Table ({summary})')
         self.obj_combo.blockSignals(False)
+        self._update_map_script_table_row_visibility(table, idx)
+
+    def _update_map_script_table_row_visibility(self, table: dict, idx: int):
+        """Hide the Script Table's dropdown row when it is pure duplication.
+
+        Every map_script row's target already gets a dropdown entry of its
+        own, so showing the table too put the same hook in the list twice
+        ("why are there 2 doing the same thing?", 2026-11-25). The table
+        object itself stays in _objects — Add Map Script, the delete flow and
+        the save path all build on it, and the combo's rows must stay 1:1
+        with _objects — only its ROW is hidden from the picker.
+
+        It stays visible when it holds anything the hook entries do not
+        represent (a row whose target script was not parsed, or a command
+        that is not a map_script row or terminator), so nothing on disk ever
+        becomes unreachable from the editor. And it is never hidden while it
+        is the current selection — the view the user is looking at must not
+        vanish under them; the next refresh after they move on hides it.
+        """
+        represented = {o.get('script') for o in self._objects
+                       if o is not table
+                       and o.get('_event_type') == 'map_script'}
+        redundant = True
+        in_represented_body = False
+        for ct in table.get('_pages', [{}])[0].get('commands', []) or []:
+            if not ct:
+                continue
+            cmd = ct[0]
+            # The page view inlines a fallthrough script's body behind a
+            # label marker. A marker for a script that has its own dropdown
+            # entry means everything after it is that entry's content,
+            # repeated here — still pure duplication.
+            if cmd == '_label_marker':
+                label = str(ct[1]).strip() if len(ct) > 1 else ''
+                in_represented_body = label in represented
+                if not in_represented_body:
+                    redundant = False
+                    break
+                continue
+            if in_represented_body:
+                continue
+            if cmd in ('map_script', 'map_script_2') and len(ct) > 1:
+                target = str(ct[1]).split(',')[-1].strip()
+                if target not in represented:
+                    redundant = False
+                    break
+            elif cmd in ('.byte', '.2byte'):
+                continue
+            else:
+                redundant = False
+                break
+        hidden = redundant and self.obj_combo.currentIndex() != idx
+        # Hide via the ITEM, never the view's positional row-hiding: rows
+        # shift whenever an event above the table is added or deleted, and a
+        # positional flag would then hide whatever slid into this index. A
+        # zero size hint plus a disabled flag travels with the item — the
+        # popup draws it zero-height and keyboard navigation skips it.
+        model = self.obj_combo.model()
+        item = model.item(idx) if hasattr(model, 'item') else None
+        if item is not None:
+            if hidden:
+                item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEnabled)
+                item.setSizeHint(QSize(0, 0))
+            else:
+                item.setFlags(item.flags() | Qt.ItemFlag.ItemIsEnabled)
+                item.setSizeHint(QSize())  # invalid size = back to default
 
     def _flag_users_on_this_map(self, flag: str) -> list[str]:
         """Scripts on this map that mention *flag*, most useful ones first.
@@ -14493,6 +15155,272 @@ class EventEditorTab(QWidget):
         self._mark_dirty()
 
     # ─────────────────────────────────────────────────────────────────────
+    # New Event / Duplicate Event (Phase 1 of the pages redesign)
+    #
+    # Before this, EVENTide could edit any event but create almost none: a
+    # walking trigger had to be placed in Porymap and hand-wired to a script.
+    # These create REAL map.json events with real scripts, named safely,
+    # using the same save path as everything else — nothing bypasses the
+    # verbatim-unless-edited rule, because a new event's labels are new and
+    # touched, so only they are written.
+    # ─────────────────────────────────────────────────────────────────────
+
+    def _on_new_event_menu(self):
+        """The New Event ▾ menu: the event kinds EVENTide can create."""
+        if not self._map_data:
+            QMessageBox.information(self, 'New Event',
+                                    'Open a map first.')
+            return
+        menu = QMenu(self)
+        act_trig = menu.addAction('Walking Trigger (runs when stepped on)…')
+        act_trig.triggered.connect(self._on_new_trigger)
+        act_item = menu.addAction('Hidden Item (invisible pickup)')
+        act_item.triggered.connect(self._create_new_hidden_item)
+        menu.exec(self._btn_new_event.mapToGlobal(
+            self._btn_new_event.rect().bottomLeft()))
+
+    def _on_new_trigger(self):
+        """Ask for the tile, then create the trigger."""
+        if not self._map_data:
+            return
+        # Default the dialog to the selected event's tile — the user is
+        # usually looking at where the action is.
+        x = y = 0
+        elev = 3
+        if 0 <= self._current_obj_idx < len(self._objects):
+            cur = self._objects[self._current_obj_idx]
+            try:
+                x = max(0, int(cur.get('x', 0) or 0))
+                y = max(0, int(cur.get('y', 0) or 0))
+            except (TypeError, ValueError):
+                x = y = 0
+        dlg = _NewTriggerDialog(self, x=x, y=y, elevation=elev)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._add_new_trigger(
+            dlg.x_spin.value(), dlg.y_spin.value(),
+            elevation=dlg.elev_spin.value(),
+            run_once=dlg.run_once.isChecked())
+
+    def _add_new_trigger(self, x: int, y: int, *, elevation: int = 3,
+                         run_once: bool = False) -> int:
+        """Create a genuine coord_event trigger at (x, y). Returns its index
+        in the event list, or -1 if nothing was created.
+
+        The trigger fires while its variable equals its value (that is the
+        engine's rule for coord events). Default: VAR_TEMP_1 == 0 — a
+        temporary variable that resets when the map reloads, so the trigger
+        fires every visit. Run-once claims a free saved variable instead and
+        starts the script by setting it to 1, the same pattern the Run once
+        checkbox manages afterwards.
+        """
+        if not self._map_data:
+            return -1
+        if run_once:
+            var = self._claim_free_variable()
+            if not var:
+                QMessageBox.warning(
+                    self, 'New Walking Trigger',
+                    'No free saved variable could be found for a run-once '
+                    'trigger. Free one up in Variables && Flags, or create '
+                    'the trigger without Run once and set it up later.')
+                return -1
+            value = '0'
+            cmds = [('lock',), ('setvar', f'{var}, 1'), ('release',),
+                    ('end',)]
+        else:
+            var = 'VAR_TEMP_1'
+            value = '0'
+            cmds = [('lock',), ('release',), ('end',)]
+
+        # A second trigger on this tile that fires under the SAME condition
+        # would never be reached (the engine runs the first match) — warn
+        # before creating a dead event. Same tile with a different value is
+        # fine and useful (staged scenes), so only an exact clash asks.
+        for o in self._objects:
+            if (o.get('_event_type') == 'coord'
+                    and int(o.get('x', -1) or 0) == int(x)
+                    and int(o.get('y', -1) or 0) == int(y)
+                    and str(o.get('var', '')) == var
+                    and str(o.get('var_value', '')) == str(value)):
+                if QMessageBox.question(
+                        self, 'New Walking Trigger',
+                        f'A trigger on tile ({x}, {y}) already fires while '
+                        f'{var} equals {value} — a second one with the same '
+                        f'condition would never run.\n\nCreate it anyway?',
+                        QMessageBox.StandardButton.Yes |
+                        QMessageBox.StandardButton.No,
+                        QMessageBox.StandardButton.No) != \
+                        QMessageBox.StandardButton.Yes:
+                    return -1
+                break
+
+        # A safe, unique script name of its own — checked against every
+        # label the project knows, never overwriting a similar one.
+        map_name = self._map_label_prefix()
+        taken = self._taken_labels()
+        base = f'{map_name}_EventScript_Trigger'
+        n = 1
+        while f'{base}{n}' in taken:
+            n += 1
+        script = f'{base}{n}'
+
+        new_ev = {
+            'type': 'trigger',
+            'x': int(x),
+            'y': int(y),
+            'elevation': int(elevation),
+            'var': var,
+            'var_value': str(value),
+            'script': script,
+            '_event_type': 'coord',
+            '_pages': [{'commands': cmds, '_label': script,
+                        '_short_label': script.split('_')[-1]}],
+        }
+        self._objects.append(new_ev)
+        self._register_labels([script])
+        self._touched_labels.add(script)
+        self.obj_combo.addItem('')
+        idx = len(self._objects) - 1
+        self._update_obj_combo_label(idx)
+        # Unblocked on purpose: selecting collects the previously shown
+        # event first, exactly like a hand-made selection change.
+        self.obj_combo.setCurrentIndex(idx)
+        self._mark_dirty()
+        self._mw.log_message(
+            f'Event Editor: created walking trigger {script} at '
+            f'({x}, {y}), fires while {var} == {value}.')
+        return idx
+
+    def _on_duplicate_event(self):
+        """Duplicate the selected EVENT — map entry and script together.
+
+        Different from the Duplicate button in the command list, which
+        copies one command. The copy gets a new script name of its own, so
+        editing it never changes the original (and never overwrites any
+        existing script)."""
+        idx = self._current_obj_idx
+        if idx < 0 or idx >= len(self._objects):
+            return
+        obj = self._objects[idx]
+        if obj.get('_event_type') == 'map_script':
+            QMessageBox.information(
+                self, 'Duplicate Event',
+                'Map scripts are not duplicated — a map runs one script '
+                'table. Use Add Map Script to add another entry to it.')
+            return
+        self._collect_current()
+        new_idx = self._duplicate_event(idx)
+        if new_idx >= 0:
+            self.obj_combo.setCurrentIndex(new_idx)
+            self._mark_dirty()
+
+    def _duplicate_event(self, idx: int) -> int:
+        """Deep-copy event *idx* with fresh labels. Returns the new index."""
+        import copy as _copy
+        src = self._objects[idx]
+        new = _copy.deepcopy(src)
+        etype = new.get('_event_type', 'object')
+
+        # Identity fields the copy must NOT share.
+        if etype == 'object':
+            new.pop('local_id', None)   # local ids name ONE object
+        if etype == 'bg' and new.get('type') == 'hidden_item':
+            # Its flag records "already picked up" — shared, both items
+            # would vanish together after collecting either.
+            flags = self._find_unused_flags(1)
+            if flags:
+                new['flag'] = flags[0]
+
+        old_script = str(src.get('script') or '')
+        mapping: dict[str, str] = {}
+        if old_script and not _is_no_script(old_script):
+            taken = self._taken_labels()
+
+            def _unique(cand: str) -> str:
+                if cand not in taken:
+                    return cand
+                n = 2
+                while f'{cand}{n}' in taken:
+                    n += 1
+                return f'{cand}{n}'
+
+            new_script = _unique(f'{old_script}_Copy')
+            mapping[old_script] = new_script
+            taken = taken | {new_script}
+
+            # Every page label and sub-label gets a sibling under the new
+            # name. Labels built on the old script's name keep their tail;
+            # anything else gets a numbered slot.
+            n_extra = 1
+            for page in new.get('_pages') or []:
+                for key in ('_label',):
+                    lbl = str(page.get(key) or '')
+                    if (not lbl or lbl.startswith('(')
+                            or _is_no_script(lbl) or lbl in mapping):
+                        continue
+                    if lbl == old_script:
+                        mapping[lbl] = new_script
+                    elif lbl.startswith(old_script):
+                        mapping[lbl] = _unique(
+                            new_script + lbl[len(old_script):])
+                    else:
+                        mapping[lbl] = _unique(f'{new_script}_{n_extra}')
+                        n_extra += 1
+                    taken = taken | {mapping[lbl]}
+                for sl in list(page.get('_sub_labels') or []):
+                    sl = str(sl)
+                    if not sl or sl in mapping or _is_no_script(sl):
+                        continue
+                    if sl.startswith(old_script):
+                        mapping[sl] = _unique(
+                            new_script + sl[len(old_script):])
+                    else:
+                        mapping[sl] = _unique(f'{new_script}_{n_extra}')
+                        n_extra += 1
+                    taken = taken | {mapping[sl]}
+
+            # Rewrite the copy: script pointer, page labels, sub-labels and
+            # every command argument that names one of the old labels
+            # (goto/call targets, label markers). \b keeps
+            # Foo_EventScript_Man from matching inside
+            # Foo_EventScript_Man_Flagged.
+            subs = [(re.compile(rf'\b{re.escape(o)}\b'), nw)
+                    for o, nw in mapping.items()]
+
+            def _rw(s):
+                if not isinstance(s, str):
+                    return s
+                for rx, nw in subs:
+                    s = rx.sub(nw, s)
+                return s
+
+            new['script'] = mapping.get(old_script, old_script)
+            for page in new.get('_pages') or []:
+                if page.get('_label') in mapping:
+                    page['_label'] = mapping[page['_label']]
+                    page['_short_label'] = page['_label'].split('_')[-1]
+                if page.get('_sub_labels'):
+                    page['_sub_labels'] = [
+                        mapping.get(str(sl), str(sl))
+                        for sl in page['_sub_labels']]
+                page['commands'] = [
+                    tuple(_rw(part) for part in cmd) if isinstance(
+                        cmd, (list, tuple)) else _rw(cmd)
+                    for cmd in (page.get('commands') or [])]
+
+            self._register_labels(sorted(mapping.values()))
+            self._touched_labels.update(mapping.values())
+
+        self._objects.append(new)
+        self.obj_combo.addItem('')
+        new_idx = len(self._objects) - 1
+        self._update_obj_combo_label(new_idx)
+        what = new.get('script') or new.get('type') or 'event'
+        self._mw.log_message(f'Event Editor: duplicated event as {what}.')
+        return new_idx
+
+    # ─────────────────────────────────────────────────────────────────────
     # New NPC Script templates
     # ─────────────────────────────────────────────────────────────────────
 
@@ -14539,6 +15467,8 @@ class EventEditorTab(QWidget):
         gfx = (obj.get('graphics_id', '') or '').upper()
         if 'ITEM_BALL' in gfx:
             role = 'ItemBall'
+        elif obj.get('_event_type') == 'coord':
+            role = 'Trigger'
         elif 'SIGN' in gfx or obj.get('_event_type') == 'bg':
             role = 'Sign'
         else:
@@ -15995,6 +16925,106 @@ class EventEditorTab(QWidget):
             return {}
         return dict(staged)
 
+    # ─────────────────────────────────────────────────────────────────────
+    # Opt-in file repair — damage is shown, never fixed behind the user
+    # ─────────────────────────────────────────────────────────────────────
+
+    def _detect_repairable_issues(self) -> list[str]:
+        """Plain-English descriptions of known damage in this map's files.
+
+        Two kinds, both left behind by bugs in older versions: a leftover
+        ``NULL::`` (or 0/0x0) stub block — NULL is a reserved symbol that
+        can stop the build — and a text block defined in scripts.inc that
+        text.inc also defines, a duplicate symbol that stops the build.
+        Detection only: nothing here writes a byte.
+        """
+        if not self._map_dir:
+            return []
+        from eventide.backend.eventide_utils import find_duplicate_text_blocks
+        issues: list[str] = []
+        sp = self._map_dir / 'scripts.inc'
+        tp = self._map_dir / 'text.inc'
+        for lbl in _find_sentinel_blocks(sp):
+            issues.append(
+                f"scripts.inc has a leftover '{lbl}::' stub block (an old "
+                f"version wrote it by mistake; it can break the build)")
+        for lbl in _find_sentinel_blocks(tp):
+            issues.append(
+                f"text.inc has a leftover '{lbl}::' stub block (an old "
+                f"version wrote it by mistake; it can break the build)")
+        for lbl in find_duplicate_text_blocks(sp, self._local_text_labels):
+            issues.append(
+                f"scripts.inc defines the text '{lbl}' that text.inc also "
+                f"defines — a duplicate that stops the build")
+        return issues
+
+    def _refresh_repair_banner(self):
+        """Show or hide the repair banner from a fresh detection pass."""
+        banner = getattr(self, 'repair_banner', None)
+        if banner is None:
+            return
+        issues = self._detect_repairable_issues()
+        if not issues:
+            banner.hide()
+            return
+        head = ('This map’s files carry damage from an older version. '
+                'Saving leaves it untouched — click Repair to review '
+                'and fix it: ')
+        self.repair_lbl.setText(head + '; '.join(issues))
+        banner.show()
+        for line in issues:
+            self._mw.log_message(
+                f'Event Editor: {self._map_dir.name}: {line} — '
+                f'use the Repair button to fix it.')
+
+    def _on_repair_script_issues(self):
+        """The deliberate repair: list exactly what will be removed, ask,
+        then remove only that. Requires a clean editor (repair rewrites the
+        files on disk, so unsaved edits would be built on a stale baseline).
+        """
+        if not self._map_dir:
+            return
+        if self._mw.isWindowModified():
+            QMessageBox.information(
+                self, 'Repair map files',
+                'Save or refresh (F5) first — repairing rewrites the '
+                'files on disk, and unsaved edits would get out of step '
+                'with them.')
+            return
+        issues = self._detect_repairable_issues()
+        if not issues:
+            self._refresh_repair_banner()
+            return
+        msg = ('EVENTide found damage in this map’s files that an '
+               'older version left behind:\n\n'
+               + '\n'.join(f'• {s}' for s in issues)
+               + '\n\nRemove the listed blocks now? Nothing else in the '
+                 'files is touched.')
+        if QMessageBox.question(
+                self, 'Repair map files', msg,
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != \
+                QMessageBox.StandardButton.Yes:
+            return
+        from eventide.backend.eventide_utils import (
+            strip_duplicate_text_blocks)
+        sp = self._map_dir / 'scripts.inc'
+        tp = self._map_dir / 'text.inc'
+        did: list[str] = []
+        if _strip_sentinel_blocks(sp):
+            did.append('removed stub block(s) from scripts.inc')
+        if _strip_sentinel_blocks(tp):
+            did.append('removed stub block(s) from text.inc')
+        dropped = strip_duplicate_text_blocks(sp, self._local_text_labels)
+        if dropped:
+            did.append('removed duplicate text block(s): '
+                       + ', '.join(dropped))
+        self._mw.log_message(
+            f'Event Editor: repaired {self._map_dir.name} — '
+            + ('; '.join(did) if did else 'nothing needed removing') + '.')
+        # Reload so every baseline matches what is now on disk.
+        self._load_map(self._map_dir)
+
     def _ensure_map_inc_registered(self, kind: str):
         """Ensure `.include "data/maps/<Map>/<kind>"` exists in event_scripts.s.
 
@@ -16265,10 +17295,13 @@ class EventEditorTab(QWidget):
         # Cancel or a Reload leaves every file exactly as it is. See the
         # External-change detection block above for why this lives here and
         # not in the file watcher.
+        overwriting_external = external_ack
         if not external_ack:
             stale = self._changed_on_disk()
-            if stale and not self._confirm_overwrite_external(stale):
-                return
+            if stale:
+                if not self._confirm_overwrite_external(stale):
+                    return
+                overwriting_external = True
 
         self._collect_current()
         # Inline message text can't assemble (the msgbox macro needs a label);
@@ -16293,6 +17326,14 @@ class EventEditorTab(QWidget):
         # the currently-selected event's copy has the latest edits — it must
         # be saved last so it overwrites stale copies from other events.
         save_pages = OrderedDict()
+        # Which object contributed each label, and whether that object was
+        # touched this session — the verbatim-unless-edited filter below
+        # needs it: an untouched object's labels are preserved as written on
+        # disk, INCLUDING any synthetic _Skip/_When labels the condition
+        # pipeline would mint for it (writing those while preserving the
+        # entry appends orphan junk).
+        _save_label_touched: dict[str, bool] = {}
+        _touched_now = getattr(self, '_touched_labels', set()) or set()
         ordered_objects = list(self._objects)
         if 0 <= self._current_obj_idx < len(ordered_objects):
             current_obj = ordered_objects.pop(self._current_obj_idx)
@@ -16325,11 +17366,29 @@ class EventEditorTab(QWidget):
             self._normalize_page_labels(obj, script)
             pages = obj.get('_pages', [{'commands': []}])
 
+            _obj_labels = {script}
+            for _p in pages:
+                _lbl = str(_p.get('_label') or '')
+                if _lbl:
+                    _obj_labels.add(_lbl)
+                _obj_labels.update(
+                    str(s) for s in (_p.get('_sub_labels') or []))
+            _obj_touched = bool(_obj_labels & _touched_now)
+
             # Identify condition pages and lower their conditions into the
             # command tuples that select each one (positive jump or guard
             # block). These get prepended to the entry/default page.
             entry_label, condition_gotos = self._lower_page_conditions(
                 pages, script)
+
+            # The event's ENTRY is the first default page and only it. A
+            # later condition-less page (New Page before any condition is
+            # ticked) must never be written under the entry label — doing so
+            # replaced Page 1's block wholesale in save_pages: silent data
+            # loss (BUGS.md 2026-11-25). Later defaults keep their own label:
+            # unreachable until they get a condition, but always preserved.
+            first_default = next(
+                (p for p in pages if self._page_is_default(p)), None)
 
             # Process each page — split on _label_marker boundaries
             for page in pages:
@@ -16338,10 +17397,14 @@ class EventEditorTab(QWidget):
                     continue
                 all_cmds = page.get('commands', [])
 
-                # For the default page, detect preamble commands that were
+                # For the entry page, detect preamble commands that were
                 # shared with condition pages, then insert the condition
                 # gotos after the preamble.
-                is_default = self._page_is_default(page)
+                is_default = page is first_default
+                if self._page_is_default(page) and not is_default:
+                    if page_label == entry_label:
+                        page_label = f'{entry_label}_{pages.index(page) + 1}'
+                        page['_label'] = page_label
 
                 if is_default and condition_gotos:
                     # Find where preamble ends in this page's commands
@@ -16359,11 +17422,13 @@ class EventEditorTab(QWidget):
                                      + list(all_cmds[preamble_end:]))
                     all_cmds = reconstructed
                     page_label = entry_label  # save under entry label
-                elif not is_default:
+                elif not self._page_is_default(page):
                     # Condition page inherits the entry's lock/faceplayer — strip
                     # any leading copy so it never runs twice. A doubled
                     # lock/faceplayer makes the second lock cancel the first
                     # faceplayer's turn, so the NPC faces wrong on that page.
+                    # (A later DEFAULT page is neither: its commands are
+                    # written untouched under its own label.)
                     all_cmds = self._strip_leading_preamble(all_cmds)
 
                 # Split on _label_marker boundaries
@@ -16373,12 +17438,14 @@ class EventEditorTab(QWidget):
                     if cmd and cmd[0] == '_label_marker':
                         if current_label not in self._external_script_labels:
                             save_pages[current_label] = current_cmds
+                            _save_label_touched[current_label] = _obj_touched
                         current_label = cmd[1] if len(cmd) > 1 else current_label
                         current_cmds = []
                     else:
                         current_cmds.append(cmd)
                 if current_label not in self._external_script_labels:
                     save_pages[current_label] = current_cmds
+                    _save_label_touched[current_label] = _obj_touched
 
         # Include any modified movement routes in save_pages.
         #
@@ -16390,34 +17457,119 @@ class EventEditorTab(QWidget):
         # still cannot write one map's movements into another.
         for mov_label, mov_steps in self._movements_for_current_map().items():
             save_pages[mov_label] = mov_steps
+            # These are MODIFIED routes by definition — the verbatim filter
+            # below must treat them as real edits, not preserve the stale
+            # on-disk route.
+            _save_label_touched[mov_label] = True
+            self._touched_labels.add(mov_label)
 
         # Turn per-page State Appearance into the map's On Transition script.
         # No-op unless an NPC actually has a per-page appearance set.
+        # Scene-script injection is editor-owned regeneration. Its output is
+        # an intended write ONLY when some appearance-owning NPC was
+        # actually edited this session — regeneration re-renders formatting,
+        # so marking its delta touched unconditionally rewrote the scene
+        # scripts of four reference maps on saves with no edits at all.
+        _appearance_owner_touched = any(
+            (str(o.get('script') or '') in self._touched_labels
+             or any(str(p.get('_label') or '') in self._touched_labels
+                    for p in (o.get('_pages') or [])))
+            for o in self._objects
+            if any((p or {}).get('_appearance')
+                   for p in (o.get('_pages') or [])))
+        _pre_inject = {k: [tuple(c) for c in (v or [])]
+                       for k, v in save_pages.items()}
         self._inject_scene_scripts(save_pages)
+        if _appearance_owner_touched:
+            for _k, _v in save_pages.items():
+                if (_k not in _pre_inject
+                        or _pre_inject[_k] != [tuple(c) for c in (_v or [])]):
+                    _save_label_touched[_k] = True
+                    self._touched_labels.add(_k)
+
+        # ── Verbatim-unless-edited (Phase 0 of the pages redesign) ───────
+        # The writer re-renders every label handed to it, and re-rendering
+        # is only as faithful as the parser — an unusual script's structure
+        # can come back "normalized". So: a label whose commands still equal
+        # the load-time baseline keeps its exact bytes (left out of the
+        # rewrite, the writer copies the original block). A label that
+        # DIFFERS but was never touched by the user was restructured by the
+        # page pipeline itself, not by an edit — it is preserved too, and
+        # logged, never silently simplified. Only labels the user actually
+        # edited are re-rendered. New labels are always written.
+        # The rule assumes the file on disk still IS the baseline. When the
+        # user chose to overwrite an acknowledged external change, it is
+        # not: "keep the original bytes" would keep the EXTERNAL version,
+        # the opposite of what they asked. The editor's state must win, so
+        # everything is re-rendered, as before this rule existed.
+        baseline = ({} if overwriting_external
+                    else getattr(self, '_script_baseline', {}) or {})
+        touched = getattr(self, '_touched_labels', set()) or set()
+        preserved_untouched: list[str] = []
+        if not overwriting_external:
+            for _label in list(save_pages.keys()):
+                contributor_touched = _save_label_touched.get(_label, True)
+                if _label not in baseline:
+                    # A label that is not on disk is written only when a
+                    # TOUCHED object produced it. An untouched object's new
+                    # labels are synthetics the condition pipeline minted
+                    # while restructuring (e.g. _Skip/_When for an inline
+                    # guard chain) — appending them while preserving the
+                    # entry would litter the file with orphan blocks.
+                    if not contributor_touched:
+                        del save_pages[_label]
+                    continue
+                _now = [tuple(c) for c in (save_pages[_label] or [])]
+                if _now == baseline[_label]:
+                    del save_pages[_label]
+                elif _label not in touched:
+                    del save_pages[_label]
+                    preserved_untouched.append(_label)
+        for _label in preserved_untouched:
+            self._mw.log_message(
+                f'Event Editor: left {_label} exactly as written on disk — '
+                f'EVENTide cannot re-render its structure losslessly and '
+                f'it was not edited')
 
         scripts_path = self._map_dir / 'scripts.inc'
         text_path = self._map_dir / 'text.inc'
 
         try:
-            write_scripts_inc(save_pages, self._hidden_lines, self._texts, scripts_path)
-            # text.inc owns this map's dialogue, so the same label defined in
-            # scripts.inc too is a duplicate symbol and the build stops. This
-            # both clears damage already on disk and keeps a later paste from
-            # leaving any.
-            try:
-                from eventide.backend.eventide_utils import (
-                    strip_duplicate_text_blocks)
-                dropped = strip_duplicate_text_blocks(
-                    scripts_path, self._local_text_labels)
-                if dropped:
+            # With nothing to re-render (every label preserved verbatim) the
+            # file is not rewritten at all — a full rewrite normalizes line
+            # endings and whitespace across blocks nobody touched, which is
+            # exactly what verbatim-unless-edited forbids. Deleted-label
+            # stripping below edits the file surgically and still runs.
+            if save_pages:
+                write_scripts_inc(
+                    save_pages, self._hidden_lines, self._texts, scripts_path)
+                # text.inc owns this map's dialogue, so the same label defined
+                # in scripts.inc too is a duplicate symbol and the build
+                # stops. Only duplicates THIS save introduced (the paste flow)
+                # are cleaned up — ones already on disk at load are unrelated
+                # damage, shown in the repair banner and fixed only through
+                # the deliberate Repair action, never as a save side effect.
+                try:
+                    from eventide.backend.eventide_utils import (
+                        strip_duplicate_text_blocks)
+                    dropped = strip_duplicate_text_blocks(
+                        scripts_path, self._local_text_labels,
+                        ignore_labels=getattr(
+                            self, '_dup_texts_at_load', None))
+                    if dropped:
+                        self._mw.log_message(
+                            'Event Editor: removed '
+                            f'{len(dropped)} duplicate text block(s) from '
+                            f'scripts.inc ({", ".join(dropped)}) — they are '
+                            f'defined in text.inc and would fail the build.')
+                except Exception as e:
                     self._mw.log_message(
-                        'Event Editor: removed '
-                        f'{len(dropped)} duplicate text block(s) from '
-                        f'scripts.inc ({", ".join(dropped)}) — they are '
-                        f'defined in text.inc and would fail the build.')
-            except Exception as e:
-                self._mw.log_message(
-                    f'Event Editor: duplicate-text check failed: {e}')
+                        f'Event Editor: duplicate-text check failed: {e}')
+                # scripts.inc is hand-listed in event_scripts.s — make sure
+                # the map we just wrote is actually assembled. Only when
+                # something WAS written: an untouched save must not modify
+                # project files, event_scripts.s included.
+                self._ensure_map_inc_registered('scripts.inc')
             # Only write labels that came from this map's text.inc (or were
             # created during editing).  Global labels from data/text/*.inc
             # must NOT be dumped into the map's local text.inc.
@@ -16425,7 +17577,15 @@ class EventEditorTab(QWidget):
             for label, content in self._texts.items():
                 if label in self._local_text_labels:
                     local_texts[label] = content
-            if local_texts:
+            # Verbatim-unless-edited, text side: rewrite text.inc only when
+            # some local text actually changed since load. The writer
+            # re-renders wrapping/quoting, so an unconditional write changed
+            # bytes on maps nobody edited.
+            _texts_unchanged = (
+                not overwriting_external
+                and dict(local_texts) == getattr(
+                    self, '_texts_baseline', None))
+            if local_texts and not _texts_unchanged:
                 write_text_inc(local_texts, text_path)
                 # Self-heal: a map's text.inc is only assembled if
                 # event_scripts.s .include's it (a separate list from
@@ -16433,8 +17593,6 @@ class EventEditorTab(QWidget):
                 # that never had local text before — would leave every text
                 # label undefined at link. Register it if missing.
                 self._ensure_map_inc_registered('text.inc')
-            # scripts.inc is likewise hand-listed — make sure it's registered.
-            self._ensure_map_inc_registered('scripts.inc')
 
             # Dialogue borrowed from another map is not in local_texts above
             # and would otherwise be dropped without a word.
@@ -16475,26 +17633,34 @@ class EventEditorTab(QWidget):
                             f'from scripts.inc.')
                 self._deleted_script_labels = set()
 
-            # Self-heal: remove any leftover NULL:: / NULL_Text:: (or 0/0x0)
-            # stub block a prior bug may have written — NULL:: is a reserved
-            # symbol that hard-breaks the build. Safe: only exact sentinel
-            # labels match, and the writers above never emit them anymore.
-            if _strip_sentinel_blocks(scripts_path):
-                self._mw.log_message(
-                    'Event Editor: removed a leftover NULL:: stub block that '
-                    'was breaking the build.')
-            _strip_sentinel_blocks(text_path)
+            # Leftover NULL:: stub blocks (an old bug's damage) are NOT
+            # stripped here anymore: saving must never modify content the
+            # user didn't touch. They are detected at load, shown in the
+            # repair banner, and removed only through the deliberate Repair
+            # action (_on_repair_script_issues). The writers above never
+            # emit them, so a save cannot introduce new ones.
 
             # Split objects back into their original map.json arrays
             (obj_events, coord_events, bg_events,
              normalised_ids) = self._serialise_events_for_map_json()
-            self._map_data['object_events'] = obj_events
-            self._map_data['coord_events'] = coord_events
-            self._map_data['bg_events'] = bg_events
+            # A key the file never had is not invented just to hold an empty
+            # list — an untouched save must not add "coord_events": [] to a
+            # map.json that managed without it. (Stock maps always carry all
+            # three keys; this matters for hand-trimmed or imported ones.)
+            for _key, _arr in (('object_events', obj_events),
+                               ('coord_events', coord_events),
+                               ('bg_events', bg_events)):
+                if _arr or _key in self._map_data:
+                    self._map_data[_key] = _arr
             map_json = self._map_dir / 'map.json'
-            with map_json.open('w', encoding='utf-8', newline='\n') as fh:
+            # Written to a sibling file and swapped in, so a failure midway
+            # (full disk, crash) can never leave a truncated map.json next
+            # to an already-updated scripts.inc.
+            map_json_tmp = self._map_dir / 'map.json.tmp'
+            with map_json_tmp.open('w', encoding='utf-8', newline='\n') as fh:
                 json.dump(self._map_data, fh, indent=2)
                 fh.write('\n')
+            os.replace(map_json_tmp, map_json)
 
             # The write succeeded, so the local_id repairs that went into the
             # file can now safely be reflected in the live objects. Doing this

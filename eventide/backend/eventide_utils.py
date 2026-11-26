@@ -425,7 +425,8 @@ def _strip_braille_prefix(text: str) -> str:
 
 
 def strip_duplicate_text_blocks(scripts_inc_path: Path,
-                                local_text_labels) -> list[str]:
+                                local_text_labels,
+                                ignore_labels=None) -> list[str]:
     """Remove text blocks from scripts.inc for labels that text.inc defines.
 
     A label can only be defined once in the assembled source. `text.inc` owns
@@ -442,17 +443,39 @@ def strip_duplicate_text_blocks(scripts_inc_path: Path,
     duplicate lands it survives every later save; a plain reload-and-save does
     NOT clear it.
 
-    So the save path asks for them to be removed. Returns the labels dropped.
+    So the save path asks for them to be removed — but ONLY the ones the
+    save itself introduced: *ignore_labels* names duplicates that were
+    already on disk when the map was loaded, and those are left alone.
+    Pre-existing damage is repaired through the editor's deliberate Repair
+    action, never as a side effect of saving. Returns the labels dropped.
     """
-    if not scripts_inc_path.exists():
-        return []
+    owned = ({str(x) for x in (local_text_labels or ())}
+             - {str(x) for x in (ignore_labels or ())})
+    removed, out = _scan_duplicate_text_blocks(scripts_inc_path, owned)
+    if removed:
+        scripts_inc_path.write_text(''.join(out), encoding='utf-8',
+                                    newline='')
+    return removed
+
+
+def find_duplicate_text_blocks(scripts_inc_path: Path,
+                               local_text_labels) -> list[str]:
+    """Detection-only twin of ``strip_duplicate_text_blocks``: returns the
+    labels of text blocks in scripts.inc that text.inc also defines, without
+    writing anything."""
     owned = {str(x) for x in (local_text_labels or ())}
-    if not owned:
-        return []
+    found, _ = _scan_duplicate_text_blocks(scripts_inc_path, owned)
+    return found
+
+
+def _scan_duplicate_text_blocks(scripts_inc_path: Path, owned: set):
+    """Shared scan: returns (duplicate_labels, file_lines_without_them)."""
+    if not owned or not scripts_inc_path.exists():
+        return [], []
     try:
         lines = scripts_inc_path.read_text(encoding='utf-8').splitlines(True)
     except OSError:
-        return []
+        return [], []
 
     label_re = re.compile(r'^([A-Za-z0-9_]+)::')
     body_re = re.compile(r'^\s*\.(string|braille)\b')
@@ -483,10 +506,7 @@ def strip_duplicate_text_blocks(scripts_inc_path: Path,
         out.extend(lines[i:j])
         i = j
 
-    if removed:
-        scripts_inc_path.write_text(''.join(out), encoding='utf-8',
-                                    newline='')
-    return removed
+    return removed, out
 
 
 def write_text_inc(texts: dict, path: Path):

@@ -472,6 +472,17 @@ class RegionMapTab(QWidget):
         self.btn_delete_region.clicked.connect(self._on_delete_region)
 
     # Track which cell is selected — (grid_x, grid_y)
+
+        # The mouse wheel must never change a value (CLAUDE.md, UI/UX Rules).
+        # A two-finger scroll over Chrome Remote Desktop crossing a spin
+        # box or dropdown would otherwise edit the project in passing — it
+        # was moving NPCs in the Event Editor until 2026-11-25.
+        try:
+            from ui.custom_widgets.scroll_guard import install_scroll_guard_recursive
+            install_scroll_guard_recursive(self)
+        except Exception:
+            pass
+
     _selected_cell = None
 
     # ─────────────────────────────────────────────────────────────────────────

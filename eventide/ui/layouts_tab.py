@@ -257,6 +257,16 @@ class LayoutsTab(QWidget):
     # Project loading
     # ─────────────────────────────────────────────────────────────────────────
 
+        # The mouse wheel must never change a value (CLAUDE.md, UI/UX Rules).
+        # A two-finger scroll over Chrome Remote Desktop crossing a spin
+        # box or dropdown would otherwise edit the project in passing — it
+        # was moving NPCs in the Event Editor until 2026-11-25.
+        try:
+            from ui.custom_widgets.scroll_guard import install_scroll_guard_recursive
+            install_scroll_guard_recursive(self)
+        except Exception:
+            pass
+
     def load_project(self, project_info: dict):
         self.project_info = project_info
         project_dir = project_info.get("dir", "")
