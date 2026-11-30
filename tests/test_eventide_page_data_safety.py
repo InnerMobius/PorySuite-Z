@@ -395,13 +395,14 @@ STACKED_SCRIPTS = (
 )
 
 
-def _make_stacked_tab(qapp, tmp_path, monkeypatch):
+def _make_stacked_tab(qapp, tmp_path, monkeypatch, map_data=None):
     (tmp_path / 'asm' / 'macros').mkdir(parents=True, exist_ok=True)
     (tmp_path / 'asm' / 'macros' / 'event.inc').write_text(
         "\t.macro msgbox text:req, type=0\n\t.endm\n", encoding='utf-8')
     d = tmp_path / 'data' / 'maps' / 'Woods'
     d.mkdir(parents=True, exist_ok=True)
-    (d / 'map.json').write_text(json.dumps(STACKED_MAP), encoding='utf-8')
+    (d / 'map.json').write_text(json.dumps(map_data or STACKED_MAP),
+                                encoding='utf-8')
     (d / 'scripts.inc').write_text(STACKED_SCRIPTS, encoding='utf-8')
     (d / 'text.inc').write_text('', encoding='utf-8')
     for name in ('information', 'warning', 'critical'):
@@ -430,18 +431,37 @@ def _make_stacked_tab(qapp, tmp_path, monkeypatch):
     return t, d
 
 
-def test_stacked_triggers_have_distinct_identities(qapp, tmp_path,
+def test_stacked_triggers_load_as_one_staged_event(qapp, tmp_path,
                                                    monkeypatch):
-    """Same tile + same script is a legitimate engine shape (a staged
-    trigger stack); the two events must never look like one to
-    selection-restore."""
+    """Same tile + same variable + distinct values is the engine's staging
+    shape — since Phase 2 it loads as ONE event whose pages are the stages,
+    with a stable identity of its own. Both underlying rows survive intact
+    (the save test below proves they both reach disk)."""
     tab, _ = _make_stacked_tab(qapp, tmp_path, monkeypatch)
     trigs = [o for o in tab._objects if o.get('_event_type') == 'coord']
-    assert len(trigs) == 2
+    assert len(trigs) == 1, 'the stack is one event now'
+    group = trigs[0]
+    rows = group.get('_stage_rows') or []
+    assert len(rows) == 2, 'both map.json rows are kept, in stage order'
+    assert [r['var_value'] for r in rows] == ['0', '1']
+    key = tab._object_identity(group)
+    assert key is not None
+    assert tab._find_object_by_identity(key) == tab._objects.index(group)
+
+
+def test_unrelated_same_tile_triggers_keep_distinct_identities(
+        qapp, tmp_path, monkeypatch):
+    """Two triggers sharing a tile under DIFFERENT variables are unrelated
+    events: they must never group, and selection-restore must never confuse
+    them."""
+    other = json.loads(json.dumps(STACKED_MAP))
+    other['coord_events'][1]['var'] = 'VAR_0x40F2'
+    tab, _ = _make_stacked_tab(qapp, tmp_path, monkeypatch, map_data=other)
+    trigs = [o for o in tab._objects if o.get('_event_type') == 'coord']
+    assert len(trigs) == 2, 'different variables never group'
     k0 = tab._object_identity(trigs[0])
     k1 = tab._object_identity(trigs[1])
-    assert k0 != k1, 'stacked triggers collapsed to one identity'
-    # And the finder resolves each key to its own event.
+    assert k0 != k1, 'unrelated triggers collapsed to one identity'
     i0 = tab._find_object_by_identity(k0)
     i1 = tab._find_object_by_identity(k1)
     assert i0 != i1

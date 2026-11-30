@@ -9,6 +9,7 @@ populated when load_project_constants(root_dir) is called.
 """
 
 import hashlib
+import os
 import re
 from pathlib import Path
 from collections import OrderedDict
@@ -453,8 +454,9 @@ def strip_duplicate_text_blocks(scripts_inc_path: Path,
              - {str(x) for x in (ignore_labels or ())})
     removed, out = _scan_duplicate_text_blocks(scripts_inc_path, owned)
     if removed:
-        scripts_inc_path.write_text(''.join(out), encoding='utf-8',
-                                    newline='')
+        # newline='' keeps each line's original ending; atomic so a
+        # failure can never leave a half-stripped file.
+        write_file_atomically(scripts_inc_path, ''.join(out), newline='')
     return removed
 
 
@@ -509,6 +511,67 @@ def _scan_duplicate_text_blocks(scripts_inc_path: Path, owned: set):
     return removed, out
 
 
+def split_label_blocks(text: str) -> "OrderedDict[str, str]":
+    """Split ``.inc`` text into ``{label: exact block text}``.
+
+    A block runs from its ``Label::`` line up to (not including) the next
+    label line. Leading lines before the first label are dropped. Used by
+    Raw Pages to show and splice a script's ON-DISK bytes without ever
+    parsing and re-rendering them.
+    """
+    label_re = re.compile(r'^([A-Za-z0-9_]+)::')
+    blocks: "OrderedDict[str, list[str]]" = OrderedDict()
+    current: str | None = None
+    for line in text.splitlines(keepends=True):
+        m = label_re.match(line)
+        if m:
+            current = m.group(1)
+            blocks[current] = []
+        if current is not None:
+            blocks[current].append(line)
+    return OrderedDict((k, ''.join(v)) for k, v in blocks.items())
+
+
+class RawBlock:
+    """A label's content as EXACT text, not command tuples.
+
+    ``write_scripts_inc`` splices ``text`` in verbatim where it would
+    otherwise render the label's commands — how a Raw Page edit keeps the
+    user's own formatting and comments byte-for-byte.
+    """
+    __slots__ = ('text',)
+
+    def __init__(self, text: str):
+        self.text = text if text.endswith('\n') else text + '\n'
+
+    def lines(self) -> list[str]:
+        return self.text.splitlines(keepends=True)
+
+
+def write_file_atomically(path: Path, text: str, newline: str = '\n'):
+    """All-or-nothing file write: render to a sibling ``.tmp``, swap it in.
+
+    ``open('w')`` on the real file truncates it the moment it opens, so a
+    failure partway through writing (disk full, permission loss) destroyed
+    everything after the failure point — reproduced 2026-11-26: a
+    simulated disk-full mid-save erased every later event block from
+    scripts.inc. ``os.replace`` is atomic on the same volume, so with this
+    the original survives any failure and the new content only ever
+    appears whole.
+    """
+    tmp = path.with_name(path.name + '.tmp')
+    try:
+        with tmp.open('w', encoding='utf-8', newline=newline) as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def write_text_inc(texts: dict, path: Path):
     """Write the label->text mapping back to text.inc.
 
@@ -522,8 +585,7 @@ def write_text_inc(texts: dict, path: Path):
         lines.append(f"{label}::\n")
         lines.extend(text_body_lines(text))
         lines.append("\n")
-    with path.open('w', encoding='utf-8', newline='\n') as fh:
-        fh.writelines(lines)
+    write_file_atomically(path, ''.join(lines))
 
 
 _TEXT_LABEL_RE = re.compile(r'^([A-Za-z0-9_]+)::')
@@ -889,6 +951,73 @@ def lower_conditions_to_gotos(conditions: list, page_label: str,
 
 
 _CONDITION_GOTOS = frozenset(_NEGATE_GOTO.keys())
+
+
+def _cond_interval(cond: tuple):
+    """A numeric comparison condition as ``(var, lo, hi)`` over the GBA
+    variable range 0..65535, or None where it is not a plain interval
+    (flags, ``ne``, named values)."""
+    if not cond or len(cond) < 3:
+        return None
+    cmd = str(cond[0])
+    try:
+        v = int(str(cond[2]), 0)
+    except (TypeError, ValueError):
+        return None
+    var = str(cond[1])
+    if cmd == 'goto_if_eq':
+        return (var, v, v)
+    if cmd == 'goto_if_lt':
+        return (var, 0, v - 1)
+    if cmd == 'goto_if_ge':
+        return (var, v, 65535)
+    if cmd == 'goto_if_le':
+        return (var, 0, v)
+    if cmd == 'goto_if_gt':
+        return (var, v + 1, 65535)
+    return None
+
+
+def cond_implies(a: tuple, b: tuple) -> bool:
+    """True when condition *b* holding GUARANTEES condition *a* holds —
+    only where that is provable, never a guess.
+
+    Provable cases: the identical condition; two numeric comparisons on
+    the same variable whose intervals nest (``is at least 1`` is implied
+    by ``is exactly 2``); and ``is NOT w`` implied by an interval that
+    excludes *w*. Everything else (different variables, flags vs.
+    variables, named values) returns False: unknown, not shadowed.
+    """
+    a, b = tuple(a or ()), tuple(b or ())
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    ib = _cond_interval(b)
+    if ib is None:
+        return False
+    ia = _cond_interval(a)
+    if ia is not None:
+        return (ia[0] == ib[0] and ia[1] <= ib[1] and ib[2] <= ia[2])
+    if str(a[0]) == 'goto_if_ne' and len(a) >= 3 and str(a[1]) == ib[0]:
+        try:
+            w = int(str(a[2]), 0)
+        except (TypeError, ValueError):
+            return False
+        return w < ib[1] or w > ib[2]
+    return False
+
+
+def page_shadowed_by(earlier_conds: list, later_conds: list) -> bool:
+    """True when the LATER condition page can provably never run because
+    the EARLIER page (checked first) matches whenever the later one
+    would. Sound, not complete: every earlier condition must be implied
+    by some later condition, so a False only means "not provably dead"."""
+    earlier = [tuple(c) for c in (earlier_conds or []) if c]
+    later = [tuple(c) for c in (later_conds or []) if c]
+    if not earlier or not later:
+        return False
+    return all(any(cond_implies(a, b) for b in later) for a in earlier)
 
 
 def gather_condition_selectors(entry_label: str, scripts: dict,
@@ -2389,9 +2518,20 @@ def _render_label_block(
                 cmd_lines,
                 page.get('hidden_lines') or hidden_lines.get(page_label, []),
             )
-            out.extend(merged)
             if page_label not in falls and _needs_end_terminator(merged):
+                # Trailing blank hidden lines here are the block
+                # SEPARATOR the parser swallowed; appending `end` after
+                # them pulls them INSIDE the block, adding one blank per
+                # save/reload cycle forever. Drop them — the separator
+                # is re-added right below. Blocks that carry their own
+                # terminator never reach this branch, so untouched maps
+                # still render byte-identically.
+                while merged and not str(merged[-1]).strip():
+                    merged.pop()
+                out.extend(merged)
                 out.append('end\n')
+            else:
+                out.extend(merged)
             out.append('\n')
     else:
         # New format: flat list of command tuples
@@ -2403,9 +2543,14 @@ def _render_label_block(
         merged = merge_hidden_lines(
             cmd_lines, hidden_lines.get(label, []),
         )
-        out.extend(merged)
         if label not in falls and _needs_end_terminator(merged):
+            # Same separator-relocation guard as the page branch above.
+            while merged and not str(merged[-1]).strip():
+                merged.pop()
+            out.extend(merged)
             out.append('end\n')
+        else:
+            out.extend(merged)
         out.append('\n')
 
     return out
@@ -2482,11 +2627,13 @@ def write_scripts_inc(
         # No existing file — write everything from scratch
         out_lines: list[str] = []
         for label, data in pages.items():
-            out_lines.extend(
-                _render_label_block(label, data, hidden_lines, texts)
-            )
-        with scripts_inc_path.open('w', encoding='utf-8', newline='\n') as fh:
-            fh.writelines(out_lines)
+            if isinstance(data, RawBlock):
+                out_lines.extend(data.lines())
+            else:
+                out_lines.extend(
+                    _render_label_block(label, data, hidden_lines, texts)
+                )
+        write_file_atomically(scripts_inc_path, ''.join(out_lines))
         return
 
     # Parse existing file into label blocks.
@@ -2529,8 +2676,15 @@ def write_scripts_inc(
 
     for block_label, block_lines in blocks:
         if block_label and block_label in pages:
+            data = pages[block_label]
+            if isinstance(data, RawBlock):
+                # A Raw Page edit: the user's exact text, spliced in
+                # verbatim — never parsed-and-re-rendered.
+                out_lines.extend(data.lines())
+                written_labels.add(block_label)
+                continue
             rendered = _render_label_block(
-                block_label, pages[block_label], hidden_lines, texts,
+                block_label, data, hidden_lines, texts,
                 fallthrough,
             )
             # Keep the ORIGINAL `Label::` line verbatim. _render_label_block
@@ -2550,9 +2704,11 @@ def write_scripts_inc(
     for label, data in pages.items():
         if label not in written_labels:
             out_lines.append('\n')
-            out_lines.extend(
-                _render_label_block(label, data, hidden_lines, texts)
-            )
+            if isinstance(data, RawBlock):
+                out_lines.extend(data.lines())
+            else:
+                out_lines.extend(
+                    _render_label_block(label, data, hidden_lines, texts)
+                )
 
-    with scripts_inc_path.open('w', encoding='utf-8', newline='\n') as fh:
-        fh.writelines(out_lines)
+    write_file_atomically(scripts_inc_path, ''.join(out_lines))

@@ -23,6 +23,9 @@ class ConstantsManager:
     MOVES: list[str] = []
     FLAGS: list[str] = []
     VARS: list[str] = []
+    # Unfiltered (hex-named constants included) — see canonical_flag_or_var.
+    FLAGS_ALL: list[str] = []
+    VARS_ALL: list[str] = []
 
     # ── Audio ────────────────────────────────────────────────────────────────
     MUSIC: list[str] = []           # MUS_*
@@ -135,6 +138,15 @@ class ConstantsManager:
             exclude=[r'^VAR_TEMP_', r'^TEMP_VARS_', r'^VAR_OBJ_GFX_ID_',
                      r'^VAR_0x', r'^VARS_', r'^SPECIAL_VARS_',
                      r'^VAR_SPECIAL_', r'_START$', r'_END$', r'_COUNT$'])
+
+        # UNFILTERED flag/var name lists — canonical_flag_or_var() matches
+        # typed text against these, because the hex-named constants
+        # (VAR_0x402C, FLAG_0x020) are exactly the ones the dropdown
+        # filters hide, and exactly the ones users type by hand.
+        cls.FLAGS_ALL = cls._from_header(root, 'include/constants/flags.h',
+                                         'FLAG_')
+        cls.VARS_ALL = cls._from_header(root, 'include/constants/vars.h',
+                                        'VAR_')
 
         # Weather constants from weather.h
         cls.WEATHER = cls._from_header(root, 'include/constants/weather.h', 'WEATHER_')
@@ -321,6 +333,49 @@ class ConstantsManager:
                     seen.add(name)
                     results.append(name)
         return sorted(results)
+
+    # ════════════════════════════════════════════════════════════════════════
+    # Helper — canonical flag/var constant for free-typed text
+    # ════════════════════════════════════════════════════════════════════════
+
+    @classmethod
+    def canonical_flag_or_var(cls, text: str, prefix: str) -> str:
+        """The project constant for what a user typed into a flag/variable
+        box. The script and map.json need a real C constant, so the raw
+        text '402C' would break the build; this returns what they meant:
+
+        - '402C', '0x402c', 'var_0x402C' → 'VAR_0x402C' (vars.h spelling
+          when the project defines it, the constructed name otherwise);
+        - a known name in the wrong case → its exact header spelling;
+        - anything else (named constants, all-letter tokens) → unchanged.
+
+        ``prefix`` is 'VAR_' or 'FLAG_'. Never raises; safe before load().
+        """
+        t = (text or '').strip()
+        if not t or prefix not in ('VAR_', 'FLAG_'):
+            return t
+        names = cls.VARS_ALL if prefix == 'VAR_' else cls.FLAGS_ALL
+        if t in names:
+            return t
+        ci = {n.lower(): n for n in names}
+        hit = ci.get(t.lower())
+        if hit:
+            return hit
+        # A bare id is only treated as hex when it could not be a NAME the
+        # hex rewrite would mangle: it carries 0x, this family's prefix, or
+        # at least one decimal digit ('402C' yes, 'FADE' no — all-letter
+        # tokens stay). Only this family's own prefix is stripped, so
+        # 'FLAG_20' typed into a variable box is left alone.
+        m = re.match(rf'^(?:{prefix})?(?:0X)?([0-9A-F]{{1,4}})$', t,
+                     re.IGNORECASE)
+        if m:
+            digits = m.group(1)
+            low = t.lower()
+            if ('0x' in low or low.startswith(prefix.lower())
+                    or any(c.isdigit() for c in digits)):
+                cand = f'{prefix}0x{digits.upper()}'
+                return ci.get(cand.lower(), cand)
+        return t
 
     # ════════════════════════════════════════════════════════════════════════
     # Helper — human-readable constant name

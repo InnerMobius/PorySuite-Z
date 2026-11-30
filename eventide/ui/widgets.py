@@ -14,12 +14,31 @@ from PyQt6.QtCore import QTimer
 from PyQt6.QtGui import QPixmap, QImage
 
 
+# ── The project's own display names ─────────────────────────────────────────
+# A constant's REAL name in this project (the item name the player reads, the
+# trainer's class and name) rather than one derived from the constant's
+# spelling. Projects rename things without renaming constants, so deriving
+# "Potion" from ITEM_POTION shows a name the game no longer uses anywhere.
+# Populated from the project's data by whoever owns it (the event editor's
+# _set_display_data); empty until then, and every picker then falls back to
+# the derived spelling exactly as before.
+_PRETTY_NAMES: dict[str, str] = {}
+
+
+def set_pretty_names(names: dict) -> None:
+    """Install ``{constant: display name}`` for pickers built from now on."""
+    global _PRETTY_NAMES
+    _PRETTY_NAMES = dict(names or {})
+
+
 class ConstantPicker(QComboBox):
     """Searchable combo box for selecting from a list of constants.
 
     Supports type-ahead filtering. If ``show_pretty`` is True, items display
     as ``Poke Ball  (ITEM_POKE_BALL)`` but the value returned by
-    ``selected_constant()`` is always the raw constant.
+    ``selected_constant()`` is always the raw constant. The pretty part is
+    the project's own display name when one is installed (see
+    ``set_pretty_names``), so a renamed item reads as the game names it.
 
     Usage::
 
@@ -49,7 +68,8 @@ class ConstantPicker(QComboBox):
         for c in self._raw_constants:
             hit = next((p for p in self._prefixes if c.startswith(p)), '')
             if show_pretty and self._prefixes:
-                pretty = c[len(hit):].replace('_', ' ').title() if hit else c
+                pretty = _PRETTY_NAMES.get(c) or (
+                    c[len(hit):].replace('_', ' ').title() if hit else c)
                 display = f'{pretty}  ({c})'
             else:
                 display = c
@@ -132,8 +152,19 @@ class ConstantPicker(QComboBox):
         # Maybe the user typed a raw constant directly
         if text in self._raw_constants:
             return text
-        # Or typed something custom — return as-is
-        return text.strip()
+        # Or typed something custom. For a flag/variable family, a bare
+        # hex id ('402C', '0x402c') is canonicalized to the project's
+        # constant (VAR_0x402C): scripts and map.json need a C-visible
+        # name, and the raw text would break the game build.
+        text = text.strip()
+        for p in self._prefixes:
+            if p in ('VAR_', 'FLAG_'):
+                from eventide.backend.constants_manager import (
+                    ConstantsManager)
+                fixed = ConstantsManager.canonical_flag_or_var(text, p)
+                if fixed != text:
+                    return fixed
+        return text
 
     def set_constant(self, raw: str) -> None:
         """Set the picker to the given raw constant."""

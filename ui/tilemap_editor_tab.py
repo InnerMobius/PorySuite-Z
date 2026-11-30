@@ -10,16 +10,21 @@ Features:
 - Click/drag to place tiles on the tilemap
 - Palette and flip controls per-tile
 - Grid overlay toggle
-- Zoom in/out
+- Zoom 1-8x in REAL screen pixels (1 = 1:1), by the toolbar box or Ctrl+wheel
+- Dump the composed tilemap to a plain unindexed RGBA PNG
 - Save back to .bin
 """
 
 from __future__ import annotations
 
+import logging
+import math
 import os
 from typing import Optional
 
-from PyQt6.QtCore import Qt, QPoint, QRect, QSize, pyqtSignal
+from PyQt6.QtCore import (
+    Qt, QEvent, QRect, QSize, QStandardPaths, pyqtSignal,
+)
 from PyQt6.QtGui import (
     QColor, QImage, QPainter, QPen, QPixmap, QWheelEvent,
 )
@@ -32,6 +37,15 @@ from PyQt6.QtWidgets import (
 
 
 TILE_PX = 8
+
+#: Lowest and highest zoom the canvas accepts. The toolbar's Zoom box uses the
+#: same pair, so Ctrl+wheel and the box can never disagree about the range.
+ZOOM_MIN = 1
+ZOOM_MAX = 8
+
+# Debug output goes to the application log (crashlog installs the root file
+# handler), never to the console — see CLAUDE.md → Debug Logging.
+_log = logging.getLogger("TilemapEditor")
 
 
 class _NoScrollCombo(QComboBox):
@@ -376,7 +390,16 @@ class PaletteEditorWidget(QWidget):
 
 
 class TilemapCanvas(QWidget):
-    """Renders and allows editing of a tilemap."""
+    """Renders and allows editing of a tilemap.
+
+    Zoom is measured in REAL screen pixels, not Qt's logical ones. Zoom 1 puts
+    one source pixel on one screen pixel; zoom n puts it on an n×n block. On a
+    display scaled past 100% those two units differ — Qt multiplies every
+    logical pixel by the device pixel ratio — so the widget is sized
+    ``image × zoom ÷ ratio`` logical pixels and the painter is pre-scaled by
+    ``1 ÷ ratio``, which makes one painter unit one real pixel. Everything
+    below therefore draws in real pixels.
+    """
 
     tile_clicked = pyqtSignal(int, int)    # col, row — left button
     tile_hovered = pyqtSignal(int, int)    # col, row
@@ -388,6 +411,9 @@ class TilemapCanvas(QWidget):
     region_selected = pyqtSignal(int, int, int, int)
     # Middle-click on a cell triggers a flood fill from that origin.
     fill_requested = pyqtSignal(int, int)  # col, row
+    # Zoom changed from inside the canvas (Ctrl+wheel). The tab mirrors it
+    # into the toolbar's Zoom box so the two never drift apart.
+    zoom_changed = pyqtSignal(int)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -426,12 +452,43 @@ class TilemapCanvas(QWidget):
         self._refresh()
 
     def set_zoom(self, z: int):
-        self._zoom = max(1, min(8, z))
+        z = max(ZOOM_MIN, min(ZOOM_MAX, int(z)))
+        changed = (z != self._zoom)
+        self._zoom = z
         self._update_size()
         self.update()
+        if changed:
+            self.zoom_changed.emit(z)
 
     def zoom(self) -> int:
         return self._zoom
+
+    def rendered_image(self) -> Optional[QImage]:
+        """The composed tilemap at 1:1 — one image pixel per source pixel.
+
+        Zoom is a view setting and never touches this, so a dump taken from
+        here is the tilemap's true size whatever the screen is showing.
+        """
+        return self._rendered
+
+    def _device_pixel_ratio(self) -> float:
+        """How many REAL screen pixels Qt puts in one logical pixel here.
+
+        The ONE place the ratio is read. It is 1.0 on an unscaled display and
+        1.25 / 1.5 / 2.0 on a scaled one, and it is why "zoom 1" used to come
+        out enlarged: the old code did its arithmetic in logical pixels, which
+        Qt then multiplied again on the way to the screen.
+        """
+        try:
+            dpr = float(self.devicePixelRatioF())
+        except Exception:
+            dpr = 1.0
+        return dpr if dpr > 0 else 1.0
+
+    def _overlay_pen_width(self) -> int:
+        """Pen width, in real pixels, that keeps overlays looking the same
+        thickness as they did when drawing happened in logical pixels."""
+        return max(1, int(round(self._device_pixel_ratio())))
 
     def set_show_grid(self, show: bool):
         self._show_grid = show
@@ -446,6 +503,15 @@ class TilemapCanvas(QWidget):
             self._rendered = render_tilemap(
                 self._tilemap, self._sheet, self._palettes,
                 tile_offset=self._tile_offset)
+            # Recorded because the one number that decides whether "zoom 1"
+            # really is 1:1 is invisible from inside the app and differs per
+            # machine. If a user ever reports it looking wrong again, this
+            # line in the application log says what the display was doing.
+            _log.debug(
+                "tilemap rendered %dx%d source px; zoom %d; "
+                "device pixel ratio %s",
+                self._rendered.width(), self._rendered.height(),
+                self._zoom, self._device_pixel_ratio())
         else:
             self._rendered = None
         self._update_size()
@@ -487,29 +553,66 @@ class TilemapCanvas(QWidget):
         self.update()
 
     def _update_size(self):
+        """Size the widget so the tilemap covers exactly ``image × zoom`` REAL
+        screen pixels.
+
+        Widget sizes are in logical pixels, which Qt multiplies by the device
+        pixel ratio on the way to the screen, so the logical size is the real
+        one divided by that ratio. Rounded UP: a widget a fraction of a pixel
+        too wide shows a hairline of background, while one a fraction too
+        narrow clips the tilemap's last column.
+        """
         if self._rendered:
-            w = self._rendered.width() * self._zoom
-            h = self._rendered.height() * self._zoom
-            self.setFixedSize(w, h)
+            dpr = self._device_pixel_ratio()
+            dev_w = self._rendered.width() * self._zoom
+            dev_h = self._rendered.height() * self._zoom
+            self.setFixedSize(max(1, math.ceil(dev_w / dpr)),
+                              max(1, math.ceil(dev_h / dpr)))
         else:
             self.setFixedSize(256, 160)
 
-    def _tile_at(self, pos: QPoint):
+    def _tile_at(self, pos):
+        """(col, row) under a mouse position. *pos* arrives in logical pixels;
+        the grid it is measured against is in real ones."""
         if not self._tilemap:
             return -1, -1
-        col = pos.x() // (TILE_PX * self._zoom)
-        row = pos.y() // (TILE_PX * self._zoom)
+        dpr = self._device_pixel_ratio()
+        step = TILE_PX * self._zoom
+        col = int((pos.x() * dpr) // step)
+        row = int((pos.y() * dpr) // step)
         if 0 <= col < self._tilemap.width and 0 <= row < self._tilemap.height:
             return col, row
         return -1, -1
 
     # -- Events --
 
+    def showEvent(self, event):
+        # The ratio is only knowable once the widget belongs to a window, and
+        # it changes again if the window is dragged to a differently scaled
+        # monitor, so the size is recomputed rather than trusted from __init__.
+        self._update_size()
+        super().showEvent(event)
+
+    def event(self, e):
+        if e.type() == QEvent.Type.DevicePixelRatioChange:
+            _log.debug("device pixel ratio now %s — resizing canvas for "
+                       "zoom %d", self._device_pixel_ratio(), self._zoom)
+            self._update_size()
+            self.update()
+        return super().event(e)
+
     def paintEvent(self, event):
         if not self._rendered:
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
+        # One painter unit is now one REAL screen pixel, so every coordinate
+        # below is in real pixels and zoom n is exactly n of them per source
+        # pixel. Nearest-neighbour throughout — these are pixel-art tiles.
+        dpr = self._device_pixel_ratio()
+        if dpr != 1.0:
+            p.scale(1.0 / dpr, 1.0 / dpr)
+        pw = self._overlay_pen_width()
         z = self._zoom
         p.drawImage(
             QRect(0, 0, self._rendered.width() * z, self._rendered.height() * z),
@@ -517,7 +620,7 @@ class TilemapCanvas(QWidget):
         )
 
         if self._show_grid and self._tilemap:
-            p.setPen(QPen(QColor(255, 255, 255, 40), 1))
+            p.setPen(QPen(QColor(255, 255, 255, 40), pw))
             tw = self._tilemap.width
             th = self._tilemap.height
             tile_z = TILE_PX * z
@@ -540,7 +643,7 @@ class TilemapCanvas(QWidget):
             cw = min(sw, self._tilemap.width - self._hover_col)
             ch = min(sh, self._tilemap.height - self._hover_row)
             if cw > 0 and ch > 0:
-                p.setPen(QPen(QColor(255, 255, 255, 120), 1,
+                p.setPen(QPen(QColor(255, 255, 255, 120), pw,
                               Qt.PenStyle.DashLine))
                 p.drawRect(
                     self._hover_col * tile_z,
@@ -558,7 +661,7 @@ class TilemapCanvas(QWidget):
             c1, r1 = self._sel_cursor
             lo_c, hi_c = min(c0, c1), max(c0, c1)
             lo_r, hi_r = min(r0, r1), max(r0, r1)
-            p.setPen(QPen(QColor(255, 220, 0), 2))
+            p.setPen(QPen(QColor(255, 220, 0), 2 * pw))
             p.drawRect(
                 lo_c * tile_z, lo_r * tile_z,
                 (hi_c - lo_c + 1) * tile_z,
@@ -577,14 +680,14 @@ class TilemapCanvas(QWidget):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:
-            col, row = self._tile_at(event.pos())
+            col, row = self._tile_at(event.position())
             if col >= 0:
                 self._painting = True
                 self.tile_clicked.emit(col, row)
                 if self._paint_callback:
                     self._paint_callback(col, row)
         elif event.button() == Qt.MouseButton.RightButton:
-            col, row = self._tile_at(event.pos())
+            col, row = self._tile_at(event.position())
             if col < 0:
                 return
             # Shift+right-click+drag = rubber-band region selection
@@ -602,12 +705,12 @@ class TilemapCanvas(QWidget):
             # Middle-click — flood-fill from this cell. The tab
             # decides what to fill with (always the current SINGLE
             # tile per the agreed UX, never the multi-tile stamp).
-            col, row = self._tile_at(event.pos())
+            col, row = self._tile_at(event.position())
             if col >= 0:
                 self.fill_requested.emit(col, row)
 
     def mouseMoveEvent(self, event):
-        col, row = self._tile_at(event.pos())
+        col, row = self._tile_at(event.position())
         if col >= 0:
             self.tile_hovered.emit(col, row)
             # Track hover for the stamp-ghost overlay. Only repaint
@@ -857,6 +960,7 @@ class TilemapEditorTab(QWidget):
         self._tool = "paint"  # "paint" or "pick"
         self._tile_offset = 0  # VRAM tile offset for current sheet
         self._last_open_dir = ""  # remembers last Open dialog folder
+        self._last_dump_dir = ""  # remembers last Dump as PNG folder
 
         # ── Undo/redo (Ctrl+Z / Ctrl+Y) ─────────────────────────────────────
         # A drag-paint stroke is a single undo step. _current_stroke
@@ -979,6 +1083,20 @@ class TilemapEditorTab(QWidget):
         self._btn_reveal.clicked.connect(self._on_reveal_in_folder)
         tb.addWidget(self._btn_reveal)
 
+        self._btn_dump_png = QPushButton("Dump as PNG…")
+        self._btn_dump_png.setToolTip(
+            "Save a picture of this tilemap — the whole composed image, "
+            "exactly as the canvas draws it, at its true size (one image "
+            "pixel per tilemap pixel, whatever the Zoom box says).\n\n"
+            "Written as a plain 32-bit RGBA PNG with no colour table, so "
+            "any image viewer or editor opens it. The grid lines and "
+            "selection outlines are editing aids and are left out.\n\n"
+            "This is a copy for you to keep — it changes nothing in the "
+            "project, and you choose where it goes.")
+        self._btn_dump_png.setEnabled(False)
+        self._btn_dump_png.clicked.connect(self._on_dump_png)
+        tb.addWidget(self._btn_dump_png)
+
         self._btn_autofix = QPushButton("Auto-Fix Palettes")
         self._btn_autofix.setToolTip(
             "Scan every tile in this tilemap and set its sub-palette bits "
@@ -1037,8 +1155,14 @@ class TilemapEditorTab(QWidget):
         # Zoom
         tb.addWidget(QLabel(" Zoom: "))
         self._zoom_spin = QSpinBox()
-        self._zoom_spin.setRange(1, 8)
+        self._zoom_spin.setRange(ZOOM_MIN, ZOOM_MAX)
         self._zoom_spin.setValue(2)
+        self._zoom_spin.setToolTip(
+            "Screen pixels per tilemap pixel. 1 shows the tilemap at its "
+            "true size; 2 is exactly double, 3 triple, and so on.\n\n"
+            "Hold Ctrl and roll the mouse wheel over the tilemap to zoom "
+            "without coming back up here. Rolling the wheel on its own "
+            "scrolls the view and never changes this box.")
         self._zoom_spin.valueChanged.connect(self._on_zoom_changed)
         tb.addWidget(self._zoom_spin)
 
@@ -1120,6 +1244,7 @@ class TilemapEditorTab(QWidget):
         self._canvas.stroke_finished.connect(self._on_stroke_finished)
         self._canvas.region_selected.connect(self._on_canvas_region_selected)
         self._canvas.fill_requested.connect(self._on_canvas_fill_requested)
+        self._canvas.zoom_changed.connect(self._on_canvas_zoom_changed)
         self._canvas.set_paint_callback(self._paint_tile)
 
         canvas_scroll = QScrollArea()
@@ -1290,6 +1415,25 @@ class TilemapEditorTab(QWidget):
 
         editor_layout.addWidget(splitter, 1)
 
+        # ── Scroll-wheel guard over this tab's own widgets ──────────────────
+        # Added 2026-11-29. The project rule is that the wheel NEVER commits a
+        # value (CLAUDE.md → UI/UX Rules), and until now this tab relied
+        # entirely on the sweep ui/unified_mainwindow.py runs over its stack.
+        # Measured with the tab built on its own: a bare wheel moved Zoom 2→5,
+        # W 32→35, H 20→23, Tile Offset 0→3 and the palette slot 0→3. Owning
+        # the guard here means the tab is protected however it is reached.
+        #
+        # The canvas is a plain QWidget, so the sweep does not touch it and
+        # Ctrl+wheel zooming still works; combo boxes that subclass wheelEvent
+        # themselves are skipped by the sweep and keep their popup scrolling.
+        try:
+            from ui.custom_widgets.scroll_guard import (
+                install_scroll_guard_recursive,
+            )
+            install_scroll_guard_recursive(self)
+        except Exception:
+            _log.exception("scroll guard sweep over the Tilemap Editor failed")
+
     # ── File operations ──────────────────────────────────────────────────────
 
     def _open_file(self):
@@ -1456,6 +1600,7 @@ class TilemapEditorTab(QWidget):
 
         self._btn_save.setEnabled(True)
         self._btn_reveal.setEnabled(True)
+        self._btn_dump_png.setEnabled(True)
         # Sheet-reveal only enabled when there's actually a sheet path to show.
         self._btn_reveal_sheet.setEnabled(bool(assets.best_sheet))
         # Auto-Fix only does useful work for 8bpp + multi-palette sheets.
@@ -1730,6 +1875,71 @@ class TilemapEditorTab(QWidget):
                 errors.append(f"{_os.path.basename(sheet_path)}: {exc}")
 
         return wrote, errors
+
+    # ── Dump the composed tilemap to a plain PNG ────────────────────────────
+
+    def _dump_start_dir(self) -> str:
+        """Where the Dump as PNG dialog opens.
+
+        Never the project: a dump is a copy the user keeps, not an edit to the
+        game's source, and defaulting into ``graphics/`` invites saving a
+        stray PNG beside the files the build reads.
+        """
+        if self._last_dump_dir and os.path.isdir(self._last_dump_dir):
+            return self._last_dump_dir
+        try:
+            pics = QStandardPaths.writableLocation(
+                QStandardPaths.StandardLocation.PicturesLocation)
+            if pics and os.path.isdir(pics):
+                return pics
+        except Exception:
+            pass
+        return os.path.expanduser("~")
+
+    def _on_dump_png(self):
+        """Write the composed tilemap to a plain, unindexed PNG.
+
+        1:1 — one PNG pixel per tilemap pixel — because a dump is wanted as
+        the real artwork, not as a screenshot of whatever zoom happens to be
+        set. Saved as 32-bit RGBA so nothing opening it has to understand a
+        colour table. The grid and selection outlines are editing overlays
+        and are not part of the image.
+        """
+        img = self._canvas.rendered_image()
+        if img is None or img.isNull():
+            QMessageBox.information(
+                self, "Dump as PNG",
+                "Open a tilemap first — there is nothing to save yet.")
+            return
+
+        stem = "tilemap"
+        src = getattr(self._tilemap, "source_path", "") if self._tilemap else ""
+        if src:
+            stem = os.path.splitext(os.path.basename(src))[0] or stem
+
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Dump Tilemap as PNG",
+            os.path.join(self._dump_start_dir(), stem + ".png"),
+            "PNG image (*.png)",
+        )
+        if not path:
+            return
+        if not path.lower().endswith(".png"):
+            path += ".png"
+
+        out = img.convertToFormat(QImage.Format.Format_RGBA8888)
+        if out.isNull() or not out.save(path, "PNG"):
+            QMessageBox.warning(
+                self, "Dump as PNG",
+                f"Could not write the image to:\n{path}\n\n"
+                "Check that the folder exists and is writable.")
+            return
+
+        self._last_dump_dir = os.path.dirname(path)
+        _log.debug("dumped tilemap %dx%d to %s", out.width(), out.height(),
+                   path)
+        self._status.setText(
+            f"Dumped {out.width()}×{out.height()} PNG → {path}")
 
     def _on_reveal_in_folder(self):
         """Open the OS file manager with the current tilemap selected."""
@@ -2454,6 +2664,13 @@ class TilemapEditorTab(QWidget):
 
     def _on_zoom_changed(self, val: int):
         self._canvas.set_zoom(val)
+
+    def _on_canvas_zoom_changed(self, val: int):
+        """Ctrl+wheel zoomed the canvas — move the toolbar's Zoom box to
+        match. Signals stay connected: ``set_zoom`` only re-emits when the
+        value actually changes, so this cannot loop."""
+        if self._zoom_spin.value() != val:
+            self._zoom_spin.setValue(val)
 
     def _on_grid_toggled(self, checked: bool):
         self._canvas.set_show_grid(checked)

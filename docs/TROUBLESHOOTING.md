@@ -28,6 +28,13 @@ Fixed in two parts:
 
 For tilemaps already saved with wrong palette bits: open the affected `.bin` in the Tilemap Editor and click **Auto-Fix Palettes** in the toolbar. It scans every tile and rewrites the stored palette bits to match the dominant 16-color range in the artwork. One undo step.
 
+### Zoom 1 in the Tilemap Editor was bigger than the real image
+
+Fixed. On a display set to 125% or 150% scaling, zoom 1 was drawn 1.25 or 1.5 times too large. Zoom is now
+measured in real screen pixels: zoom 1 is one tilemap pixel per screen pixel, zoom 2 exactly double, and so
+on. Ctrl + mouse wheel zooms and keeps the Zoom box in step; a plain wheel scrolls the view and never changes
+a number box. **Dump as PNG…** saves the composed tilemap at 1:1 whatever the on-screen zoom.
+
 ### Switching the Tilemap Editor's palette source from "Auto .pal" to "PNG colors" shows the old colors until I toggle twice
 Fixed in 2026-05-11. The picker's per-paint recolor was leaking the temporary color table back to the source `QImage` (a PyQt6 detach edge case in `_recolor_tile`). The fix switches the recolor functions from `QImage(tile)` to `tile.copy()`, which produces an independent deep copy. The Toggle-twice workaround is no longer needed.
 
@@ -1027,6 +1034,31 @@ EVENTide has its own, longer troubleshooting file at `eventide/docs/TROUBLESHOOT
   including ones with no sheet registered. Still a valid choice.
 - **A map is missing from Open Map.** A folder with no `map.json` is not a map. A map no group claims appears at
   the bottom under *Not in any group*.
+
+Entries for the event pages work:
+
+- **A page I added to an NPC or sign was gone after saving.** Fixed. A new page with no conditions was written
+  to the file, but nothing pointed at it, so the editor dropped it on reload. Such pages now come back, marked
+  "No conditions yet" with a warning that the page cannot run until it has a condition.
+- **Giving the first page a condition lost its dialogue, or the condition was gone after saving.** Fixed. The
+  first page and the new default page ended up sharing one script label. They now get separate labels.
+- **Dialogue I edited went back to the old text after Save and a build.** Fixed. A text-only edit could reach
+  the file one save late, or not at all. The first Save now writes it.
+- **The build fails with "junk at end of line" on a line holding a bare number such as `402C`.** A variable
+  typed as a bare hex number used to be saved exactly as typed. Typed flags and variables are now matched to
+  the real constant (`VAR_0x402C`). To repair a line an older version saved, open the event, pick the variable
+  again and Save.
+- **An event opens as a "Raw Page".** Not an error. The editor could not rebuild that script exactly as the
+  file has it, so it shows the text as written and leaves it alone. **Edit Raw Code** changes it by hand.
+- **An event opens with a banner saying its script does not exist.** The map names a script no file defines,
+  which is also what an `undefined reference` build error on that name means. Add commands, or just Save.
+- **A banner under the toolbar says the map's script file has damage.** Older builds could leave stray stubs
+  or duplicate text blocks. Nothing is removed on its own any more: **Repair…** lists what it would remove and
+  asks first.
+- **The first page tab will not drag.** By design. The default page is the fallback wherever it sits, so its
+  tab is pinned. The condition tabs to its right drag, and their order is the order they are checked in.
+- **A `\l` appears in dialogue, or a line counter is red on text that fits in game.** Fixed. A scroll code now
+  breaks the line in the editor as it does in game, and the counter no longer adds the two halves together.
 
 ---
 

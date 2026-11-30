@@ -169,6 +169,10 @@ def test_new_trigger_commands_are_editable_and_save(qapp, tmp_path,
     tab._on_save()
     text = (d / 'scripts.inc').read_text(encoding='utf-8')
     assert 'setflag FLAG_0x123' in text
+    block = text.split('Woods_EventScript_Trigger1::')[1]
+    assert block.index('setflag FLAG_0x123') < block.index('end'), (
+        'an appended command must land BEFORE the script terminator — '
+        'after `end` the game never runs it (2026-11-26 regression)')
     tab._load_map(d)
     obj = next(o for o in tab._objects
                if o.get('script') == 'Woods_EventScript_Trigger1')

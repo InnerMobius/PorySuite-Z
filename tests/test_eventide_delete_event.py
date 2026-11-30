@@ -194,30 +194,31 @@ def test_the_surviving_events_labels_are_still_on_offer(tab):
 
 # ── the deletion still reaches disk ──────────────────────────────────────
 
-def test_the_entry_script_block_is_kept_as_an_orphan(tab, tmp_path):
-    """Documenting what actually happens, not what you would guess.
+def test_the_entry_script_block_is_stripped_once_truly_unreferenced(
+        tab, tmp_path):
+    """The old open question from finding 0j, answered in Phase 2.
 
-    Finding 0j made the save refuse to strip a label anything on disk still
-    points at: an orphaned block is harmless, an undefined reference stops the
-    project linking. The check runs BEFORE map.json is rewritten, so the copy
-    on disk still lists the event being deleted — its own script therefore
-    looks referenced and is kept every time.
-
-    So a deleted NPC's script block stays in scripts.inc, unreferenced. That
-    is the safe direction of the two, and the editor says so in its log rather
-    than leaving it silent. It is recorded in BUGS.md as an open question
-    (whether the 0j check belongs after the map.json write) and deliberately
-    NOT changed here, because getting it wrong re-opens a link failure.
+    The reference scan used to run BEFORE map.json was rewritten, so the
+    copy on disk still listed the event being deleted — its own script
+    looked referenced and was kept as an orphan every time. The scan now
+    runs AFTER the map.json write: it sees the new reality, the deleted
+    event's unreferenced block is genuinely removed, and the failure
+    ordering got SAFER too (the old order could strip a block and then
+    fail the map.json write, leaving a dangling reference that stops the
+    project linking; now the worst failure leaves a harmless orphan).
+    Finding 0j's protection is unchanged — a label anything on disk still
+    points at is kept, as the shared-script tests pin.
     """
     _select(tab, 'Woods_EventScript_Postman')
     tab._on_delete_event()
     tab._on_save()
     text = (tmp_path / 'data' / 'maps' / 'Woods'
             / 'scripts.inc').read_text(encoding='utf-8')
-    assert 'Woods_EventScript_Postman::' in text
+    assert 'Woods_EventScript_Postman::' not in text, (
+        'nothing references the deleted event anymore — its block goes')
     assert 'Woods_EventScript_Lady::' in text
-    assert any('still referenced' in m for m in tab._mw.logs), (
-        'the user was not told the block was kept')
+    assert any('removed' in m and 'deleted script block' in m
+               for m in tab._mw.logs)
 
 
 def test_the_event_is_dropped_from_map_json_on_save(tab, tmp_path):

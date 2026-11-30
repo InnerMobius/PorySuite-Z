@@ -421,7 +421,7 @@ def inc_to_display(raw: str) -> tuple[str, dict, list[tuple[int, int, str]]]:
     # The fix carries the break KIND in the text structure itself:
     #   \p  <-> blank line (\n\n)   — new textbox screen / paragraph
     #   \n  <-> single newline      — line break within a screen
-    #   \l  -> kept as a literal visible token (rare scroll code)
+    #   \l  <-> the literal token at END OF LINE (scroll code)
     # The GBA message box is 2 lines, so two consecutive breaks always mean a
     # new screen — making blank-line == \p unambiguous and safe.  This works
     # whether the input arrives as literal escapes (EVENTide / text editor) or
@@ -429,6 +429,18 @@ def inc_to_display(raw: str) -> tuple[str, dict, list[tuple[int, int, str]]]:
     # are simply no-ops in the latter case, and the real \n\n is handled on the
     # way back out by display_to_inc.
     text_with_nl = text.replace("\\p", "\n\n").replace("\\n", "\n")
+
+    # \l IS a line break in the engine (it scrolls the box up one line), so
+    # the editor breaks the line after it — otherwise "the\lPOKeMON LEAGUE"
+    # renders glued together and the per-line counter adds both halves into
+    # one bogus over-the-limit line. The token itself stays VISIBLE at the
+    # end of its line: a scroll is the author's deliberate choice and must
+    # never be flattened into \n (2026-11-22, Oak's Lab e-mail regression) —
+    # display_to_inc collapses the token+newline pair back to the bare \l,
+    # so the file bytes round-trip unchanged. The lookahead keeps this
+    # idempotent and leaves a (nonexistent in practice) literal \l\n alone;
+    # a trailing \l gets no break so the editor shows no ghost empty line.
+    text_with_nl = re.sub(r"\\l(?!\n|$)", "\\\\l\n", text_with_nl)
 
     # Replace emoji tokens with Unicode glyphs FIRST. Doing this before
     # the color parse means the resulting ``color_runs`` positions are
@@ -487,6 +499,13 @@ def display_to_inc(plain_text: str,
     # the field box. The Text Editor tab's save path reaches the shared encoder
     # via `core.text_index`, whose guard leaves escapes the author wrote alone.
     result = text.replace("\n\n", "\\p").replace("\n", "\\n")
+    # The inverse of inc_to_display's \l handling: the editor shows a line
+    # break after each \l token, so a \l immediately followed by the escape
+    # that break became collapses back to the bare \l the file had. (No
+    # real text contains a genuine \l\n sequence — checked across the whole
+    # project and vanilla — and a blank line after \l became \p above, so
+    # this only ever removes the break the display itself inserted.)
+    result = result.replace("\\l\\n", "\\l")
     if not result.endswith("$"):
         result += "$"
     return result
@@ -497,6 +516,49 @@ def eventide_to_display(internal: str) -> tuple[str, dict, list[tuple[int, int, 
     into display state for the rich editor."""
     inc = internal.replace("\n\n", "\\p").replace("\n", "\\n")
     return inc_to_display(inc)
+
+
+def hide_canonical_scroll_breaks(internal: str,
+                                 lines_per_page: int = 2) -> str:
+    """Replace the literal ``\\l`` tokens that carry no information with
+    plain line breaks, for display in the field-message-box editor.
+
+    The writer (``encode_gba_linebreaks``) derives break kinds from
+    structure: within a paragraph, the first ``lines_per_page - 1``
+    breaks are ``\\n`` and every later one is ``\\l``. So a ``\\l``
+    sitting at one of those LATER positions is exactly what the save
+    regenerates from a plain newline — showing its token teaches the
+    user nothing and reads as a formatting error glued into their
+    sentence. It becomes a plain break here, and the round trip through
+    the writer gives the identical file bytes back.
+
+    A ``\\l`` at an EARLY position (a deliberate line-2 scroll, like
+    vanilla's "WHAT?\\lUnbelievable!") is the author's choice that
+    re-derivation cannot reproduce — it stays a visible literal token,
+    exactly as the 2026-11-22 scroll-code rules require.
+
+    Only EVENTide's dialogue editors call this (via
+    ``set_eventide_text``): they always edit field-box text, where the
+    window height is known. The Text Editor tab's `.inc` path serves
+    windows of other heights and cannot re-derive, so it keeps every
+    token visible.
+    """
+    out_paras = []
+    for para in internal.split('\n\n'):
+        pieces = re.split(r'(\n|\\l)', para)
+        brk_index = 0
+        rebuilt = []
+        for piece in pieces:
+            if piece == '\n' or piece == '\\l':
+                if piece == '\\l' and brk_index >= lines_per_page - 1:
+                    rebuilt.append('\n')
+                else:
+                    rebuilt.append(piece)
+                brk_index += 1
+            else:
+                rebuilt.append(piece)
+        out_paras.append(''.join(rebuilt))
+    return '\n\n'.join(out_paras)
 
 
 def display_to_eventide(plain_text: str,
@@ -529,8 +591,12 @@ def display_char_count(line: str) -> int:
     over-count when the user types ``Hi {PLAYER}!`` in a 12-char limit.
 
     Emoji Unicode glyphs and other normal characters count as 1 each.
+
+    The literal ``\\l`` scroll token at the end of a line is a break code,
+    not two characters of text — the engine prints nothing for it.
     """
     clean = _COMMAND_RE.sub("", line)
+    clean = clean.replace("\\l", "")
     return len(clean)
 
 
@@ -864,6 +930,9 @@ class GameTextEdit(QWidget):
         return self._source_inc if now == self._source_runs else None
 
     def set_eventide_text(self, internal: str) -> None:
+        # A \l the save path would re-derive anyway shows as a plain line
+        # break; only a deliberate early scroll keeps its visible token.
+        internal = hide_canonical_scroll_breaks(internal)
         plain, self._escape_map, color_runs = eventide_to_display(internal)
         self._set_document_text(plain, color_runs)
         self._remember_source(None)   # EVENTide's form differs from .inc

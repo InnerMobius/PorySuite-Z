@@ -220,3 +220,151 @@ def test_counter_shows_the_page_a_line_belongs_to(gte):
     assert 'P1 L1' in html and 'P1 L2' in html and 'P1 L3' in html
     assert 'P2 L1' in html
     assert '↑' in html          # the scroll marker on P1 L3
+
+
+# -- \l displays as the break it is ------------------------------------------
+#
+# A scroll code is a line break in the engine, but the editor used to show
+# it glued inline ("Zelda\lreceives") and count both halves as ONE line —
+# 60/36 in red for text that renders fine in game. The display now breaks
+# the line after the token while keeping the token visible, and the save
+# path collapses the pair back to the bare \l, so the file bytes never
+# change. The user's own Kakariko_Post_Text_2 (color tokens included) is
+# the regression case.
+
+KAKARIKO_POST_LETTER = (
+    r"I have an urgent {COLOR BLUE}{SHADOW LIGHT_BLUE}letter"
+    r"{COLOR DARK_GRAY}{SHADOW LIGHT_GRAY} that must\n"
+    r"reach {COLOR RED}{SHADOW LIGHT_RED}Princess Zelda"
+    r"{COLOR DARK_GRAY}{SHADOW LIGHT_GRAY} today!\p"
+    r"I need you to enter {COLOR BLUE}{SHADOW LIGHT_BLUE}Hyrule Castle\n"
+    r"{COLOR DARK_GRAY}{SHADOW LIGHT_GRAY}and make sure "
+    r"{COLOR RED}{SHADOW LIGHT_RED}Princess Zelda\l"
+    r"{COLOR DARK_GRAY}{SHADOW LIGHT_GRAY}receives this letter directly.$"
+)
+
+
+def test_scroll_code_displays_as_a_line_break(gte):
+    plain, ctx, runs = gte.inc_to_display(KAKARIKO_POST_LETTER)
+    lines = plain.split('\n')
+    assert 'and make sure Princess Zelda\\l' in lines, lines
+    assert 'receives this letter directly.' in lines, (
+        'the text after \\l starts its own line')
+    assert not any('Zelda\\lreceives' in ln for ln in lines), (
+        'never glued together again')
+
+
+def test_scroll_code_display_round_trips_byte_identical(gte):
+    plain, ctx, runs = gte.inc_to_display(KAKARIKO_POST_LETTER)
+    assert gte.display_to_inc(plain, runs, ctx) == KAKARIKO_POST_LETTER
+
+
+def test_oaks_lab_email_displays_each_scrolled_line_separately(gte):
+    plain, ctx, runs = gte.inc_to_display(OAKS_LAB_EMAIL)
+    lines = plain.split('\n')
+    assert 'The ultimate TRAINERS of the\\l' in lines
+    assert 'POKeMON LEAGUE are ready to\\l' in lines
+    assert 'take on all comers!' in lines
+    # And the display still saves back to the identical file bytes.
+    assert inc_body(gte.display_to_eventide(plain, runs, ctx)) == \
+        OAKS_LAB_EMAIL
+
+
+def test_trailing_scroll_code_adds_no_ghost_line(gte):
+    plain, ctx, runs = gte.inc_to_display(r"WHAT?\l$")
+    assert plain == 'WHAT?\\l'
+    assert gte.display_to_inc(plain, runs, ctx) == r"WHAT?\l$"
+
+
+def test_counter_does_not_count_the_scroll_token(gte):
+    # A line ending in the scroll token prints 2 fewer characters than
+    # its raw length — the token is a break code, not text.
+    assert gte.display_char_count('and make sure Princess Zelda\\l') == \
+        len('and make sure Princess Zelda')
+    # The user's exact symptom: one glued 60-char "line" flagged red. Split
+    # at the token, both lines are inside the 36 limit.
+    plain, _, _ = gte.inc_to_display(KAKARIKO_POST_LETTER)
+    for ln in plain.split('\n'):
+        assert gte.display_char_count(ln) <= 36, ln
+
+
+# -- the dialogue editor hides the tokens the save re-derives anyway ---------
+#
+# inc_to_display (above) keeps every \l visible because the generic .inc
+# path serves windows of any height and cannot re-derive break kinds. The
+# DIALOGUE editor always edits field-box text (2 lines), where the writer
+# re-derives every 2nd-and-later break of a paragraph as \l from a plain
+# newline — so showing those tokens taught nothing and read as garbage in
+# the user's sentence. hide_canonical_scroll_breaks() turns exactly those
+# into plain breaks; a deliberate early scroll (line-2 \l) keeps its token
+# because re-derivation cannot reproduce it (the 2026-11-22 rule).
+
+# Internal (EVENTide) form of the texts above: real newlines, literal \l.
+OAKS_LAB_EMAIL_INTERNAL = (
+    "There's an e-mail message here.\n\n...\n\nFinally!\nThe ultimate "
+    "TRAINERS of the\\lPOKeMON LEAGUE are ready to\\ltake on all "
+    "comers!\n\nBring your best POKeMON and see\nhow you rate as a "
+    "TRAINER!$"
+)
+KAKARIKO_POST_LETTER_INTERNAL = (
+    "I have an urgent {COLOR BLUE}{SHADOW LIGHT_BLUE}letter"
+    "{COLOR DARK_GRAY}{SHADOW LIGHT_GRAY} that must\n"
+    "reach {COLOR RED}{SHADOW LIGHT_RED}Princess Zelda"
+    "{COLOR DARK_GRAY}{SHADOW LIGHT_GRAY} today!\n\n"
+    "I need you to enter {COLOR BLUE}{SHADOW LIGHT_BLUE}Hyrule Castle\n"
+    "{COLOR DARK_GRAY}{SHADOW LIGHT_GRAY}and make sure "
+    "{COLOR RED}{SHADOW LIGHT_RED}Princess Zelda\\l"
+    "{COLOR DARK_GRAY}{SHADOW LIGHT_GRAY}receives this letter directly."
+)
+
+
+def test_canonical_scroll_breaks_are_hidden(gte):
+    hidden = gte.hide_canonical_scroll_breaks(OAKS_LAB_EMAIL_INTERNAL)
+    assert '\\l' not in hidden
+    # And hiding loses nothing: the writer re-derives the same bytes.
+    assert inc_body(hidden) == OAKS_LAB_EMAIL
+
+
+def test_a_deliberate_early_scroll_keeps_its_token(gte):
+    internal = "WHAT?\\lUnbelievable!\nI picked the wrong POKeMON!"
+    assert gte.hide_canonical_scroll_breaks(internal) == internal
+
+
+@pytest.fixture()
+def qapp():
+    pytest.importorskip('PyQt6.QtWidgets')
+    from PyQt6.QtWidgets import QApplication
+    return QApplication.instance() or QApplication([])
+
+
+def test_dialogue_editor_shows_no_token_and_saves_identical_bytes(
+        gte, qapp):
+    """The user's exact case, through the real widget: the letter text
+    displays with no \\l anywhere, the counter sees three in-limit lines
+    on page 2, and saving writes the identical file bytes."""
+    w = gte.GameTextEdit(max_chars_per_line=36, max_lines=20)
+    try:
+        w.set_eventide_text(KAKARIKO_POST_LETTER_INTERNAL)
+        shown = w.get_display_text()
+        assert '\\l' not in shown
+        assert 'and make sure Princess Zelda\nreceives' in shown
+        for ln in shown.split('\n'):
+            assert gte.display_char_count(ln) <= 36, ln
+        assert inc_body(w.get_eventide_text()) == KAKARIKO_POST_LETTER
+    finally:
+        w.deleteLater()
+        qapp.processEvents()
+
+
+def test_dialogue_editor_keeps_a_deliberate_scroll_visible(gte, qapp):
+    w = gte.GameTextEdit(max_chars_per_line=36, max_lines=20)
+    try:
+        w.set_eventide_text("WHAT?\\lUnbelievable!\nI picked the wrong "
+                            "POKeMON!")
+        shown = w.get_display_text()
+        assert 'WHAT?\\l' in shown, 'the early scroll is information'
+        assert inc_body(w.get_eventide_text()) == (
+            r"WHAT?\lUnbelievable!\nI picked the wrong POKeMON!$")
+    finally:
+        w.deleteLater()
+        qapp.processEvents()

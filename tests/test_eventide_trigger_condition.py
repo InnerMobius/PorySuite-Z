@@ -236,15 +236,15 @@ def test_another_variables_setvar_is_not_mistaken_for_this_one(tab):
     assert 'Fires every time' in tab.trigger_warn_lbl.text()
 
 
-# ── "Run once" ────────────────────────────────────────────────────────────
+# ── "After this page" (the Run-once tick box, generalized — Phase 2) ──────
 #
 # Playing a scene once is the commonest thing anyone wants from a trigger, and
 # by hand it needs four facts that appear nowhere on screen: use a lasting
 # variable, variables start at 0, the condition must therefore be 0 and NOT the
 # value you end up setting, and the script must set something else at the end.
-# The tick box writes all four, and READS all four back, so a scene arranged by
-# hand shows as ticked and the box can never claim something the script does
-# not do.
+# "Never run again" in the After-this-page selector writes all four, and READS
+# all four back from the script, so a scene arranged by hand shows its real
+# state and the selector can never claim something the script does not do.
 
 def _arrange(tab, idx, var, value, commands):
     _set_script(tab, idx, commands)
@@ -254,61 +254,87 @@ def _arrange(tab, idx, var, value, commands):
     tab._update_trigger_warning()
 
 
-def test_a_hand_built_run_once_shows_as_ticked(tab):
+def _after_kind(tab):
+    tab._refresh_stage_header()
+    d = tab._after_combo.itemData(tab._after_combo.currentIndex())
+    return d[0] if d else None
+
+
+def _choose_after(tab, kind):
+    tab._refresh_stage_header()
+    for i in range(tab._after_combo.count()):
+        d = tab._after_combo.itemData(i)
+        if d and d[0] == kind:
+            if i == tab._after_combo.currentIndex():
+                tab._on_after_changed(i)
+            else:
+                tab._after_combo.setCurrentIndex(i)
+            return
+    raise AssertionError(f'no "{kind}" option offered')
+
+
+def test_a_hand_built_run_once_reads_back_as_never_again(tab):
     idx = _select_trigger(tab)
     _arrange(tab, idx, 'VAR_0x402A', '0', [('setvar', 'VAR_0x402A, 1')])
-    assert tab.run_once_check.isChecked()
+    assert _after_kind(tab) == 'retire'
 
 
-def test_firing_on_the_value_the_script_sets_is_not_run_once(tab):
+def test_firing_on_the_value_the_script_sets_reads_as_custom(tab):
     """The backwards arrangement must not be reported as working."""
     idx = _select_trigger(tab)
     _arrange(tab, idx, 'VAR_0x402A', '1', [('setvar', 'VAR_0x402A, 1')])
-    assert not tab.run_once_check.isChecked()
+    assert _after_kind(tab) == 'custom'
 
 
-def test_a_temp_variable_is_never_run_once(tab):
+def test_a_temp_variable_never_claims_permanence(tab):
+    """A temp counter resets every map load, so "never again" would be a
+    lie — the selector says so in the option itself."""
     idx = _select_trigger(tab)
     _arrange(tab, idx, 'VAR_TEMP_0', '0', [('setvar', 'VAR_TEMP_0, 1')])
-    assert not tab.run_once_check.isChecked()
+    assert _after_kind(tab) == 'retire'
+    text = tab._after_combo.currentText().lower()
+    assert 'visit' in text and 'never' not in text
 
 
-def test_no_off_switch_is_not_run_once(tab):
+def test_no_off_switch_is_not_never_again(tab):
     idx = _select_trigger(tab)
     _arrange(tab, idx, 'VAR_0x402A', '0', [('msgbox', 'Text_1')])
-    assert not tab.run_once_check.isChecked()
+    assert _after_kind(tab) == 'elsewhere', (
+        'a lasting counter nothing here writes is the vanilla '
+        '"another event decides" pattern')
 
 
 def test_setting_it_back_to_zero_is_not_an_off_switch(tab):
     """`setvar VAR, 0` re-arms the trigger rather than switching it off."""
     idx = _select_trigger(tab)
     _arrange(tab, idx, 'VAR_0x402A', '0', [('setvar', 'VAR_0x402A, 0')])
-    assert not tab.run_once_check.isChecked()
+    assert _after_kind(tab) == 'custom'
 
 
-def test_ticking_it_corrects_a_backwards_condition(tab):
-    """The exact bug it exists to prevent: fires on 1, script sets 1."""
+def test_never_again_corrects_a_backwards_condition(tab):
+    """The exact bug the old tick box existed to prevent: fires on 1,
+    script sets 1. Choosing Never run again repairs the arrangement."""
     idx = _select_trigger(tab)
     _arrange(tab, idx, 'VAR_0x402A', '1', [('setvar', 'VAR_0x402A, 1')])
     tab._loading = False
-    tab.run_once_check.setChecked(True)
+    _choose_after(tab, 'retire')
     assert tab.trigger_val_combo.selected_value() == '0'
-    assert tab.run_once_check.isChecked()
+    assert _after_kind(tab) == 'retire'
 
 
-def test_ticking_it_adds_the_off_switch(tab):
+def test_never_again_adds_the_off_switch(tab):
     idx = _select_trigger(tab)
     _arrange(tab, idx, 'VAR_0x402A', '0', [('msgbox', 'Text_1')])
     tab._loading = False
-    tab.run_once_check.setChecked(True)
+    _choose_after(tab, 'retire')
     assert ('setvar', 'VAR_0x402A, 1') in tab._cmd_tuples
 
 
-def test_ticking_it_does_not_add_a_second_off_switch(tab):
+def test_never_again_does_not_add_a_second_off_switch(tab):
     idx = _select_trigger(tab)
     _arrange(tab, idx, 'VAR_0x402A', '0', [('setvar', 'VAR_0x402A, 1')])
     tab._loading = False
-    tab.run_once_check.setChecked(True)
+    _choose_after(tab, 'retire')
     setvars = [c for c in tab._cmd_tuples if c and c[0] == 'setvar']
     assert len(setvars) == 1
 
@@ -319,25 +345,25 @@ def test_the_off_switch_goes_before_a_trailing_release(tab):
     _arrange(tab, idx, 'VAR_0x402A', '0',
              [('msgbox', 'Text_1'), ('releaseall',)])
     tab._loading = False
-    tab.run_once_check.setChecked(True)
+    _choose_after(tab, 'retire')
     assert tab._cmd_tuples[-1] == ('releaseall',)
     assert ('setvar', 'VAR_0x402A, 1') in tab._cmd_tuples
 
 
-def test_unticking_removes_the_off_switch(tab):
+def test_run_again_removes_the_off_switch(tab):
     idx = _select_trigger(tab)
     _arrange(tab, idx, 'VAR_0x402A', '0', [('setvar', 'VAR_0x402A, 1')])
     tab._loading = False
-    tab.run_once_check.setChecked(False)
+    _choose_after(tab, 'repeat')
     assert not [c for c in tab._cmd_tuples if c and c[0] == 'setvar']
 
 
-def test_unticking_leaves_other_setvars_alone(tab):
+def test_run_again_leaves_other_setvars_alone(tab):
     idx = _select_trigger(tab)
     _arrange(tab, idx, 'VAR_0x402A', '0',
              [('setvar', 'VAR_0x4050, 7'), ('setvar', 'VAR_0x402A, 1')])
     tab._loading = False
-    tab.run_once_check.setChecked(False)
+    _choose_after(tab, 'repeat')
     assert ('setvar', 'VAR_0x4050, 7') in tab._cmd_tuples
 
 

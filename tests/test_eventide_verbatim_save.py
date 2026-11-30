@@ -163,14 +163,21 @@ def test_a_real_edit_is_still_written(qapp, tmp_path, monkeypatch):
     assert 'setflag FLAG_0x009' in text
 
 
-def test_an_unusual_script_shows_the_rewrite_warning(qapp, tmp_path,
-                                                     monkeypatch):
-    """The user is told BEFORE editing that this shape will be restructured
-    — preservation must never be silent-until-surprised."""
+def test_an_unusual_script_becomes_a_raw_page(qapp, tmp_path,
+                                              monkeypatch):
+    """Phase 3 upgraded the Phase 0 warning: a shape the pipeline would
+    restructure is no longer an editable-but-warned command list — it is a
+    Raw Page. The user sees the preserved script text, a plain-English
+    explanation, and an Edit Raw Code path; the visual command list (whose
+    edits would restructure the script) is off."""
     tab, _ = _make_tab(qapp, tmp_path, SCRIPTS_INLINE_CHAIN, monkeypatch)
     _select_man(tab)
-    assert not tab.fragile_warn_lbl.isHidden()
-    assert 'byte-for-byte' in tab.fragile_warn_lbl.text()
+    obj = tab._objects[tab._current_obj_idx]
+    assert obj.get('_raw_mode'), 'the inline guard chain cannot round-trip'
+    assert tab._right_stack.currentIndex() == 2, 'the raw panel is shown'
+    assert 'goto_if_set FLAG_0x001' in tab._raw_view.toPlainText(), (
+        'the ACTUAL on-disk script is what the user reads')
+    assert 'preserved' in tab._raw_explain.text()
 
 
 def test_an_ordinary_script_shows_no_rewrite_warning(qapp, tmp_path,

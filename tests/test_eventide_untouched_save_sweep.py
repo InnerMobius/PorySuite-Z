@@ -11,14 +11,25 @@ The tree swept is the bundled test project at porysuite/pokefirered (skip
 when absent). Set EVENTIDE_SWEEP_ROOT to sweep a different compatible
 project — e.g. a vanilla FireRed decomp — without editing this file.
 
-Each map is copied to a temp dir before loading, so the swept tree is never
-written. The editor's project root stays the real tree so shared/external
-script resolution behaves exactly as in the app.
+ISOLATION (Phase 4 finding): the sweep used to copy each map out but leave
+the editor's project root pointing at the LIVE tree for shared/external
+script resolution. That tree is shared with the running application and
+other sessions, so anything touching it mid-run could flip a result — one
+sweep failed inside a larger run and passed in the identical order ever
+since, which rules out order dependence and leaves exactly that shared
+root as the varying factor. Now the project's text files (scripts, maps,
+headers, macros) are mirrored ONCE into a disposable root and the whole
+sweep — reads, writes, resolution — happens inside it. Nothing outside the
+mirror can influence a result, and nothing in the real tree can be touched
+even by a future bug. On failure, the message now carries the first
+differing lines, so a one-off result is never undiagnosable again.
 """
 from __future__ import annotations
 
+import difflib
 import os
 import shutil
+from pathlib import Path
 
 import pytest
 
@@ -42,10 +53,37 @@ requires_project = pytest.mark.skipif(
 
 _FILES = ('scripts.inc', 'text.inc', 'map.json')
 
+# Everything the editor reads during load/save resolution: script and map
+# sources, constants headers, assembler macros. Graphics and binaries are
+# never read by the event editor and stay out of the mirror.
+_MIRROR = (('data', {'.inc', '.json', '.s', '.pory'}),
+           ('include', {'.h'}),
+           ('asm', {'.inc', '.s'}))
+
 
 @pytest.fixture(scope='module')
 def qapp():
     return QApplication.instance() or QApplication([])
+
+
+@pytest.fixture(scope='module')
+def iso_root(tmp_path_factory):
+    """A disposable mirror of the project's text files — the sweep's whole
+    world. Built once per run; the live tree is never read after this."""
+    src = Path(_PROJECT)
+    if not (src / 'data' / 'maps').is_dir():
+        pytest.skip('no project tree to mirror')
+    dst = tmp_path_factory.mktemp('sweep_iso_project')
+    for sub, exts in _MIRROR:
+        base = src / sub
+        if not base.is_dir():
+            continue
+        for p in base.rglob('*'):
+            if p.is_file() and p.suffix.lower() in exts:
+                q = dst / p.relative_to(src)
+                q.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(p, q)
+    return dst
 
 
 class _StubMW:
@@ -62,10 +100,23 @@ class _StubMW:
         pass
 
 
+def _first_diff(before: bytes, after: bytes, limit=6) -> str:
+    a = before.decode('utf-8', errors='replace').splitlines()
+    b = after.decode('utf-8', errors='replace').splitlines()
+    out = []
+    for line in difflib.unified_diff(a, b, lineterm='', n=0):
+        if line.startswith(('---', '+++')):
+            continue
+        out.append(line)
+        if len(out) >= limit:
+            out.append('...')
+            break
+    return ' | '.join(out)
+
+
 @requires_project
-def test_every_map_saves_byte_identically_untouched(qapp, tmp_path,
+def test_every_map_saves_byte_identically_untouched(qapp, iso_root,
                                                     monkeypatch):
-    from pathlib import Path
     for name in ('information', 'warning', 'critical'):
         monkeypatch.setattr(eet.QMessageBox, name,
                             staticmethod(lambda *a, **k: None), raising=False)
@@ -77,35 +128,34 @@ def test_every_map_saves_byte_identically_untouched(qapp, tmp_path,
     from eventide.backend.macro_params import clear_cache
     clear_cache()
 
-    real_root = Path(_PROJECT)
     map_dirs = sorted(
-        p for p in (real_root / 'data' / 'maps').iterdir()
+        p for p in (iso_root / 'data' / 'maps').iterdir()
         if (p / 'scripts.inc').is_file())
     assert map_dirs, 'no maps found to sweep'
 
     mw = _StubMW()
     tab = eet.EventEditorTab(mw)
-    tab._root_dir = real_root
+    tab._root_dir = iso_root
 
     broken: list[str] = []
-    for src in map_dirs:
-        dest = tmp_path / src.name
-        shutil.copytree(src, dest)
+    for dest in map_dirs:
         before = {n: (dest / n).read_bytes()
                   for n in _FILES if (dest / n).is_file()}
         try:
             tab._load_map(dest)
             tab._on_save()
         except Exception as e:  # a crash is a failure, not a skip
-            broken.append(f'{src.name}: load/save raised {e!r}')
+            broken.append(f'{dest.name}: load/save raised {e!r}')
             continue
         # No tolerance of any kind: repairs of pre-existing damage are
         # opt-in (the Repair button), never a side effect of saving, so an
         # untouched save may not change one byte — damaged maps included.
         for n, b in before.items():
-            if (dest / n).read_bytes() != b:
+            after = (dest / n).read_bytes()
+            if after != b:
                 broken.append(
-                    f'{src.name}/{n}: changed on an untouched save')
+                    f'{dest.name}/{n}: changed on an untouched save — '
+                    f'{_first_diff(b, after)}')
 
     assert not broken, (
         f'{len(broken)} file(s) changed when every map was opened and saved '

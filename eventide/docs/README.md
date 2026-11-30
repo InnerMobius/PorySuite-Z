@@ -17,8 +17,10 @@ The centrepiece. A visual script editor modeled after RPG Maker XP's event edito
 ### Core features
 - **All event types**: Loads NPCs, triggers, signs, and map scripts from map.json + scripts.inc
 - **RMXP-style command list**: `@>Text: Hello world` format. Double-click to edit. `@>` insertion line at bottom.
-- **Numbered page tabs**: 1, 2, 3 (matching RMXP) for condition-based script branching
-- **Editable conditions box**: Flag/var conditions above Event Properties with searchable pickers
+- **Numbered page tabs**: 1, 2, 3 (matching RMXP). On an NPC or sign each page is a condition branch; on a
+  walking trigger each page is a stage. See *Event pages* below.
+- **One Conditions box for every event type**: it opens with a bold **Active when** sentence saying when the
+  page runs, with searchable flag/variable pickers underneath.
 - **▶ Preview (Play Pokémon Cry)**: The `playmoncry` command widget has a Preview button that plays the selected species' cry from `sound/direct_sound_samples/cries/*.wav`.
 - **▶ Preview / ■ Stop / 🔊 Open (Sound commands)**: The `playbgm`, `playse`, and `playfanfare` command widgets have three integration buttons. ▶ renders and plays the selected song in the background without leaving the Event Editor. ■ stops playback. 🔊 switches to the Sound Editor tab and selects the song.
 - **94 command widgets**: Searchable constant pickers, context-aware dropdowns, scroll-wheel guarded. The 3-page command palette is laid out everyday-use-first — page 1 has lock/faceplayer/applymovement/trainerbattle/message/giveitem/setflag/wildbattle at the top.
@@ -35,6 +37,52 @@ The centrepiece. A visual script editor modeled after RPG Maker XP's event edito
 - **Warp ID**: warp commands expose the engine's optional warp-ID argument. `(none)` writes the shorter
   `warp MAP, x, y` form; a number writes `warp MAP, warpId, x, y`.
 - **Full save**: Writes scripts.inc + text.inc + map.json
+
+### Event pages
+
+**NPCs and signs.** One page has no conditions: the **Default page**, which runs when no other page matches.
+Every other page carries flag or variable conditions. When the player talks to the event, the condition pages
+are checked in tab order and the first one whose conditions all match runs. The default page is the fallback.
+
+- **Drag a condition tab left or right to change the check order.** Tab order is check order, and it survives
+  save and reopen. The default page's tab is pinned in the first slot and labelled "1 (default)".
+- **A page that can never run says so.** A condition page that an earlier page always beats shows an amber
+  warning, and so does a new page that has no conditions yet.
+- **New Page** adds a page. **Delete Page** removes the page and its script block from the file.
+- **A flag or variable typed by hand is matched to the project's real constant.** Typing `402C` or `0x402c`
+  saves `VAR_0x402C`, spelled the way the header spells it. Text that is not a usable name gets an amber
+  warning naming the field.
+
+**Walking triggers.** A trigger's pages are **stages**: each page is its own trigger on the same tile, armed by
+a different value of one variable. This is the engine's own mechanism (stock FireRed uses it in Oak's Lab and
+on Route 22); the editor does the stacking.
+
+- The page header reads "Active when: VAR = N — stage k of n".
+- **After this page** chooses what happens next: advance to another stage, run again, never run again, or
+  leave it to another event. It is greyed out, with the reason, when the page's ending lives in a script that
+  other events share.
+- **New Page** on a trigger adds the next stage. **Delete Page** removes that stage and renumbers the rest.
+- Triggers that already share a tile and a variable load grouped, shown as "(N stages)". Grouping is only a
+  view: nothing in the files changes until a page is edited.
+- Triggers elsewhere on the map that share the same gate are listed in a banner, with links to jump to each
+  one and back.
+
+**Raw Pages.** A script the editor cannot rebuild exactly as the file has it opens as a Raw Page: the script
+text as written, plus an **Edit Raw Code** button. About 2% of stock FireRed's events load this way (braille
+signs, prize clerks, scripts shared across maps). Position, graphic and the other properties stay editable.
+Removing a block in a raw edit asks first, and a block that something else still uses is kept.
+
+**A script that does not exist yet.** An event whose script no file defines (for example one placed from the
+map side) opens with one empty page and a banner naming the script. Add commands, or just Save, and the
+definition is written, which clears the `undefined reference` build error.
+
+### Creating and duplicating events
+
+- **New Event ▾** (toolbar) creates a walking trigger (tile, elevation, and an optional "Run once, then never
+  again" that claims a free saved variable) or a hidden item. Existing events keep their order.
+- **Duplicate Event** (toolbar) copies a whole event under its own script labels. The original is untouched.
+  Grouped stage triggers cannot be duplicated this way, and the editor says so.
+- A trigger's tile and elevation are editable in the left panel. Moving a trigger changes only the map file.
 
 ### Color scheme (RMXP-style)
 Only specific categories get colored — plain text/choices/structure stays default:
@@ -96,6 +144,8 @@ Porymap re-read it, before adding a new patch.
 ### Pickers instead of typing
 Nothing in a command dialog has to be typed as a raw constant, bar one deliberate exception.
 
+- **Dropdowns show the project's own names.** An item, species or move the project has renamed is listed
+  under its in-game name. The raw constant stays visible, and it is still what is saved.
 - **Value fields** (Set Variable, Add/Sub, both compares, both conditional compares) offer every enum-style
   constant **your project** defines, read out of `include/constants/`, with the prefix stripped for reading and
   the raw constant kept underneath. A project that invents its own families of constants gets them listed like
@@ -175,6 +225,13 @@ moves, and the event's other pages and settings are left alone. With nothing sel
 there are commands below the insertion point, the template's closing `end` is left out, so they still run. One
 Undo takes the whole insert back out.
 
+If the template carries a command your project has described (one with a constant dropdown — see *Commands
+your project adds*), inserting it first asks you to pick each of those settings, with the template's stored
+choice already filled in. OK keeps what the template says; picking something else writes your choice into the
+inserted command, so one hand-out template covers any item without editing the command afterwards. Cancel
+inserts nothing. **New Script → My Templates** asks the same way. The inserted command stays editable — a
+double-click reopens it with the same dropdown.
+
 **New Script → My Templates** is different: it replaces the event's whole script, every page, with the
 template. Use it to start a fresh event, not to add to one. If the event already has commands, it asks first.
 The prompt says how much would be lost and points you to Insert Template. **No** is the default and keeps the
@@ -233,6 +290,8 @@ and the scene turns it off.
 - **`ui/script_search_dialog.py`** — Project-wide script label search dialog (Ctrl+Shift+F).
 - **`backend/script_index.py`** — Label index. Scans all scripts.inc + data/scripts/ on project load (~5,300 labels, <1 second).
 - **`backend/eventide_utils.py`** — Script parser, text parser, save writers.
+- **`backend/trigger_stages.py`** — Groups stacked walking triggers into stage pages and recognises related
+  triggers. A view over the map data, never a migration.
 - **`backend/constants_manager.py`** — Loads all project constants from C header files. Supports live push of new `OBJ_EVENT_GFX_*` constants from the Overworld Graphics tab via cross-tab sync.
 - **`backend/map_renamer.py`** — Map rename, group/section management, orphan cleanup.
 - **`ui/layouts_tab.py`** — Layouts & Tilesets sub-tab (embedded in Maps tab). Layout rename/delete, orphan cleanup, tileset assignment.
@@ -260,6 +319,15 @@ into the next label in the original file. Comments and blank lines are replayed 
 `_parse_script_lines` matches on the first token (`head == 'name'`), never on a prefix. All of this is guarded by
 `tests/test_eventide_script_roundtrip.py` — see the five 2026-10-24 entries in `docs/BUGS.md` for what happened the
 last time any of it was not true.
+
+**Untouched means untouched.** A script is written back only if it was edited. Opening a map and saving it
+without changes leaves every file byte-identical, which is checked across every map of stock FireRed. Damage
+left by older builds is no longer cleaned up silently during a save: it is reported in a banner under the
+toolbar and fixed only with that banner's **Repair…** button, which lists exactly what will be removed first.
+
+**A failed save does not leave half a map.** Each file is written to a temporary file and swapped into place.
+Text is written before scripts, and the map file after both, so nothing on disk points at a script or a text
+that was never written. The editor keeps its state after a failure, so saving again finishes the job.
 
 ## Docs
 - `GUIDE.md` — User guide for the PorySuite/Porymap/EVENTide workflow
