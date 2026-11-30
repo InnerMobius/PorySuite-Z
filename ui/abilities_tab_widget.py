@@ -2169,7 +2169,19 @@ class AbilitiesTabWidget(QWidget):
         return messages
 
     def has_unsaved_changes(self) -> bool:
-        return self._dirty
+        """True iff anything was edited, added or deleted since the last
+        load or save.
+
+        This used to return only ``_dirty`` — the flag for the detail panel
+        on screen, which ``save_current`` clears. Clicking another ability
+        (or anything else that flushed the panel, the Rename dialog
+        included) therefore made the editor report "nothing to save", and
+        Save skipped the abilities files: the edit stayed in the editor and
+        was gone after the next reload. ``_dirty_consts`` is the record that
+        survives a flush; it is cleared by ``clear_all_dirty`` after a save.
+        """
+        return bool(self._dirty or self._dirty_consts
+                    or self._new_abilities or self._deleted_abilities)
 
     # ── list management ──────────────────────────────────────────────────────
 
@@ -2494,27 +2506,32 @@ class AbilitiesTabWidget(QWidget):
             self.save_current()
         self.rename_requested.emit(self._current_ability)
 
-    def rename_ability_key(self, old_const: str, new_const: str):
-        """Rename an ability key in the internal data dict (called after refactor)."""
-        if old_const in self._abilities_data and old_const != new_const:
-            self._abilities_data[new_const] = self._abilities_data.pop(old_const)
-            if self._current_ability == old_const:
-                self._current_ability = new_const
-            # Keep the dirty set in sync with the rekey so rebuild still
-            # paints amber on a renamed-but-unsaved ability.
-            if old_const in self._dirty_consts:
-                self._dirty_consts.discard(old_const)
-                self._dirty_consts.add(new_const)
-            if old_const in self._new_abilities:
-                self._new_abilities.discard(old_const)
-                self._new_abilities.add(new_const)
-            self._rebuild_list()
-            # Re-select the renamed ability
-            for i in range(self._list.count()):
-                item = self._list.item(i)
-                if item and item.data(Qt.ItemDataRole.UserRole) == new_const:
-                    self._list.setCurrentRow(i)
-                    break
+    def set_ability_name(self, const: str, name: str) -> bool:
+        """Set an ability's display name, as the Rename dialog does. Returns
+        False for an ability this editor does not hold.
+
+        Takes the ordinary edited path: the name lands in the data Save
+        writes, the ability is recorded as edited, the row is redrawn and
+        re-selected, and ``data_changed`` fires.
+
+        There is deliberately NO way to change an ability's CONSTANT here. A
+        constant rename is staged in the rename service and applied to the
+        files at the end of Save; the editor keeps the old constant until
+        the reload that follows.
+        """
+        if const not in self._abilities_data:
+            return False
+        self.save_current()
+        self._abilities_data[const]["display_name"] = name
+        self._dirty_consts.add(const)
+        self._rebuild_list()
+        for i in range(self._list.count()):
+            item = self._list.item(i)
+            if item and item.data(Qt.ItemDataRole.UserRole) == const:
+                self._list.setCurrentRow(i)
+                break
+        self.data_changed.emit()
+        return True
 
     # ── detail edits ─────────────────────────────────────────────────────────
 

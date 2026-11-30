@@ -721,20 +721,30 @@ class RefactorService:
                     self._changed_files.add(os.path.relpath(names_path, root))
             except OSError:
                 logging.exception("Could not force name in %s", names_path)
-        # 2) src/data/species.json — name + speciesName (+ forms)
+        # 2) src/data/species.json — name + speciesName (+ forms). Written
+        # only when a value actually differs, and in the file's own
+        # formatting: a name the editor has already saved costs nothing, and
+        # a real change touches the name fields and nothing else.
         sp_json = os.path.join(root, "src", "data", "species.json")
         if os.path.isfile(sp_json):
             try:
-                with open(sp_json, "r", encoding="utf-8") as f:
-                    data = json.load(f)
+                with open(sp_json, "r", encoding="utf-8", newline="") as f:
+                    raw = f.read()
+                data = json.loads(raw)
                 touched = False
+
+                def _set(holder: dict, key: str) -> None:
+                    nonlocal touched
+                    if holder.get(key) != display:
+                        holder[key] = display
+                        touched = True
+
                 entry = data.get(const)
                 if isinstance(entry, dict):
-                    entry["name"] = display
+                    _set(entry, "name")
                     si = entry.get("species_info")
                     if isinstance(si, dict):
-                        si["speciesName"] = display
-                    touched = True
+                        _set(si, "speciesName")
                 # A form's name also lives inside its PARENT's "forms" dict —
                 # fix it there too so the form shows its own display name.
                 for parent in data.values():
@@ -743,14 +753,22 @@ class RefactorService:
                     forms = parent.get("forms")
                     if (isinstance(forms, dict) and const in forms
                             and isinstance(forms[const], dict)):
-                        forms[const]["name"] = display
+                        _set(forms[const], "name")
                         fsi = forms[const].get("species_info")
                         if isinstance(fsi, dict):
-                            fsi["speciesName"] = display
-                        touched = True
+                            _set(fsi, "speciesName")
                 if touched:
-                    with open(sp_json, "w", encoding="utf-8", newline="\n") as f:
-                        json.dump(data, f, indent=2)
+                    from core.pokemon_data_base import AbstractPokemonData
+                    text = json.dumps(
+                        data,
+                        indent=AbstractPokemonData._detect_json_indent(raw),
+                        ensure_ascii=raw.isascii())
+                    if raw.endswith("\n"):
+                        text += "\n"
+                    with open(sp_json, "w", encoding="utf-8",
+                              newline="\r\n" if "\r\n" in raw else "\n") as f:
+                        f.write(text)
+                    self._changed_files.add(os.path.relpath(sp_json, root))
             except Exception:
                 logging.exception("Could not force name in %s", sp_json)
 
@@ -758,7 +776,9 @@ class RefactorService:
         """Rename a key in a JSON mapping and update display fields when present.
 
         - For species.json, also updates species_info.speciesName and any form entries.
-        - For other JSONs (items/moves), updates the "name" field when present.
+        - Only for files whose TOP LEVEL is keyed by constant (species,
+          abilities, trainers). It does nothing to a wrapper-shaped file:
+          items.json has its own writer, ``_rename_item_in_items_json``.
         """
         if not os.path.isfile(path):
             return
@@ -825,6 +845,67 @@ class RefactorService:
                 json.dump(data, f, indent=2)
         except Exception:
             logging.exception("Failed writing %s", path)
+
+    def _rename_item_in_items_json(self, path: str, old: str, new: str,
+                                   display: str | None = None) -> bool:
+        """Rename an item IN PLACE inside ``src/data/items.json``.
+
+        ``_rename_in_json`` cannot do this: it expects a file keyed by
+        constant, and items.json is ``{"items": [ {...}, ... ]}`` with the
+        constant in each entry's ``itemId`` and the in-game name in
+        ``english``. The token sweep skips this file on purpose, so until
+        2026-11-30 nothing in this service touched it at all.
+
+        The list is POSITIONAL — an item's place is its index in the game's
+        item table — so the entry is edited where it stands; nothing is
+        removed, added or reordered. *display* is written only when it is a
+        non-empty string: an empty name is never a rename, and writing it
+        would blank the item.
+
+        In the application the Items editor has usually renamed its own record
+        and saved it before this runs, so no entry still carries *old* and
+        this changes nothing — deliberately. It does NOT re-assert *display*
+        onto the already-renamed entry: the editor's saved name is newer than
+        the queued one. Returns True only when the file was rewritten.
+        """
+        if not os.path.isfile(path):
+            return False
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                raw = f.read()
+            data = json.loads(raw)
+        except Exception:
+            logging.exception("Could not read %s for an item rename", path)
+            return False
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list):
+            return False
+        changed = False
+        for entry in items:
+            if isinstance(entry, dict) and entry.get("itemId") == old:
+                entry["itemId"] = new
+                if isinstance(display, str) and display:
+                    entry["english"] = display
+                changed = True
+        if not changed:
+            return False
+        # Match the file's own formatting, the same way the items saver does,
+        # so the rewrite touches the renamed entry and nothing else.
+        from core.pokemon_data_base import AbstractPokemonData
+        text = json.dumps(
+            data, indent=AbstractPokemonData._detect_json_indent(raw),
+            ensure_ascii=raw.isascii())
+        if raw.endswith("\n"):
+            text += "\n"
+        try:
+            with open(path, "w", encoding="utf-8",
+                      newline="\r\n" if "\r\n" in raw else "\n") as f:
+                f.write(text)
+        except OSError:
+            logging.exception("Failed writing %s", path)
+            return False
+        self._changed_files.add(os.path.relpath(path, self.util.repo_root()))
+        return True
 
     def _rename_in_evolutions_json(self, path: str, old: str, new: str) -> bool:
         """Rename species key and any targetSpecies references in evolutions.json."""
@@ -1256,10 +1337,102 @@ class RefactorService:
 
         return previews
 
+    def queue_species_name(self, const: str, display_name: str) -> None:
+        """Stage a NAME-only change for a species, to be written on Save.
+
+        This is not a rename. On Save it writes the display name where the
+        game and the app keep it (see ``_force_species_display_name``) and
+        nothing else: no token sweep, no graphics symbol or folder, no cache
+        re-keying, no rename-history entry, and no project reload — the
+        caller has already put the name into the editor's data.
+        """
+        for p in self.pending:
+            if p.get("op") == "rename_species" and p.get("old") == const:
+                # A full rename of this species is already staged, and it
+                # carries the name. Give it the newer one instead of staging
+                # a second operation against a constant that will be gone.
+                p["display"] = display_name
+                p["plan"] = self._build_patch_plan(
+                    p.get("old"), p.get("new"), display_name)
+                return
+        self.pending = [
+            p for p in self.pending
+            if not (p.get("op") == "set_species_name" and p.get("old") == const)
+        ]
+        self.pending.append({
+            "op": "set_species_name",
+            "old": const,
+            "new": const,
+            "display": display_name,
+        })
+
+    # ── staging ──────────────────────────────────────────────────────────
+    # A constant rename is STAGED here and applied to the files at the end of
+    # File > Save. Nothing in memory is re-keyed before then: the editors and
+    # the project data keep the OLD constant, so every writer that runs during
+    # Save finds what it expects on disk, and one step converts everything.
+    # (Re-keying first is what made Save blank a renamed move's battle data.)
+
+    _RENAME_OPS = {
+        "species": "rename_species",
+        "move": "rename_move",
+        "ability": "rename_ability",
+        "item": "rename_item",
+        "trainer": "rename_trainer",
+    }
+
+    def _stage(self, op: dict) -> None:
+        """Queue *op*, replacing an earlier staged rename of the same entry.
+
+        The editors keep the old constant until Save, so renaming one entry
+        twice before saving arrives twice with the same ``old``. The later
+        choice wins; applying both would rename the entry and then look for a
+        constant that no longer exists.
+        """
+        self.pending = [
+            p for p in self.pending
+            if not (p.get("op") == op.get("op") and p.get("old") == op.get("old"))
+        ]
+        self.pending.append(op)
+
+    def staged_op(self, kind: str, old_const: str) -> dict | None:
+        """The staged rename of *old_const*, or None."""
+        op_name = self._RENAME_OPS.get(kind)
+        for p in reversed(self.pending):
+            if p.get("op") == op_name and p.get("old") == old_const:
+                return p
+        return None
+
+    def staged_rename(self, kind: str, old_const: str) -> str | None:
+        """The constant *old_const* is staged to become, or None."""
+        op = self.staged_op(kind, old_const)
+        return op.get("new") if op else None
+
+    def unstage_rename(self, kind: str, old_const: str) -> bool:
+        """Drop a staged rename. Touches nothing else: no file, no editor
+        data, and no other staged operation. Returns whether one was staged."""
+        op_name = self._RENAME_OPS.get(kind)
+        kept = [p for p in self.pending
+                if not (p.get("op") == op_name and p.get("old") == old_const)]
+        dropped = len(kept) != len(self.pending)
+        self.pending = kept
+        return dropped
+
+    def staged_rename_count(self) -> int:
+        """How many staged operations are real RENAMES.
+
+        A name-only change (``queue_species_name``) is not one: nothing is
+        re-keyed and nothing is reloaded for it, so Save must not treat the
+        project as mid-rename — and hold back the Pokedex order — because of
+        it.
+        """
+        return sum(1 for p in self.pending
+                   if p.get("op") != "set_species_name")
+
     def queue_species_rename(self, old_const: str, new_const: str, display_name: str, plan: dict | None = None) -> None:
         if plan is None:
             plan = self._build_patch_plan(old_const, new_const, display_name)
-        self.pending.append({
+        self._stage({
             "op": "rename_species",
             "old": old_const,
             "new": new_const,
@@ -1277,7 +1450,7 @@ class RefactorService:
         # this on every keystroke, so an unguarded append queued one rename per
         # character typed. Same guard as rename_ability / rename_trainer.
         if not preview:
-            self.pending.append({"op": "rename_item", "old": old_const, "new": new_const, "display": display_name})
+            self._stage({"op": "rename_item", "old": old_const, "new": new_const, "display": display_name})
         return previews
 
     def rename_move(self, old_const: str, new_const: str, display_name: str, preview: bool = False) -> List[PreviewEntry]:
@@ -1294,8 +1467,71 @@ class RefactorService:
         # so typing a ten-character name queued ten pending renames. Found
         # 2026-10-31 while wiring the collision preflight.
         if not preview:
-            self.pending.append({"op": "rename_move", "old": old_const, "new": new_const, "display": display_name})
+            self._stage({"op": "rename_move", "old": old_const, "new": new_const, "display": display_name})
         return previews
+
+    @staticmethod
+    def _move_description_symbol(move_const: str) -> str:
+        """The description variable a move's text lives in. Derived exactly
+        the way the moves writer derives it (PokemonMoves.parse_to_c_code),
+        because that writer decides "existing move or new move?" by looking
+        for this name."""
+        suffix = move_const[len("MOVE_"):] if move_const.startswith("MOVE_") else move_const
+        return "gMoveDescription_" + "".join(part.capitalize() for part in suffix.split("_"))
+
+    def _rename_move_description_symbol(self, old: str, new: str) -> bool:
+        """Rename a move's description variable along with its constant.
+
+        The moves writer finds a description by the variable name it derives
+        from the constant. If the constant is renamed and the variable is
+        not, the next move save cannot find it, treats the move as NEW, and
+        appends a second variable and a second pointer-table line for the
+        same move. Skipped when the project has no such variable, or when the
+        new name is already taken (never merge two variables).
+        """
+        old_sym = self._move_description_symbol(old)
+        new_sym = self._move_description_symbol(new)
+        if old_sym == new_sym:
+            return False
+        path = os.path.join(self.util.repo_root(), "src", "move_descriptions.c")
+        try:
+            with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
+                text = f.read()
+        except OSError:
+            return False
+        if not _bounded(old_sym).search(text) or _bounded(new_sym).search(text):
+            return False
+        self._search_and_replace(old_sym, new_sym, preview_only=False)
+        if self._logger:
+            self._logger(f"Renamed description symbol {old_sym} -> {new_sym}")
+        return True
+
+    def _rename_token_in_json_caches(self, old: str, new: str) -> List[str]:
+        """Rewrite one constant inside the app's own JSON caches, in place.
+
+        The project sweep skips these files on purpose (a Pokemon rename
+        must not treat them as free text). A MOVE_ / ITEM_ / ABILITY_ /
+        TRAINER_ constant or an ``sParty_`` symbol is an unambiguous token,
+        so a bounded replace is exactly right for it. For a move it reaches
+        the key in ``moves``, the key in ``move_descriptions`` and every
+        learnset reference in ``species_moves``; for an item, evolution
+        items, held items and trainer bags; for an ability, each species'
+        ability list. The file's shape and formatting are left alone.
+        Returns the files it changed.
+        """
+        root = self.util.repo_root()
+        changed: List[str] = []
+        for rel in sorted(_SWEEP_SKIP_JSON):
+            if rel.endswith("rename_history.json"):
+                continue
+            path = os.path.join(root, *rel.split("/"))
+            if not os.path.isfile(path):
+                continue
+            hits: List[PreviewEntry] = []
+            self._rename_in_file(path, old, new, hits)
+            if hits:
+                changed.append(rel)
+        return changed
 
     def _trainer_to_party_symbol(self, trainer_const: str) -> str:
         """Convert a TRAINER_* constant to its sParty_* C symbol.
@@ -1329,7 +1565,7 @@ class RefactorService:
             previews.extend(self._search_and_replace(old_desc_var, new_desc_var, preview_only=True))
 
         if not preview:
-            self.pending.append({
+            self._stage({
                 "op": "rename_ability",
                 "old": old_const,
                 "new": new_const,
@@ -1364,17 +1600,16 @@ class RefactorService:
             previews.extend(self._search_and_replace(old_party, new_party, preview_only=True))
 
         if not preview:
-            self.pending.append({
+            # Staged like every other rename. This used to call
+            # apply_pending() on the spot, which wrote EVERY staged rename to
+            # the files without a Save; no caller relied on it.
+            self._stage({
                 "op": "rename_trainer",
                 "old": old_const,
                 "new": new_const,
                 "old_party": old_party,
                 "new_party": new_party,
             })
-            try:
-                self.apply_pending()
-            except Exception:
-                logging.exception("apply_pending failed for rename_trainer")
 
         return previews
 
@@ -1388,6 +1623,7 @@ class RefactorService:
         self._logger = logger
         self._changed_files = set()
         applied = []
+        names_written = False   # a name-only change is not an applied RENAME
 
         for op in ops:
             kind = op.get("op")
@@ -1665,16 +1901,40 @@ class RefactorService:
                 self._record("species", old, new)
                 applied.append(op)
 
+            elif kind == "set_species_name":
+                # A name-only change (see queue_species_name). Deliberately
+                # not recorded in the rename history and not appended to
+                # `applied`: nothing was renamed, so there is nothing for the
+                # caller to report or reload.
+                if display:
+                    self._force_species_display_name(old, display)
+                    names_written = True
+                    if self._logger:
+                        self._logger(f"Updated the display name of {old}")
+
             elif kind == "rename_item":
                 # tokens across code
                 self._search_and_replace(old, new, preview_only=False)
-                self._rename_in_json(os.path.join(root, "src", "data", "items.json"), old, new, op.get("display"))
-                if self._logger:
-                    self._logger("Updated src/data/items.json")
+                if self._rename_item_in_items_json(
+                        os.path.join(root, "src", "data", "items.json"),
+                        old, new, op.get("display")):
+                    if self._logger:
+                        self._logger("Updated src/data/items.json")
+                # Every other cache that names the item: evolution items,
+                # held items, trainer bags. Left stale, the next ordinary
+                # save regenerates a header from them with a constant that
+                # no longer exists.
+                self._rename_token_in_json_caches(old, new)
                 self._record("items", old, new)
+                applied.append(op)
             elif kind == "rename_move":
                 self._search_and_replace(old, new, preview_only=False)
-                self._rename_in_json(os.path.join(root, "src", "data", "moves.json"), old, new, op.get("display"))
+                # The JSON caches the sweep skips (moves.json above all: the
+                # key, its description, and every learnset that teaches it).
+                self._rename_token_in_json_caches(old, new)
+                # The description variable, so the next move save still finds
+                # this move's text instead of adding a duplicate.
+                self._rename_move_description_symbol(old, new)
                 # Update the in-game display name in move_names.h
                 display = op.get("display")
                 if display:
@@ -1696,9 +1956,8 @@ class RefactorService:
                                 self._logger(f"Updated move name in move_names.h: {display}")
                         except Exception:
                             logging.exception("Failed updating move_names.h")
-                if self._logger:
-                    self._logger("Updated src/data/moves.json")
                 self._record("moves", old, new)
+                applied.append(op)
             elif kind == "rename_ability":
                 # Replace the ABILITY_* constant everywhere
                 self._search_and_replace(old, new, preview_only=False)
@@ -1729,6 +1988,8 @@ class RefactorService:
                 # Update abilities.json key
                 ab_json = os.path.join(root, "src", "data", "abilities.json")
                 self._rename_in_json(ab_json, old, new, ab_display)
+                # ...and the caches that reference it (each species' abilities).
+                self._rename_token_in_json_caches(old, new)
                 if self._logger:
                     self._logger(f"Renamed ability {old} -> {new}")
                 self._record("abilities", old, new)
@@ -1748,6 +2009,11 @@ class RefactorService:
                 # Update trainers.json key
                 trainers_json = os.path.join(root, "src", "data", "trainers.json")
                 self._rename_in_json(trainers_json, old, new, None)
+                # The trainer's entry still names the OLD party symbol in its
+                # `party` field, and other caches may name the constant.
+                self._rename_token_in_json_caches(old, new)
+                if old_party != new_party:
+                    self._rename_token_in_json_caches(old_party, new_party)
                 if self._logger:
                     self._logger("Updated src/data/trainers.json")
                 self._record("trainers", old, new)
@@ -1755,7 +2021,7 @@ class RefactorService:
         # A rename changes the display name the dex search sorts by, so the
         # derived sort arrays in pokedex_orders.h must be re-derived from the
         # just-written name table. Never blocks the rename on failure.
-        if applied:
+        if applied or names_written:
             try:
                 from core import pokedex_orders as _pokedex_orders
                 _pokedex_orders.regenerate_pokedex_orders(root)

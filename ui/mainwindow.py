@@ -11259,14 +11259,50 @@ QTabBar::tab:hover:!selected {
         for b in boxes:
             b.blockSignals(False)
 
+    def _staged_rename_for(self, dlg, kind: str, old_const: str):
+        """If a rename of this entry is already staged, tell the Rename
+        window, so it shows the staged constant and offers to cancel it.
+        Returns the staged constant, or None."""
+        svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
+        staged = svc.staged_rename(kind, old_const) if svc is not None else None
+        if staged:
+            dlg.set_staged_rename(staged)
+        return staged
+
+    def _cancel_staged_rename(self, kind: str, old_const: str, staged: str) -> None:
+        """Drop one staged rename and say so. Only that rename goes: no file
+        is touched, and no other unsaved edit is discarded."""
+        svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
+        if svc is not None:
+            svc.unstage_rename(kind, old_const)
+        maybe_exec(
+            key="rename_unstaged",
+            parent=self,
+            title="Staged Rename Cancelled",
+            text=(
+                f"{old_const} keeps its constant — the staged change to "
+                f"{staged} was dropped.\n\n"
+                "Nothing else was discarded. Every other unsaved edit, a new "
+                "name included, is still waiting for File → Save."
+            ),
+        )
+
     def _on_ability_rename(self, old_const: str):
-        """Rename an ability constant across the whole project."""
+        """Rename an ability: its display name, its constant, or both.
+
+        A new NAME is ordinary ability data and goes into the Abilities
+        editor at once. A new CONSTANT is staged with the rename service and
+        applied to the files at the end of File → Save; until then the
+        editor and the project data keep the old constant, for the reason
+        given in _on_move_rename.
+        """
         if not self.source_data or not old_const:
             return
         try:
             from ui.custom_widgets.rename_dialog import RenameDialog
             dlg = RenameDialog(self, prefix="ABILITY_", entity_type="Ability", show_display=True)
             dlg.set_old_constant(old_const)
+            staged = self._staged_rename_for(dlg, "ability", old_const)
             # Pre-populate with the actual display name
             ab_name = ""
             try:
@@ -11295,21 +11331,23 @@ QTabBar::tab:hover:!selected {
                 dlg.display_edit.textChanged.connect(_preview)
             except Exception:
                 pass
-            if dlg.exec() != QDialog.DialogCode.Accepted:
+            result = dlg.exec()
+            if result == RenameDialog.CANCEL_STAGED:
+                self._cancel_staged_rename("ability", old_const, staged)
+                return
+            if result != QDialog.DialogCode.Accepted:
                 return
             _, new_const, display_name = dlg.get_values()
             if not new_const:
                 return
+            if staged and new_const == old_const:
+                # The original constant was typed back: that cancels it.
+                self._cancel_staged_rename("ability", old_const, staged)
+                staged = None
 
-            const_changed = new_const != old_const
-            old_display = ""
-            try:
-                abilities = self.source_data.get_pokemon_abilities() or {}
-                old_display = (abilities.get(old_const, {}).get("display_name") or "").strip()
-            except Exception:
-                pass
-            display_changed = display_name != old_display
-
+            # Compared against what Save would do if nothing is changed now.
+            const_changed = new_const != (staged or old_const)
+            display_changed = display_name != ab_name
             if not const_changed and not display_changed:
                 return
 
@@ -11320,48 +11358,34 @@ QTabBar::tab:hover:!selected {
                     QMessageBox.warning(self, "Rename", "Refactor service unavailable.")
                     return
                 try:
+                    # No name is staged with it: the name is ordinary data and
+                    # the editor's own save writes it. A name carried here
+                    # would overwrite a newer one typed before the Save.
                     previews = svc.rename_ability(old_const, new_const,
-                                                  display_name=display_name or "")
+                                                  display_name="")
                 except UnsafeRenameError as exc:
                     QMessageBox.warning(self, "Rename blocked", str(exc))
                     return
 
-            # Update widget in-memory data
-            if hasattr(self, "abilities_tab") and self.abilities_tab:
-                self.abilities_tab.save_current()
-                if const_changed:
-                    self.abilities_tab.rename_ability_key(old_const, new_const)
-                # Update display name
-                target = new_const if const_changed else old_const
-                ab_data = self.abilities_tab._abilities_data
-                if target in ab_data:
-                    ab_data[target]["display_name"] = display_name
-
-            # Update source_data in-memory dict
-            try:
+            if display_changed:
+                # Into the editor now — it is what Save writes — under the
+                # constant the ability still has.
+                tab = getattr(self, "abilities_tab", None)
+                if tab:
+                    tab.set_ability_name(old_const, display_name)
+                # The Rename window and the Pokemon tab's ability lists read
+                # the name from the project data.
                 abilities = self.source_data.get_pokemon_abilities() or {}
-                if const_changed and old_const in abilities:
-                    abilities[new_const] = abilities.pop(old_const)
-                target = new_const if const_changed else old_const
-                if target in abilities:
-                    abilities[target]["display_name"] = display_name
-            except Exception:
-                pass
-
-            # If only display name changed, refresh the list
-            if not const_changed and display_changed:
-                if hasattr(self, "abilities_tab") and self.abilities_tab:
-                    self.abilities_tab._rebuild_list()
-                    for i in range(self.abilities_tab._list.count()):
-                        item = self.abilities_tab._list.item(i)
-                        if item and item.data(Qt.ItemDataRole.UserRole) == old_const:
-                            self.abilities_tab._list.setCurrentRow(i)
-                            break
+                if old_const in abilities:
+                    abilities[old_const]["display_name"] = display_name
 
             self.setWindowModified(True)
             self._refresh_ability_combos()
 
             if const_changed:
+                # The list cannot show the new constant yet, so mark the row
+                # as carrying an unsaved change.
+                self._on_ability_edited()
                 n = len(previews)
                 maybe_exec(
                     key="rename_queued_ability",
@@ -11370,7 +11394,10 @@ QTabBar::tab:hover:!selected {
                     text=(
                         f"Ability rename  {old_const}  \u2192  {new_const}  staged.\n"
                         f"{n} reference(s) found in source files.\n\n"
-                        "Changes will be written to disk on File \u2192 Save."
+                        "Changes will be written to disk on File → Save. "
+                        f"Until then the editor still shows {old_const}; to "
+                        "cancel the rename before saving, open Rename on it "
+                        "again."
                     ),
                 )
             else:
@@ -11381,8 +11408,7 @@ QTabBar::tab:hover:!selected {
                     text=f"Display name changed to \"{display_name}\".",
                 )
         except Exception:
-            import traceback
-            traceback.print_exc()
+            logging.getLogger(__name__).exception("ability rename failed")
 
     def _jump_to_species(self, species_const: str):
         """Jump to a species in the Pokemon tab."""
@@ -13139,13 +13165,31 @@ QTabBar::tab:hover:!selected {
             logging.getLogger(__name__).warning("_save_battle_anims: %s", exc)
 
     def _on_trainer_rename_from_panel(self, old_const: str):
-        """Handle rename_requested from TrainersTabWidget."""
+        """Rename a trainer: their in-game name, their constant, or both.
+
+        Handles rename_requested from TrainersTabWidget. The dialog opens
+        holding the trainer's current name and constant. The two boxes are
+        independent — a trainer's constant carries their class as well as
+        their name (TRAINER_LEADER_BROCK is named "BROCK"), so the name never
+        drives it. A new name goes through the editor's own Name box. A new
+        constant is STAGED and applied to the files at the end of File →
+        Save; until then the editor and the project data keep the old
+        constant (see _on_move_rename), so the editor is not reloaded and no
+        other unsaved trainer edit is disturbed.
+        """
         if not self.source_data or not old_const:
             return
         try:
             from ui.custom_widgets.rename_dialog import RenameDialog
-            dlg = RenameDialog(self, prefix="TRAINER_", entity_type="Trainer", show_display=False)
+            ed = self.trainers_editor
+            old_display = ed.trainer_name(old_const)
+            dlg = RenameDialog(
+                self, prefix="TRAINER_", entity_type="Trainer",
+                show_display=True, name_drives_constant=False,
+                display_limit=ed.trainer_name_limit())
             dlg.set_old_constant(old_const)
+            staged = self._staged_rename_for(dlg, "trainer", old_const)
+            dlg.set_display_name(old_display)
             def _preview_trainer_panel():
                 _, new_const, _ = dlg.get_values()
                 if new_const and new_const != old_const:
@@ -13157,72 +13201,121 @@ QTabBar::tab:hover:!selected {
                     except Exception:
                         pass
             dlg.suffix_edit.textChanged.connect(_preview_trainer_panel)
-            if dlg.exec() != QDialog.DialogCode.Accepted:
+            result = dlg.exec()
+            if result == RenameDialog.CANCEL_STAGED:
+                self._cancel_staged_rename("trainer", old_const, staged)
                 return
-            _, new_const, _ = dlg.get_values()
-            if not new_const or new_const == old_const:
+            if result != QDialog.DialogCode.Accepted:
+                return
+            _, new_const, display_name = dlg.get_values()
+            if not new_const:
+                return
+            if staged and new_const == old_const:
+                # The original constant was typed back: that cancels it.
+                self._cancel_staged_rename("trainer", old_const, staged)
+                staged = None
+
+            # Compared against what Save would do if nothing is changed now.
+            const_changed = new_const != (staged or old_const)
+            # A trainer may be nameless on purpose (grunts are), so an empty
+            # box is a real value here and is compared as typed.
+            display_changed = display_name != old_display.strip()
+            if not const_changed and not display_changed:
+                return  # truly nothing changed
+            if '"' in display_name or "\\" in display_name:
+                QMessageBox.warning(
+                    self, "Rename",
+                    "A trainer name cannot contain a double quote or a "
+                    "backslash. Nothing was changed.")
                 return
 
-            svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
-            if svc is None:
-                from PyQt6.QtWidgets import QMessageBox
-                QMessageBox.warning(self, "Rename", "Refactor service unavailable.")
-                return
+            previews = []
+            if const_changed:
+                if new_const in (self.source_data.get_pokemon_trainers() or {}):
+                    QMessageBox.warning(
+                        self, "Rename",
+                        f"{new_const} already exists. Pick a different "
+                        "constant.")
+                    return
+                svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
+                if svc is None:
+                    QMessageBox.warning(self, "Rename", "Refactor service unavailable.")
+                    return
+                # Stage it FIRST. The service refuses a rename whose replace
+                # would rewrite other trainers; if it does, stop before
+                # anything has changed.
+                try:
+                    previews = svc.rename_trainer(old_const, new_const)
+                except UnsafeRenameError as exc:
+                    QMessageBox.warning(self, "Rename blocked", str(exc))
+                    return
 
-            try:
-                previews = svc.rename_trainer(old_const, new_const, preview=True)
-            except UnsafeRenameError as exc:
-                from PyQt6.QtWidgets import QMessageBox as _QMB
-                _QMB.warning(self, "Rename blocked", str(exc))
+            # The name: the same edit as typing it in the Name box, under the
+            # constant the trainer still has.
+            if display_changed and not ed.set_trainer_name(old_const, display_name):
+                display_changed = False
+                QMessageBox.warning(
+                    self, "Rename",
+                    f"The name \"{display_name}\" could not be applied. "
+                    "The previous name was kept.")
+
+            if not const_changed and not display_changed:
                 return
-            svc.pending.append({
-                "op": "rename_trainer",
-                "old": old_const,
-                "new": new_const,
-                "old_party": svc._trainer_to_party_symbol(old_const),
-                "new_party": svc._trainer_to_party_symbol(new_const),
-            })
-            # Update in-memory trainer dict key
-            trainers = self.source_data.get_pokemon_trainers()
-            if old_const in trainers:
-                trainers[new_const] = trainers.pop(old_const)
-                self.source_data.data["pokemon_trainers"].data = trainers
             self.setWindowModified(True)
-            # Reload the editor so the list reflects the new constant name
-            self._load_trainers_editor()
-            # Show script file warnings
-            self.trainers_editor.show_script_warnings(old_const)
-
-            n = len(previews)
-            maybe_exec(
-                key="rename_queued_trainer",
-                parent=self,
-                title="Rename Queued",
-                text=(
-                    f"Trainer rename {old_const} → {new_const} staged.\n"
-                    f"{n} reference(s) found in source files.\n\n"
-                    "Changes will be written to disk on File → Save."
-                ),
-            )
+            if const_changed:
+                # Script files that name this trainer
+                self.trainers_editor.show_script_warnings(old_const)
+                # The list cannot show the new constant yet, so mark the row
+                # as carrying an unsaved change.
+                self.trainers_editor.mark_dirty(old_const)
+                self.sectionDirtyChanged.emit("trainers", True)
+                n = len(previews)
+                maybe_exec(
+                    key="rename_queued_trainer",
+                    parent=self,
+                    title="Rename Queued",
+                    text=(
+                        f"Trainer rename {old_const} \u2192 {new_const} staged.\n"
+                        f"{n} reference(s) found in source files.\n\n"
+                        + (f"Name changed to \"{display_name}\".\n\n"
+                           if display_changed else "")
+                        +
+                        "Changes will be written to disk on File → Save. "
+                        f"Until then the editor still shows {old_const}; to "
+                        "cancel the rename before saving, open Rename on it "
+                        "again."
+                    ),
+                )
+            else:
+                maybe_exec(
+                    key="rename_queued_trainer",
+                    parent=self,
+                    title="Name Updated",
+                    text=f"Display name changed to \"{display_name}\".",
+                )
         except Exception:
-            import traceback
-            traceback.print_exc()
+            logging.getLogger(__name__).exception("trainer rename failed")
 
     # ── Move rename ───────────────────────────────────────────────────────────
 
     def _on_move_rename(self, old_const: str) -> None:
-        """Rename a move constant across the whole project."""
+        """Rename a move: its in-game name, its constant, or both."""
         if not self.source_data or not old_const:
             return
         try:
             from ui.custom_widgets.rename_dialog import RenameDialog
             dlg = RenameDialog(self, prefix="MOVE_", entity_type="Move", show_display=True)
             dlg.set_old_constant(old_const)
-            # Pre-populate with the actual in-game name
+            staged = self._staged_rename_for(dlg, "move", old_const)
+            # Pre-populate with the actual in-game name. The Moves editor is
+            # asked first: it is what Save writes, and it holds a name changed
+            # earlier in this session that the project data does not have yet.
             move_name = ""
             try:
-                moves_data = self.source_data.get_pokemon_moves() or {}
-                move_info = moves_data.get(old_const, {})
+                editor_moves = (self.ui.moves_widget.get_moves_data()
+                                if hasattr(self.ui, "moves_widget") else {})
+                move_info = (editor_moves.get(old_const)
+                             or (self.source_data.get_pokemon_moves() or {}).get(old_const, {}))
                 move_name = (move_info.get("name") or "").strip()
             except Exception:
                 pass
@@ -13246,23 +13339,25 @@ QTabBar::tab:hover:!selected {
                 dlg.display_edit.textChanged.connect(_preview)
             except Exception:
                 pass
-            if dlg.exec() != QDialog.DialogCode.Accepted:
+            result = dlg.exec()
+            if result == RenameDialog.CANCEL_STAGED:
+                self._cancel_staged_rename("move", old_const, staged)
+                return
+            if result != QDialog.DialogCode.Accepted:
                 return
             _, new_const, display_name = dlg.get_values()
             if not new_const:
                 return
+            if staged and new_const == old_const:
+                # The original constant was typed back: that cancels it.
+                self._cancel_staged_rename("move", old_const, staged)
+                staged = None
 
-            const_changed = new_const != old_const
-            # Check if display name actually changed (case-sensitive —
-            # "POUND" → "Pound" IS a real change even though the constant
-            # stays MOVE_POUND).
-            old_display = ""
-            try:
-                sd_moves = self.source_data.get_pokemon_moves() or {}
-                old_display = (sd_moves.get(old_const, {}).get("name") or "").strip()
-            except Exception:
-                pass
-            display_changed = display_name != old_display
+            # Compared against what Save would do if nothing is changed now.
+            const_changed = new_const != (staged or old_const)
+            # Case-sensitive: "POUND" → "Pound" IS a real change even though
+            # the constant stays MOVE_POUND.
+            display_changed = display_name != move_name
 
             if not const_changed and not display_changed:
                 return  # truly nothing changed
@@ -13276,50 +13371,42 @@ QTabBar::tab:hover:!selected {
                 # Queue the rename (also returns preview list of source-file hits).
                 # C1: the service refuses a rename whose substring replace
                 # would rewrite other moves. Refusing is the whole point, so
-                # show it and stop — do NOT fall through to the in-memory
-                # updates below, or the editor would diverge from the files.
+                # show it and stop before anything has changed.
                 try:
+                    # No name is staged with it: the name is ordinary data and
+                    # the editor's own save writes it. A name carried here
+                    # would overwrite a newer one set before the Save.
                     previews = svc.rename_move(old_const, new_const,
-                                               display_name=display_name or "")
+                                               display_name="")
                 except UnsafeRenameError as exc:
                     QMessageBox.warning(self, "Rename blocked", str(exc))
                     return
 
-            # Update the moves widget in-memory data
-            if hasattr(self.ui, "moves_widget"):
-                self.ui.moves_widget.save_current()
-                if const_changed:
-                    self.ui.moves_widget.rename_move_key(old_const, new_const)
-
-            # Update source_data in-memory dict
-            try:
-                sd_moves = self.source_data.get_pokemon_moves() or {}
-                if const_changed and old_const in sd_moves:
-                    sd_moves[new_const] = sd_moves.pop(old_const)
-                    self.source_data.data["pokemon_moves"].data = sd_moves
-                # Always store display name (handles case-only changes)
-                target = new_const if const_changed else old_const
-                if target in sd_moves:
-                    sd_moves[target]["name"] = display_name
-            except Exception:
-                pass
-
-            # If only display name changed, update the list right away
-            if not const_changed and display_changed:
-                if hasattr(self.ui, "moves_widget"):
-                    mw = self.ui.moves_widget
-                    if old_const in mw._moves_data:
-                        mw._moves_data[old_const]["name"] = display_name
-                    mw._rebuild_list()
-                    # Re-select
-                    for i in range(mw._list.count()):
-                        item = mw._list.item(i)
-                        if item and item.data(Qt.ItemDataRole.UserRole) == old_const:
-                            mw._list.setCurrentRow(i)
-                            break
+            # A constant rename is STAGED, never applied to memory. Until
+            # File > Save the game files still call this move by its old
+            # constant, and the writers that run during Save look moves up
+            # by what is on disk (battle_moves.h is rebuilt slot by slot from
+            # constants/moves.h; a description is found by a variable name
+            # derived from the constant). Re-keying the Moves editor or the
+            # project data here made those writers find "no data" for the
+            # renamed slot: Save wrote a `{0}` placeholder over the move's
+            # battle data and appended a second description entry. So every
+            # file is written under the OLD constant, the rename step at the
+            # end of Save converts them all together, and the reload that
+            # follows shows the new constant. Every rename handler in this
+            # file works this way.
+            #
+            # The NAME is ordinary move data, so it goes into the Moves
+            # editor now — the editor is what Save writes — under the
+            # constant the move still has.
+            if display_changed and hasattr(self.ui, "moves_widget"):
+                self.ui.moves_widget.set_move_name(old_const, display_name)
 
             self.setWindowModified(True)
             if const_changed:
+                # The list cannot show the new constant yet, so mark the row
+                # as carrying an unsaved change.
+                self._on_move_edited()
                 n = len(previews)
                 maybe_exec(
                     key="rename_queued_move",
@@ -13328,7 +13415,10 @@ QTabBar::tab:hover:!selected {
                     text=(
                         f"Move rename  {old_const}  →  {new_const}  staged.\n"
                         f"{n} reference(s) found in source files.\n\n"
-                        "Changes will be written to disk on File → Save."
+                        "Changes will be written to disk on File → Save. "
+                        f"Until then the editor still shows {old_const}; to "
+                        "cancel the rename before saving, open Rename on it "
+                        "again."
                     ),
                 )
             else:
@@ -13339,19 +13429,36 @@ QTabBar::tab:hover:!selected {
                     text=f"Display name changed to \"{display_name}\".",
                 )
         except Exception:
-            import traceback
-            traceback.print_exc()
+            logging.getLogger(__name__).exception("move rename failed")
 
     # ── Item rename ───────────────────────────────────────────────────────────
 
     def _on_item_rename(self, old_const: str) -> None:
-        """Rename an item constant across the whole project."""
+        """Rename an item: its in-game name, its constant, or both.
+
+        The dialog opens holding the item's current name and constant. The two
+        boxes are independent — an item's constant is not derived from its name
+        (ITEM_SAFARI_BALL is named "SAFARI BALL"), so nothing changes that the
+        user did not edit. A name change goes through the Items editor exactly
+        as if it had been typed into its Name box. A constant change is STAGED
+        with the rename service and applied to the files at the end of
+        File → Save; until then the editor and the project data keep the old
+        constant (see _on_move_rename).
+        """
         if not self.source_data or not old_const:
             return
         try:
             from ui.custom_widgets.rename_dialog import RenameDialog
-            dlg = RenameDialog(self, prefix="ITEM_", entity_type="Item", show_display=False)
+            ie = self.items_editor
+            old_display = ie.item_name(old_const)
+            measure, name_cap = ie.item_name_limit()
+            dlg = RenameDialog(
+                self, prefix="ITEM_", entity_type="Item", show_display=True,
+                name_drives_constant=False,
+                display_limit=name_cap, display_measure=measure)
             dlg.set_old_constant(old_const)
+            staged = self._staged_rename_for(dlg, "item", old_const)
+            dlg.set_display_name(old_display)
             def _preview():
                 _, new_const, _ = dlg.get_values()
                 if new_const and new_const != old_const:
@@ -13380,59 +13487,100 @@ QTabBar::tab:hover:!selected {
                         except Exception:
                             pass
             dlg.suffix_edit.textChanged.connect(_preview)
-            if dlg.exec() != QDialog.DialogCode.Accepted:
+            result = dlg.exec()
+            if result == RenameDialog.CANCEL_STAGED:
+                self._cancel_staged_rename("item", old_const, staged)
                 return
-            _, new_const, _ = dlg.get_values()
-            if not new_const or new_const == old_const:
+            if result != QDialog.DialogCode.Accepted:
                 return
-
-            svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
-            if svc is None:
-                QMessageBox.warning(self, "Rename", "Refactor service unavailable.")
+            _, new_const, display_name = dlg.get_values()
+            if not new_const:
                 return
+            if staged and new_const == old_const:
+                # The original constant was typed back: that cancels it.
+                self._cancel_staged_rename("item", old_const, staged)
+                staged = None
 
-            # Queue the rename (also returns preview list of source-file hits)
-            try:
-                previews = svc.rename_item(old_const, new_const, display_name="")
-            except UnsafeRenameError as exc:
-                QMessageBox.warning(self, "Rename blocked", str(exc))
+            # Compared against what Save would do if nothing is changed now.
+            const_changed = new_const != (staged or old_const)
+            # A capitalisation-only edit ("LETTER" → "Letter") IS a change.
+            # An emptied box is not: an item cannot have a blank name, so
+            # clearing the box means "leave the name alone".
+            display_changed = (bool(display_name)
+                               and display_name != old_display.strip())
+            if not const_changed and not display_changed:
+                return  # truly nothing changed
+
+            previews = []
+            if const_changed:
+                if new_const in ie.collect_all():
+                    QMessageBox.warning(
+                        self, "Rename",
+                        f"{new_const} already exists. Pick a different "
+                        "constant.")
+                    return
+                svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
+                if svc is None:
+                    QMessageBox.warning(self, "Rename", "Refactor service unavailable.")
+                    return
+                # Stage the rename FIRST. The service refuses a rename whose
+                # replace would rewrite other items; if it does, stop before
+                # anything has changed.
+                try:
+                    # No name is staged with it: the name is ordinary data and
+                    # the editor's own save writes it. A name carried here
+                    # would overwrite a newer one typed before the Save.
+                    previews = svc.rename_item(
+                        old_const, new_const, display_name="")
+                except UnsafeRenameError as exc:
+                    QMessageBox.warning(self, "Rename blocked", str(exc))
+                    return
+
+            # The name: same path as typing it in the Name box, under the
+            # constant the item still has.
+            if display_changed and not ie.set_item_name(old_const, display_name):
+                display_changed = False
+                QMessageBox.warning(
+                    self, "Rename",
+                    f"The name \"{display_name}\" could not be applied — it "
+                    "is too long for the game's item-name buffer. The "
+                    "previous name was kept.")
+
+            if not const_changed and not display_changed:
                 return
-
-            # Update the items editor in-memory data
-            self.items_editor.rename_item_key(old_const, new_const)
-
-            # Update source_data in-memory list/dict so save_items_table picks it up
-            try:
-                raw = self.source_data.get_pokemon_items()
-                if isinstance(raw, list):
-                    for entry in raw:
-                        if (entry.get("itemId") or entry.get("constant")) == old_const:
-                            if "itemId" in entry:
-                                entry["itemId"] = new_const
-                            if "constant" in entry:
-                                entry["constant"] = new_const
-                            break
-                elif isinstance(raw, dict) and old_const in raw:
-                    raw[new_const] = raw.pop(old_const)
-                self.source_data.data["pokemon_items"].data = raw
-            except Exception:
-                pass
-
             self.setWindowModified(True)
-            n = len(previews)
-            maybe_exec(
-                key="rename_queued_item",
-                parent=self,
-                title="Rename Queued",
-                text=(
-                    f"Item rename  {old_const}  →  {new_const}  staged.\n"
-                    f"{n} reference(s) found in source files.\n\n"
-                    "Changes will be written to disk on File → Save."
-                ),
-            )
+            if const_changed:
+                # Nothing in memory is re-keyed (items.json is positional, and
+                # the icon table is written by constant). The list cannot show
+                # the new constant yet, so mark the row as carrying an unsaved
+                # change.
+                self._on_item_edited()
+                n = len(previews)
+                maybe_exec(
+                    key="rename_queued_item",
+                    parent=self,
+                    title="Rename Queued",
+                    text=(
+                        f"Item rename  {old_const}  →  {new_const}  staged.\n"
+                        f"{n} reference(s) found in source files.\n\n"
+                        + (f"Name changed to \"{display_name}\".\n\n"
+                           if display_changed else "")
+                        +
+                        "Changes will be written to disk on File → Save. "
+                        f"Until then the editor still shows {old_const}; to "
+                        "cancel the rename before saving, open Rename on it "
+                        "again."
+                    ),
+                )
+            else:
+                maybe_exec(
+                    key="rename_queued_item",
+                    parent=self,
+                    title="Name Updated",
+                    text=f"Display name changed to \"{display_name}\".",
+                )
         except Exception:
-            import traceback
-            traceback.print_exc()
+            logging.getLogger(__name__).exception("item rename failed")
 
     # ── Legacy table-based trainer methods (kept for fallback compatibility) ──
 
@@ -13539,6 +13687,57 @@ QTabBar::tab:hover:!selected {
         """No-op — plugin system removed. Only pokefirered is supported."""
         pass
 
+    def _show_species_name(self, species: str, display: str) -> None:
+        """Show a species' new display name where the Pokemon tab is already
+        showing that species: its row in the list — found by its constant,
+        never "whichever row is selected" — and the Name box when it is the
+        species on screen. The Name box matters beyond looks: Save reads it
+        back for the species on screen, so a stale one would undo the
+        change."""
+        try:
+            tree = self.ui.tree_pokemon
+            for i in range(tree.topLevelItemCount()):
+                top = tree.topLevelItem(i)
+                rows = [top] + [top.child(j) for j in range(top.childCount())]
+                for row in rows:
+                    if row is not None and row.text(1) == species:
+                        row.setText(0, display)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "could not relabel %s in the species list", species)
+        on_screen = (getattr(self, "previous_selected_species", None) == species
+                     and not getattr(self, "previous_selected_form", None))
+        if on_screen:
+            try:
+                self.ui.species_name.setText(display)
+            except Exception:
+                logging.getLogger(__name__).exception(
+                    "could not refresh the Name box for %s", species)
+
+    def _apply_species_name_only(self, species: str, display: str) -> None:
+        """Change a Pokemon's display name and nothing else.
+
+        The name goes into the editor's data now and is staged for the
+        files; File > Save writes it. No constant, graphics symbol or folder
+        is involved, nothing is added to the rename history, and the project
+        is not reloaded afterwards.
+        """
+        self.source_data.set_species_display_name(species, display)
+        self.source_data.refactor_service.queue_species_name(species, display)
+        self._show_species_name(species, display)
+        # An unsaved edit to this species, marked the way every other one is.
+        self._mark_list_item_dirty(
+            self.ui.tree_pokemon, True, match_col=1, match_value=species)
+        self.setWindowModified(True)
+        self.sectionDirtyChanged.emit("species", True)
+        maybe_exec(
+            key="rename_name_updated_species",
+            parent=self,
+            title="Name Updated",
+            text=(f'Display name changed to "{display}".\n\n'
+                  "It will be written to disk on File → Save."),
+        )
+
     def rename_entity(self, species: str | None = None):
         """
         Interactive species rename flow.
@@ -13552,7 +13751,7 @@ QTabBar::tab:hover:!selected {
         """
         if not self.source_data:
             return
-        from ui.custom_widgets.rename_dialog import RenameDialog
+        from ui.custom_widgets.rename_dialog import RenameDialog, _display_to_suffix
 
         chosen_species = species
 
@@ -13592,6 +13791,14 @@ QTabBar::tab:hover:!selected {
 
         dialog = RenameDialog(self, prefix="SPECIES_", entity_type="Species", show_display=True)
         dialog.set_old_constant(old_const)
+        staged = self._staged_rename_for(dialog, "species", old_const)
+        # The name the editor's data holds. A staged rename carries the name
+        # it WILL give the species; the data does not have that until Save.
+        current_name = display_name
+        if staged:
+            staged_op = self.source_data.refactor_service.staged_op(
+                "species", old_const) or {}
+            display_name = staged_op.get("display") or display_name
         dialog.set_display_name(display_name)
 
         # Live preview function
@@ -13610,23 +13817,45 @@ QTabBar::tab:hover:!selected {
             pass
         _update_preview()
 
-        if dialog.exec() != QDialog.DialogCode.Accepted:
+        result = dialog.exec()
+        if result == RenameDialog.CANCEL_STAGED:
+            self._cancel_staged_rename("species", old_const, staged)
+            # The staged rename's name was on show; put the real one back.
+            self._show_species_name(old_const, current_name)
+            return
+        if result != QDialog.DialogCode.Accepted:
             return
         old, new, display = dialog.get_values()
         if not old or not new or not display:
             return
-
-        # Update current tree item text and visible field only (no in-memory data mutation)
-        try:
-            items = self.ui.tree_pokemon.selectedItems()
-            if items:
-                items[0].setText(0, display)
-        except Exception:
-            pass
-        try:
-            self.ui.species_name.setText(display[:10])
-        except Exception:
-            pass
+        if staged and new == old:
+            # The original constant was typed back: that cancels it.
+            self._cancel_staged_rename("species", old, staged)
+            self._show_species_name(old, current_name)
+            staged = None
+            display_name = current_name
+        # What Save will do with the constant if nothing is changed now.
+        standing = staged or old
+        # Nothing was changed: OK must behave like Cancel. Without this exit
+        # an untouched dialog queued a rename of the species to ITSELF, and
+        # on Save that wrote a history entry, re-ordered the cache files,
+        # reloaded the project and could rewrite the species' graphics
+        # symbols to match the casing of its name. A name-only or a
+        # constant-only edit is a real change and still goes through.
+        if new == standing and display == (display_name or "").strip():
+            return
+        # Only the NAME changed, and only cosmetically — capitalisation,
+        # spacing or punctuation, so it still derives the same constant.
+        # That is ordinary species data, not a rename, so it takes the light
+        # path: set the name, stage it for Save, stop. It used to run the
+        # whole rename against the species itself: a "renamed X to X" history
+        # entry, the species moved to the end of two cache files, a full
+        # project reload, and — for a species whose graphics symbol is not
+        # the CamelCase of its name — that symbol rewritten across the source.
+        if (new == standing and _display_to_suffix(display)
+                == _display_to_suffix(display_name or "")):
+            self._apply_species_name_only(old, display)
+            return
 
         preview = self.source_data.refactor_service.preview_patch_plan(
             old, new, display
@@ -13660,12 +13889,22 @@ QTabBar::tab:hover:!selected {
         except Exception:
             plan = None
         self.source_data.refactor_service.queue_species_rename(old, new, display, plan)
-        # Do not change selection constant until after Save; keep UI on old constant
+        # Do not change selection constant until after Save; keep UI on old constant.
+        # Show the new name on THIS species only — its own row, and the Name
+        # box only when it is the species on screen — and only now that the
+        # rename is confirmed. This used to write into the selected row and
+        # the Name box before the confirmation, whichever species they
+        # belonged to: renaming another species from Tools > Rename renamed
+        # the one on screen as well (Save reads the Name box back), and
+        # answering No still changed the name.
+        self._show_species_name(old, display)
         maybe_exec(
             key="rename_complete",
             parent=self,
             title="Rename Complete",
-            text="Rename queued. Changes will be applied on File > Save.",
+            text=("Rename queued. Changes will be applied on File > Save.\n\n"
+                  "To cancel it before saving, open Rename on this Pokémon "
+                  "again."),
         )
         # Mark window dirty so user knows to Save
         self.setWindowModified(True)
@@ -13812,6 +14051,23 @@ QTabBar::tab:hover:!selected {
             import logging as _lg
             _lg.getLogger(__name__).exception("save_items_table failed")
 
+        # 1b. the item TABLE — would the write about to happen be refused?
+        # The data layer refuses on its own to write an item table that shrank
+        # or whose existing slots changed order, but it can only log that. Ask
+        # it here so the refusal reaches the user as "NOT saved".
+        try:
+            problem = self.source_data.data["pokemon_items"].pending_write_problem()
+        except Exception:
+            problem = None
+            import logging as _lg
+            _lg.getLogger(__name__).exception("item table pre-check failed")
+        if problem:
+            msg = (f"the item table was NOT written: {problem}. This is a "
+                   f"PorySuite fault, not something you did — your edits are "
+                   f"still in the editor")
+            self._item_save_errors.append(msg)
+            self.log_message(f"Error saving items: {msg}")
+
         # 2. icons — attempted regardless, and its RESULT is checked
         try:
             if ie.save_icon_changes() is False:
@@ -13935,7 +14191,10 @@ QTabBar::tab:hover:!selected {
                 # reassigning dex numbers this save to preserve ordering.
                 rename_pending = 0
                 try:
-                    rename_pending = len(self.source_data.refactor_service.pending)
+                    # Real renames only: a staged name-only change is ordinary
+                    # data and must not hold back the Pokedex order below.
+                    rename_pending = (
+                        self.source_data.refactor_service.staged_rename_count())
                 except Exception:
                     pass
 

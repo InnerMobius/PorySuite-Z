@@ -1206,21 +1206,30 @@ class MovesTabWidget(QWidget):
         if self._current_move:
             self.rename_requested.emit(self._current_move)
 
-    def rename_move_key(self, old_const: str, new_const: str) -> None:
-        """Update the in-memory data dicts when a move is renamed."""
-        if old_const in self._moves_data:
-            self._moves_data[new_const] = self._moves_data.pop(old_const)
-        if old_const in self._move_descriptions:
-            self._move_descriptions[new_const] = self._move_descriptions.pop(old_const)
-        if old_const in self._new_moves:
-            self._new_moves.discard(old_const)
-            self._new_moves.add(new_const)
-        if self._current_move == old_const:
-            self._current_move = new_const
+    def set_move_name(self, const: str, name: str) -> bool:
+        """Set a move's display name, as the Rename dialog does. Returns False
+        for a move this editor does not hold.
+
+        Takes the ordinary edited path: the name lands in the data Save
+        writes, the row is redrawn and re-selected, and ``data_changed``
+        fires so the window and the row are marked as carrying an unsaved
+        change.
+
+        There is deliberately NO way to change a move's CONSTANT here. A
+        constant rename is staged in the rename service and applied to the
+        files at the end of Save; the editor keeps the old constant until
+        the reload that follows. Re-keying this editor's data before Save
+        is what made Save write a blank entry over the renamed move.
+        """
+        if const not in self._moves_data:
+            return False
+        self.save_current()
+        self._moves_data[const]["name"] = name
         self._any_edit_since_load = True
         self._rebuild_list()
-        # Re-select the renamed move
-        self._select_move(new_const)
+        self._select_move(const)
+        self.data_changed.emit()
+        return True
 
     def _on_detail_changed(self) -> None:
         self._dirty = True

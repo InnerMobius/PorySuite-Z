@@ -1333,7 +1333,9 @@ class ItemsTabWidget(QWidget):
         self._rename_btn.setFixedHeight(26)
         self._rename_btn.setEnabled(False)
         self._rename_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._rename_btn.setToolTip("Rename this item constant across the whole project")
+        self._rename_btn.setToolTip(
+            "Rename this item — its in-game name, its constant, or both.\n"
+            "A constant rename is applied across the whole project on Save.")
         self._rename_btn.setStyleSheet("""
             QPushButton {
                 background-color: #2a2a2a; color: #aaaaaa;
@@ -1750,31 +1752,36 @@ class ItemsTabWidget(QWidget):
         msg += "\nRun Make to rebuild the compressed icon data."
         QMessageBox.information(self, "Icon Imported", msg)
 
-    def rename_item_key(self, old_const: str, new_const: str) -> None:
-        """Update the in-memory item data when an item constant is renamed."""
-        if old_const in self._items:
-            data = self._items.pop(old_const)
-            # Keep itemId field in sync
-            data["itemId"] = new_const
-            self._items[new_const] = data
-        if old_const in self._icons:
-            self._icons[new_const] = self._icons.pop(old_const)
-        if old_const in self._icon_cache:
-            self._icon_cache[new_const] = self._icon_cache.pop(old_const)
-        if self._current == old_const:
-            self._current = new_const
-        # Update the order list
-        try:
-            idx = self._order.index(old_const)
-            self._order[idx] = new_const
-        except ValueError:
-            pass
-        # Update the list widget item
-        for i in range(self._list.count()):
-            item = self._list.item(i)
-            if item and item.data(Qt.ItemDataRole.UserRole) == old_const:
-                item.setData(Qt.ItemDataRole.UserRole, new_const)
-                break
+    # ── name access for the Rename dialog ─────────────────────────────────────
+
+    def item_name(self, const: str) -> str:
+        """The item's current in-game name, including anything typed into the
+        Name box but not yet committed."""
+        self._flush()
+        data = self._items.get(const) or {}
+        return data.get("english") or data.get("name") or ""
+
+    def item_name_limit(self):
+        """``(measure, usable)`` for item names in the loaded project.
+
+        *measure* maps text to its encoded byte count, or ``None`` when this
+        project's charmap cannot measure it; *usable* is how many bytes a name
+        may occupy. The same pair the Name box's own counter uses, so the
+        Rename dialog and the editor can never disagree about what fits."""
+        return self._detail._encoded_name_len, self._detail._usable_name_bytes()
+
+    def set_item_name(self, const: str, name: str) -> bool:
+        """Set the SELECTED item's name exactly as if it had been typed into
+        the Name box, so the same limit check and the same edited/dirty path
+        apply. Returns False — changing nothing — if *const* is not the
+        selected item or the name is measurably too long for the engine."""
+        if const != self._current or const not in self._items:
+            return False
+        if not self._detail._name_is_acceptable(name):
+            return False
+        self._detail.f_name.setText(name)
+        self._flush()
+        return self._items[const].get("english") == name
 
     def _icon_key(self, const: str) -> str:
         """The item_icon_table.h row a constant uses: its slot name if it is

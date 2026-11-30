@@ -719,10 +719,14 @@ confirm both files are writable and rebuild caches.
 
 If a trainer constant is renamed inside `trainers.json` without updating `opponents.h` and `trainer_parties.h`, the compiler will report undeclared identifiers. To rename a trainer correctly:
 
-1. Open the **Trainers** tab.
-2. **Double-click the Constant column** (leftmost column) of the trainer row.
-3. Enter the new constant name and click OK.
+1. Open the **Trainers** tab and select the trainer.
+2. Click **Rename…** under the trainer's constant, at the top of the detail panel.
+3. Edit the constant (and the in-game name, if you want that changed too) and click OK.
 4. Choose **File > Save**.
+
+Until the save the Trainers list keeps showing the old constant; the rename is
+applied to every file together when you save. See *Renaming a constant* below
+for how to cancel it first.
 
 The rename writes to all required files:
 - `include/constants/opponents.h` — `#define TRAINER_*`
@@ -730,7 +734,7 @@ The rename writes to all required files:
 - `src/data/trainers.h` — struct key and `.party` field
 - `src/data/trainers.json` — JSON key
 
-If you have already manually edited `trainers.json` and the build is now broken, restore the mismatched constants in `opponents.h` and `trainer_parties.h` from git, then use the double-click rename flow to perform the rename correctly.
+If you have already manually edited `trainers.json` and the build is now broken, restore the mismatched constants in `opponents.h` and `trainer_parties.h` from git, then use the **Rename…** button to perform the rename correctly.
 
 ### Building the ROM — MSYS2 environment
 
@@ -775,6 +779,12 @@ $(C_BUILDDIR)/pokemon.o: CFLAGS += -Wno-attribute-alias
 If this line is missing from your Makefile, add it after the `$(C_BUILDDIR)/%.o` rule block.
 
 ### Rename Species — what gets updated
+
+Changing only the capitalisation, spacing or punctuation of a name (the
+constant stays the same) is not a rename. The window reports "Name Updated",
+and File > Save writes just the display name: `src/data/text/species_names.h`
+and the name fields in `src/data/species.json`. None of the locations listed
+below are touched and the project is not reloaded.
 
 When you rename a species via **Tools > Rename Species…**, File > Save applies
 changes to the following locations:
@@ -829,10 +839,42 @@ specific tab and field.
 ### Move rename — changing only capitalization
 
 Renaming "POUND" to "Pound" changes the display name but keeps the same
-constant (MOVE_POUND). This is supported — the rename dialog detects that
-the display name changed and updates it in memory and JSON even when the
-constant stays the same. If the list doesn't update after a display-name-only
-rename, save and refresh (F5).
+constant (MOVE_POUND). The Moves list shows the new name straight away, the
+move is marked as having an unsaved change, and File > Save writes the name.
+Nothing else about the move is touched.
+
+### Renaming a constant (Pokémon, moves, abilities, items, trainers)
+
+A new constant is staged, not applied on the spot. After the rename is
+confirmed the list keeps showing the old constant, and the row is marked as
+having an unsaved change. File > Save writes every file under the old constant,
+then renames it everywhere in one step — constants headers, data tables, names,
+description variables, learnsets, scripts and the editor's own data files — and
+reloads the project. After the save the list shows the new constant.
+
+A new display name is different: it is ordinary data, shows up straight away,
+and is written by the same save.
+
+To cancel a staged rename before saving, open **Rename** on the same entry
+again. The window shows what is staged and has a **Cancel the staged rename**
+button; typing the original constant back does the same. Only that rename is
+dropped — every other unsaved edit, a new name included, is kept. Choosing a
+different constant replaces the staged one.
+
+Versions before this change renamed the entry inside the editor immediately.
+For a move that could save a blank battle entry (`[MOVE_X] = {0}`). If a move's
+power, PP and type are empty after a constant rename made with an older
+version: restore that move's block in `src/data/battle_moves.h` from Git,
+remove the second `[MOVE_X - 1] = ...` line for it from the pointer table in
+`src/move_descriptions.c`, delete `src/data/moves.json` so it is rebuilt, and
+reload the project.
+
+### An ability edit was not saved
+
+Fixed. Editing an ability and then clicking another ability before saving left
+the edit in the editor but out of the game files, so it was gone after the next
+reload. Renaming only an ability's display name was lost the same way. Both are
+now written by File > Save.
 
 ### Move effect field shows an unknown constant
 

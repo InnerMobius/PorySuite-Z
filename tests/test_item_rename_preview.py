@@ -223,12 +223,10 @@ def test_unrelated_constants_survive_a_confirmed_rename(svc, project, tmp_path):
         "collision is back")
     assert "ITEM_NEWER" not in unrelated
 
-    # NOTE: src/data/items.json is deliberately NOT RefactorService's job.
-    # _search_and_replace excludes it (see its scan_spec comment) and
-    # _rename_in_json expects a constant-keyed dict, while items.json is
-    # {"items": [...]}. In the application the editor renames its own record
-    # via ItemsTabWidget.rename_item_key() and save_items_table() writes it
-    # out. Asserting on items.json here would be testing the wrong component.
+    # src/data/items.json: the token sweep still excludes it, but since
+    # 2026-11-30 the service renames the entry itself, IN PLACE, through
+    # _rename_item_in_items_json (items.json is {"items": [...]} and
+    # positional). That is asserted in tests/test_rename_sets_the_name.py.
 
 
 # ── 5. errors must be visible ───────────────────────────────────────────────

@@ -1439,10 +1439,13 @@ class _TrainerDetailPanel(QWidget):
             "font-family: 'Courier New'; font-size: 10px; color: #777;"
         )
         info_col.addWidget(self._const_lbl)
-        rename_btn = QPushButton("Rename Constant…")
+        rename_btn = QPushButton("Rename…")
         rename_btn.setFixedWidth(140)
         rename_btn.setFixedHeight(22)
         rename_btn.setStyleSheet("font-size: 10px;")
+        rename_btn.setToolTip(
+            "Rename this trainer — their in-game name, their constant, or both.\n"
+            "A constant rename is applied across the whole project on Save.")
         rename_btn.clicked.connect(
             lambda: self.rename_requested.emit(self._current_const or "")
         )
@@ -3104,6 +3107,38 @@ class TrainersTabWidget(QWidget):
     def current_const(self) -> Optional[str]:
         """Which trainer constant is currently open in the detail panel."""
         return self._current_const
+
+    # ── name access for the Rename dialog ─────────────────────────────────────
+    def trainer_name(self, const: str) -> str:
+        """The trainer's in-game name. For the trainer open in the detail
+        panel this is what is in the Name box, committed or not; for any other
+        it is the stored name. A nameless trainer returns ``""``."""
+        if const == self._current_const and self._detail_panel is not None:
+            return self._detail_panel._name_edit.text()
+        raw = (self._trainers.get(const) or {}).get("trainerName", "") or ""
+        m = re.search(r'_\("([^"]*)"\)', raw)
+        return m.group(1) if m else ""
+
+    def trainer_name_limit(self):
+        """The longest name the editor's own Name box accepts, so the Rename
+        dialog and the editor can never disagree. ``None`` before a project is
+        loaded."""
+        if self._detail_panel is None:
+            return None
+        return self._detail_panel._name_edit.maxLength()
+
+    def set_trainer_name(self, const: str, name: str) -> bool:
+        """Set the OPEN trainer's name exactly as if it had been typed into
+        the Name box, so the ordinary edited/dirty path applies. Returns False
+        — changing nothing — if *const* is not the open trainer or the name is
+        longer than the box allows (setText would silently cut it)."""
+        if const != self._current_const or self._detail_panel is None:
+            return False
+        box = self._detail_panel._name_edit
+        if len(name) > box.maxLength():
+            return False
+        box.setText(name)
+        return box.text() == name
 
     def mark_dirty(self, const: str) -> None:
         """Paint the given trainer's row amber (edited-but-unsaved).

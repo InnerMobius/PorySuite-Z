@@ -1090,6 +1090,71 @@ class PokemonItems(pokemon_data.PokemonItems):
         except OSError as exc:
             logger.error("Backup of %s failed: %s", self.DATA_FILE, exc)
 
+    def _slot_shift(self, encoded: list) -> str | None:
+        """Describe the first EXISTING slot that would hold a different item
+        if *encoded* were written, or None when every loaded slot keeps its
+        item.
+
+        items.json is positional: slot N is item N in the game. The slots this
+        project was loaded with must therefore keep their identity on every
+        save. Nothing in the app re-keys an item in memory: an item's
+        constant is renamed on disk, in place, by the rename service at the
+        end of Save. New items may be appended after them. A
+        deleted slot can never be written anyway — the count guard refuses it —
+        so the only way this fires is a code path that re-keyed the editing
+        dict (``data[new] = data.pop(old)``), which the list rebuild reads as
+        "drop this slot, append a new item" and which shifts every later item
+        onto the wrong data without changing the count.
+        """
+        order = [e for e in (self._items_full_order or []) if isinstance(e, dict)]
+        for i, orig in enumerate(order):
+            want = orig.get("itemId")
+            entry = encoded[i] if i < len(encoded) else None
+            got = entry.get("itemId") if isinstance(entry, dict) else None
+            if got != want:
+                return (f"item slot {i} holds {want} but would be written as "
+                        f"{got}, which would shift the item table and put "
+                        f"every later item on the wrong data")
+        return None
+
+    def pending_write_problem(self) -> str | None:
+        """Plain-English reason the next ``save()`` would be REFUSED, or None.
+
+        Lets the save screen tell the user before the write is attempted,
+        instead of the refusal only reaching the log. Never raises."""
+        try:
+            self._ensure_map()
+            mapping = self.data if isinstance(self.data, dict) else None
+            if mapping is None:
+                return None
+            encoded = self._reconstruct_items_list(mapping)
+            floor = self._items_write_floor()
+            if floor and len(encoded) < floor:
+                return (f"the item table would shrink from {floor} entries to "
+                        f"{len(encoded)}")
+            return self._slot_shift(encoded)
+        except Exception:
+            logger.exception("could not pre-check the %s write", self.DATA_FILE)
+            return None
+
+    def _abort_items_shift(self, detail: str) -> None:
+        """Refuse to write an items.json whose existing slots changed identity:
+        log it and back up the current on-disk file, leaving it untouched."""
+        file_path = os.path.join(
+            self.project_info["dir"], "src", "data", self.DATA_FILE
+        )
+        logger.error(
+            "ABORTED %s write: %s. On-disk file left intact. An item's "
+            "constant is renamed by the rename service at the end of Save, "
+            "never by re-keying the items mapping.", self.DATA_FILE, detail)
+        try:
+            if os.path.isfile(file_path):
+                bak = file_path + ".prewrite_backup"
+                shutil.copy2(file_path, bak)
+                logger.error("Backed up current %s to %s", self.DATA_FILE, bak)
+        except OSError as exc:
+            logger.error("Backup of %s failed: %s", self.DATA_FILE, exc)
+
     @override
     def save(self):
         self._synchronise_header_target()
@@ -1105,6 +1170,12 @@ class PokemonItems(pokemon_data.PokemonItems):
             floor = self._items_write_floor()
             if floor and len(encoded) < floor:
                 self._abort_items_write(len(encoded), floor)
+                return
+            # Same count, wrong order is just as fatal and the count guard
+            # cannot see it: an existing slot must keep its item.
+            shift = self._slot_shift(encoded)
+            if shift:
+                self._abort_items_shift(shift)
                 return
             payload = {"items": encoded}
         if payload is not None:
@@ -3246,6 +3317,37 @@ class PokemonDataManager(pokemon_data.PokemonDataManager):
                 d["description"] = self._fr_move_desc_overlay.get(mv, "")
             out[mv] = d
         return out
+
+    def set_species_display_name(self, species: str, display: str) -> bool:
+        """Set a species' display name everywhere it is held IN MEMORY: the
+        entry's ``name``, its ``species_info.speciesName``, and — for a form
+        — the copy kept inside its parent's ``forms``.
+
+        The in-memory twin of ``RefactorService._force_species_display_name``,
+        which does the same to the saved files. Changes the name and nothing
+        else; returns False for a species this project does not have.
+        """
+        sd = self.data.get("species_data")
+        data = getattr(sd, "data", None)
+        if not isinstance(data, dict):
+            return False
+        found = False
+        entry = data.get(species)
+        if isinstance(entry, dict):
+            entry["name"] = display
+            si = entry.get("species_info")
+            if isinstance(si, dict):
+                si["speciesName"] = display
+            found = True
+        for parent in data.values():
+            forms = parent.get("forms") if isinstance(parent, dict) else None
+            if isinstance(forms, dict) and isinstance(forms.get(species), dict):
+                forms[species]["name"] = display
+                fsi = forms[species].get("species_info")
+                if isinstance(fsi, dict):
+                    fsi["speciesName"] = display
+                found = True
+        return found
 
     def _format_graphics_constant(self, species: str, key: str) -> str | None:
         """Return the expected graphics constant for ``species`` and ``key``.

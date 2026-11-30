@@ -11,6 +11,30 @@ Layout (species)
 The constant suffix auto-derives from the display name as you type.
 If you manually edit the constant field it stops auto-syncing (override mode).
 
+Opening the dialog changes nothing. The constant only starts following the
+name once the name's DERIVATION differs from what the prefilled name derived
+to, so a capitalisation, spacing or punctuation edit never moves the constant
+("KARATE CHOP" -> "Karate Chop" keeps MOVE_KARATE_CHOP; before 2026-11-30 the
+dialog opened already proposing MOVE_KARATECHOP).
+
+Independent mode (items, trainers)
+----------------------------------
+With ``name_drives_constant=False`` the two boxes are independent: both open
+holding the current values and each changes only when the user edits it. An
+item's or trainer's constant is not derived from its name (ITEM_SAFARI_BALL is
+named "SAFARI BALL"; TRAINER_LEADER_BROCK is named "BROCK"), so deriving one
+from the other would propose a project-wide constant rename the moment the
+dialog opened.
+
+A rename that is already staged
+-------------------------------
+A constant rename is staged and written on File > Save; until then the editor
+keeps the old constant. When the entry already has one staged, the caller says
+so with ``set_staged_rename``: the dialog names it, opens with the STAGED
+constant in the constant box (so OK without typing keeps it), and offers a
+"Cancel the staged rename" button, which closes the dialog with the result
+``RenameDialog.CANCEL_STAGED``.
+
 Derivation rules
 ----------------
   ♀  ->  _F       ♂  ->  _M
@@ -34,6 +58,8 @@ from PyQt6.QtWidgets import (
     QLineEdit,
     QDialogButtonBox,
     QPlainTextEdit,
+    QPushButton,
+    QWidget,
 )
 from PyQt6.QtGui import QFont, QPalette
 from PyQt6.QtCore import Qt
@@ -84,9 +110,29 @@ class RenameDialog(QDialog):
     parent      : QWidget parent
     prefix      : The locked prefix string, e.g. "SPECIES_", "MOVE_", "ITEM_"
     entity_type : Human-readable type name shown in the title, e.g. "Species"
-    show_display: Whether to show the display name field (species only).
-                  When True the display name drives the constant automatically.
+    show_display: Whether to show the display name field.
+    name_drives_constant:
+                  True (default): the display name drives the constant as the
+                  user types. False: the two boxes are independent.
+    display_limit: The project's real name limit, when the caller knows it.
+                  Without it a per-type fallback is used.
+    display_measure:
+                  Optional ``text -> used`` function for names whose limit is
+                  not a character count (an item name is limited in ENCODED
+                  BYTES). It may return ``None`` for "cannot be measured",
+                  which is never treated as too long. When given, the name box
+                  is not capped by the widget — over-limit text is refused at
+                  OK instead, because a widget cap silently truncates a stored
+                  name the moment it is loaded.
     """
+
+    # Upper bound for a measured name box. Far above any nameable length; it
+    # exists only so the box cannot grow without bound.
+    _TYPING_CEILING = 64
+
+    # exec() result when the user pressed "Cancel the staged rename".
+    # (QDialog uses 0 for Rejected and 1 for Accepted.)
+    CANCEL_STAGED = 2
 
     def __init__(
         self,
@@ -94,11 +140,23 @@ class RenameDialog(QDialog):
         prefix="SPECIES_",
         entity_type="Species",
         show_display=True,
+        name_drives_constant=True,
+        display_limit=None,
+        display_measure=None,
     ):
         super().__init__(parent)
         self._prefix = prefix
         self._show_display = show_display
+        self._name_drives_constant = bool(name_drives_constant)
+        self._display_measure = display_measure
+        self._display_max = 0
+        self.ok_button = None    # created with the button box, below
         self._auto_sync = True   # False once user manually edits suffix_edit
+        # What the dialog opened with: the constant's suffix, and what the
+        # prefilled name derives to (None until set_display_name is called).
+        self._suffix_at_open = ""
+        self._derived_at_open = None
+        self._staged_box = None  # built by set_staged_rename, when needed
         self.setWindowTitle("Rename " + entity_type)
         self.setMinimumWidth(540)
 
@@ -128,35 +186,56 @@ class RenameDialog(QDialog):
 
         # ── Row 2: display name — PRIMARY input ──────────────────────────────
         if show_display:
-            # Character limits per entity type
-            _NAME_LIMITS = {"Species": 10, "Move": 12, "Item": 20, "Ability": 12}
-            _DISP_MAX = _NAME_LIMITS.get(entity_type, 10)
+            # Fallback character limits, for callers that do not pass the
+            # project's own limit in ``display_limit``.
+            _NAME_LIMITS = {"Species": 10, "Move": 12, "Ability": 12}
+            _DISP_MAX = (int(display_limit) if display_limit
+                         else _NAME_LIMITS.get(entity_type, 10))
+            self._display_max = _DISP_MAX
+            _unit = "characters" if display_measure is None else "bytes"
             self.display_edit = QLineEdit()
-            self.display_edit.setMaxLength(_DISP_MAX)
-            self.display_edit.setPlaceholderText(
-                "e.g. Tackle" if entity_type == "Move" else "e.g. Bulbasaur"
-            )
+            # A measured limit cannot be a widget cap: setMaxLength truncates
+            # inside setText(), which would shorten a stored name on open.
+            self.display_edit.setMaxLength(
+                _DISP_MAX if display_measure is None else self._TYPING_CEILING)
+            self.display_edit.setPlaceholderText({
+                "Move": "e.g. Tackle",
+                "Item": "e.g. Potion",
+                "Trainer": "e.g. Brock",
+            }.get(entity_type, "e.g. Bulbasaur"))
             display_label = QLabel("Display name:")
-            display_label.setToolTip(
-                f"The human-readable name shown in-game and in the editor.\n"
-                f"Maximum {_DISP_MAX} characters.\n"
-                "As you type, the constant below is auto-derived:\n"
-                "  spaces → removed  (Bulba Saur → BULBASAUR)\n"
-                "  dashes → underscore  (Ho-Oh → HO_OH)\n"
-                "  ♀ → _F,  ♂ → _M\n"
-                "  apostrophes and periods removed\n"
-                "You can still edit the constant manually if needed."
-            )
+            if self._name_drives_constant:
+                display_label.setToolTip(
+                    f"The human-readable name shown in-game and in the editor.\n"
+                    f"Maximum {_DISP_MAX} characters.\n"
+                    "As you type, the constant below is auto-derived:\n"
+                    "  spaces → removed  (Bulba Saur → BULBASAUR)\n"
+                    "  dashes → underscore  (Ho-Oh → HO_OH)\n"
+                    "  ♀ → _F,  ♂ → _M\n"
+                    "  apostrophes and periods removed\n"
+                    "You can still edit the constant manually if needed."
+                )
+            else:
+                display_label.setToolTip(
+                    f"The name shown in-game.\n"
+                    f"Maximum {_DISP_MAX} {_unit}.\n"
+                    "Changing it does not change the constant below — edit "
+                    "that box too if you want the constant renamed as well."
+                )
             disp_counter = QLabel("0/{0}".format(_DISP_MAX))
             disp_counter.setStyleSheet(
                 "color: #888888; font-size: 10px; font-family: 'Courier New';"
             )
-            disp_counter.setToolTip(f"Characters used / max ({_DISP_MAX})")
+            disp_counter.setToolTip(
+                f"{_unit.capitalize()} used / max ({_DISP_MAX})")
 
             def _update_disp(text, _lbl=disp_counter, _max=_DISP_MAX):
-                used = len(text)
-                _lbl.setText("{0}/{1}".format(used, _max))
-                if used >= _max:
+                used = self._display_used(text)
+                _lbl.setText("{0}/{1}".format(
+                    "?" if used is None else used, _max))
+                if used is None:
+                    color = "#888888"   # grey — cannot be measured
+                elif used >= _max:
                     color = "#cc3333"   # red — at limit
                 elif used >= max(1, int(_max * 0.85)):
                     color = "#cc8800"   # amber — 85 % warning
@@ -165,6 +244,7 @@ class RenameDialog(QDialog):
                 _lbl.setStyleSheet(
                     f"color: {color}; font-size: 10px; font-family: 'Courier New';"
                 )
+                self._refresh_ok()
 
             self.display_edit.textChanged.connect(_update_disp)
             self.display_edit.textChanged.connect(self._on_display_changed)
@@ -195,14 +275,23 @@ class RenameDialog(QDialog):
         self.suffix_edit = QLineEdit()
         self.suffix_edit.setFont(mono)
         self.suffix_edit.setPlaceholderText("NEW_NAME")
-        self.suffix_edit.setToolTip(
-            "Auto-derived from the display name above.\n"
-            "You can edit this directly to override — it will stop auto-syncing.\n\n"
-            "Rules: spaces removed, dashes → underscores, ♀ → _F, ♂ → _M,\n"
-            "apostrophes/periods removed, result uppercased.\n\n"
-            "C macro names have no practical length limit (C99 guarantees 63+ chars).\n"
-            "Full constant: " + prefix + "<suffix>"
-        )
+        if show_display and self._name_drives_constant:
+            self.suffix_edit.setToolTip(
+                "Auto-derived from the display name above.\n"
+                "You can edit this directly to override — it will stop auto-syncing.\n\n"
+                "Rules: spaces removed, dashes → underscores, ♀ → _F, ♂ → _M,\n"
+                "apostrophes/periods removed, result uppercased.\n\n"
+                "C macro names have no practical length limit (C99 guarantees 63+ chars).\n"
+                "Full constant: " + prefix + "<suffix>"
+            )
+        else:
+            self.suffix_edit.setToolTip(
+                "The constant's name in the code. Edit it to rename the "
+                "constant across the whole project;\n"
+                "leave it as it is to keep the constant unchanged.\n\n"
+                "Letters, digits and underscores only; it is uppercased for you.\n"
+                "Full constant: " + prefix + "<suffix>"
+            )
         const_row.addWidget(self.suffix_edit)
 
         new_row_label = QLabel("New constant:")
@@ -238,6 +327,8 @@ class RenameDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
+        self.ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        self._refresh_ok()
 
         # Auto-uppercase on every change (programmatic or user)
         self.suffix_edit.textChanged.connect(self._enforce_upper)
@@ -246,11 +337,43 @@ class RenameDialog(QDialog):
 
     # ── Signal handlers ───────────────────────────────────────────────────────
 
+    def _display_used(self, text: str):
+        """How much of the name limit *text* uses: characters, or whatever the
+        caller's measure reports (``None`` = cannot be measured). Never raises —
+        this runs inside a Qt slot."""
+        if self._display_measure is None:
+            return len(text)
+        try:
+            return self._display_measure(text)
+        except Exception:
+            return None
+
+    def _refresh_ok(self) -> None:
+        """Refuse a name that is MEASURABLY over the limit. A plain character
+        limit is already enforced by the widget; an unmeasurable name is never
+        refused."""
+        if self.ok_button is None:
+            return
+        over = False
+        if self._display_measure is not None and self.display_edit is not None:
+            used = self._display_used(self.display_edit.text())
+            over = used is not None and used > self._display_max
+        self.ok_button.setEnabled(not over)
+
     def _on_display_changed(self, text: str) -> None:
         """Auto-derive constant suffix from display name (when not overridden)."""
-        if not self._auto_sync:
+        if not self._name_drives_constant or not self._auto_sync:
             return
         derived = _display_to_suffix(text)
+        # The constant follows the name only when the name's DERIVATION has
+        # moved from what it was when the dialog opened. Prefilling the name,
+        # or changing only its capitalisation / spacing / punctuation, derives
+        # the same suffix as before — and that must leave the constant exactly
+        # as it is. Deriving anyway is what made MOVE_KARATE_CHOP ("KARATE
+        # CHOP") open as MOVE_KARATECHOP: the derivation removes spaces.
+        if (self._derived_at_open is not None
+                and derived == self._derived_at_open):
+            derived = self._suffix_at_open
         self.suffix_edit.blockSignals(True)
         self.suffix_edit.setText(derived)
         self.suffix_edit.blockSignals(False)
@@ -287,12 +410,61 @@ class RenameDialog(QDialog):
         self.suffix_edit.setText(suffix)
         self.suffix_edit.blockSignals(False)
         self.suffix_edit.selectAll()
+        self._suffix_at_open = self.suffix_edit.text()
+
+    def set_staged_rename(self, staged_constant: str) -> None:
+        """Say that a rename of this entry is already staged for the next
+        Save. Call it after ``set_old_constant``.
+
+        The constant box then opens on the STAGED constant — that is what
+        Save will do if nothing is typed — and a line above the form names
+        the staged change and offers to cancel it. Cancelling closes the
+        dialog with ``CANCEL_STAGED``; it is the caller that drops the staged
+        rename, and nothing else the user has edited is involved.
+        """
+        if staged_constant.startswith(self._prefix):
+            suffix = staged_constant[len(self._prefix):]
+        else:
+            suffix = staged_constant
+        self.suffix_edit.blockSignals(True)
+        self.suffix_edit.setText(suffix)
+        self.suffix_edit.blockSignals(False)
+        self._suffix_at_open = self.suffix_edit.text()
+
+        if self._staged_box is None:
+            self._staged_box = QWidget(self)
+            row = QHBoxLayout(self._staged_box)
+            row.setContentsMargins(0, 0, 0, 0)
+            self._staged_label = QLabel()
+            self._staged_label.setWordWrap(True)
+            self._staged_label.setStyleSheet("color: #ffb74d;")
+            self.cancel_staged_button = QPushButton("Cancel the staged rename")
+            self.cancel_staged_button.setAutoDefault(False)
+            self.cancel_staged_button.setToolTip(
+                "Drop this staged rename and keep the current constant.\n"
+                "Nothing else is discarded: every other unsaved edit, a new "
+                "name included, is kept.")
+            self.cancel_staged_button.clicked.connect(
+                lambda: self.done(self.CANCEL_STAGED))
+            row.addWidget(self._staged_label, 1)
+            row.addWidget(self.cancel_staged_button)
+            self.layout().insertWidget(0, self._staged_box)
+        self._staged_label.setText(
+            "Already staged for the next Save:  {0}  \u2192  {1}".format(
+                self._old_label.text(), staged_constant))
 
     def set_display_name(self, name: str) -> None:
+        """Prefill the name box with the CURRENT name. Opening the dialog must
+        change nothing, so this records what that name derives to; the
+        constant only starts following the name once the user types one that
+        derives to something else (see ``_on_display_changed``)."""
         if self.display_edit is not None:
+            # Never let the widget's cap shorten a name that is already
+            # stored: setText() truncates to maxLength without a word.
+            if len(name) > self.display_edit.maxLength():
+                self.display_edit.setMaxLength(len(name))
+            self._derived_at_open = _display_to_suffix(name)
             self.display_edit.setText(name)
-            # Pre-fill constant from display name if it still matches the
-            # default (i.e. user hasn't touched anything yet)
             self._auto_sync = True
 
     def set_preview(self, preview) -> None:
