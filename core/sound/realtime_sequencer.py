@@ -15,22 +15,17 @@ This is how a real DAW piano roll works:
 
 from __future__ import annotations
 
-import os
 import threading
 from collections import deque
 from dataclasses import dataclass, field
 from typing import Optional
 
-_DEBUG_LOG = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    "sound_debug.log",
-)
-
 def _dbg(msg: str):
     import time
+    from core.app_info import state_path
     ts = time.strftime("%H:%M:%S")
     try:
-        with open(_DEBUG_LOG, "a", newline='\n') as f:
+        with open(state_path("sound_debug.log"), "a", newline='\n') as f:
             f.write(f"[{ts}] SEQ: {msg}\n")
     except Exception:
         pass

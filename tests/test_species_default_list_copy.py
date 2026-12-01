@@ -27,7 +27,7 @@ class DummyDex:
     def extract_data(self):
         return {"national_dex": []}
 
-def test_species_default_lists_are_independent():
+def test_species_default_lists_are_independent(tmp_path):
     # patch helpers
     orig_parse_species_names = pde.parse_species_names
     orig_parse_species_count = pde._parse_species_count
@@ -53,7 +53,10 @@ def test_species_default_lists_are_independent():
         ]
         pde.SpeciesDataExtractor._get_species_header_lines = lambda self: header_lines
 
-        ext = pde.SpeciesDataExtractor({"dir": "", "project_name": "test"}, "species.json")
+        # A real (temporary) project folder: with "dir": "" the extractor wrote
+        # src/data/species.json into whatever folder pytest ran from.
+        ext = pde.SpeciesDataExtractor({"dir": str(tmp_path), "project_name": "test"},
+                                       "species.json")
         data = ext.extract_data()
         types_a = data["SPECIES_A"]["species_info"]["types"]
         types_b = data["SPECIES_B"]["species_info"]["types"]

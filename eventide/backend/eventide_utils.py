@@ -548,6 +548,23 @@ class RawBlock:
         return self.text.splitlines(keepends=True)
 
 
+def file_newline(path) -> str:
+    """The line ending *path* already uses: ``'\\r\\n'`` or ``'\\n'``.
+
+    For writers that replace ONE block inside a file they must otherwise
+    leave alone. Reading text normalises every line ending and a plain
+    write then puts the platform's own back, so on Windows changing one
+    script in a shared file turned every other line of it from LF to CRLF
+    (and a file checked out as CRLF went the other way through the LF
+    writer). A file that cannot be read gets ``'\\n'``.
+    """
+    try:
+        with open(path, 'rb') as fh:
+            return '\r\n' if b'\r\n' in fh.read() else '\n'
+    except OSError:
+        return '\n'
+
+
 def write_file_atomically(path: Path, text: str, newline: str = '\n'):
     """All-or-nothing file write: render to a sibling ``.tmp``, swap it in.
 
@@ -622,7 +639,8 @@ def text_body_lines(text: str, indent: str = '    ', eol: str = '\n') -> list:
     return [f'{indent}.string "{seg}"{eol}' for seg in segs]
 
 
-def find_text_definitions(root_dir, labels) -> dict:
+def find_text_definitions(root_dir, labels,
+                          include_common: bool = False) -> dict:
     """Locate the file that DEFINES each of *labels* as dialogue.
 
     A map can SHOW text it does not own: the shared PC script prints One
@@ -635,6 +653,15 @@ def find_text_definitions(root_dir, labels) -> dict:
 
     Returns ``{label: path}`` for those it finds. A label with no ``.string``
     / ``.braille`` under it is a script, not a text, and is not returned.
+
+    ``include_common`` also searches ``data/event_scripts.s``, which defines
+    dialogue too (every shop clerk's ``Text_PleaseComeAgain``). It is OFF for
+    the load-time lookup on purpose: resolving those texts at load fills
+    their words into the live message commands, the "would saving rewrite
+    this script?" check compares those against a baseline taken before the
+    words were filled in, and 37 ordinary vanilla events (every mart clerk
+    among them) turned into Raw Pages. Only a caller that needs to know
+    where a text LIVES, not to display it, turns it on.
     """
     wanted = set(labels)
     found: dict = {}
@@ -648,6 +675,10 @@ def find_text_definitions(root_dir, labels) -> dict:
         d = Path(root_dir) / 'data' / sub_dir
         if d.is_dir():
             search.extend(sorted(d.glob('*.inc')))
+    if include_common:
+        common = Path(root_dir) / 'data' / 'event_scripts.s'
+        if common.is_file():
+            search.append(common)
     for path in search:
         if not wanted:
             break
@@ -1211,6 +1242,18 @@ def parse_raw_script_text(raw_text: str, texts: dict | None = None
         order.append(label)
         is_text = any(string_re.search(l) or braille_re.search(l)
                       for l in blines)
+        if is_text:
+            # A TEXT block opens with its string. A block that opens with
+            # commands and only later reaches ``.string`` lines is a script
+            # that keeps its dialogue under local (single-colon) labels in
+            # the same block; vanilla's mystery_event_club.inc is written
+            # that way. Calling that "text" threw the script away and then
+            # refused the edit as "Main Label Missing".
+            first = next((l.strip() for l in blines
+                          if l.strip() and not l.strip().startswith('@')),
+                         '')
+            if not (string_re.search(first) or braille_re.search(first)):
+                is_text = False
         if is_text:
             buf: list[str] = []
             is_braille = False
@@ -2600,6 +2643,7 @@ def write_scripts_inc(
     hidden_lines: dict[str, list],
     texts: dict,
     scripts_inc_path: Path,
+    newline: str = '\n',
 ) -> None:
     """Write all scripts back to scripts.inc.
 
@@ -2614,6 +2658,9 @@ def write_scripts_inc(
         list of page dicts containing 'commands' key.
     *hidden_lines*: label -> list of (index, line) hidden line tuples
     *texts*: label -> text string dict (mutated by lines_from_commands)
+    *newline*: the line ending to write. The map's own scripts.inc is
+    always written with ``\\n``; a caller splicing a block into a file it
+    does not own passes that file's own (see ``file_newline``).
     """
     label_re = re.compile(r'^([A-Za-z0-9_]+)::')
 
@@ -2633,7 +2680,8 @@ def write_scripts_inc(
                 out_lines.extend(
                     _render_label_block(label, data, hidden_lines, texts)
                 )
-        write_file_atomically(scripts_inc_path, ''.join(out_lines))
+        write_file_atomically(scripts_inc_path, ''.join(out_lines),
+                              newline=newline)
         return
 
     # Parse existing file into label blocks.
@@ -2711,4 +2759,5 @@ def write_scripts_inc(
                     _render_label_block(label, data, hidden_lines, texts)
                 )
 
-    write_file_atomically(scripts_inc_path, ''.join(out_lines))
+    write_file_atomically(scripts_inc_path, ''.join(out_lines),
+                          newline=newline)

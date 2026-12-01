@@ -1050,6 +1050,27 @@ Entries for the event pages work:
   again and Save.
 - **An event opens as a "Raw Page".** Not an error. The editor could not rebuild that script exactly as the
   file has it, so it shows the text as written and leaves it alone. **Edit Raw Code** changes it by hand.
+- **A Raw Page's box was empty and Edit Raw Code said "Nothing to edit for this event".** Fixed. It happened
+  when the event's script lived in another map's `scripts.inc` or in a shared file. Those scripts are now
+  loaded. Most open as ordinary command lists; the few that stay Raw Pages show their text and name the file
+  it is in. Edits are saved to that file, so they apply to every event that uses the script.
+- **Edit Raw Code said "Nothing to edit" on an item ball, a cut tree or another shared script.** Fixed, same
+  cause.
+- **The build fails on a text label that is defined twice after using Edit Raw Code.** Older versions copied
+  every text the event prints into the map's own `text.inc` when a raw edit was applied. Delete the copied
+  blocks from that map's `text.inc`; the originals are under `data/text/` or in `data/event_scripts.s`. Raw
+  edits no longer copy text.
+- **An edit to a script that several events on one map share was not saved.** Fixed. The edit was kept only
+  when it was made through the last of those events.
+- **A shared script file showed every line as changed after one small edit.** Fixed. The file keeps the line
+  endings it already had.
+- **A move tutor teaches its move again, the VS Seeker is handed out twice, or a link room stops setting itself
+  up, after nothing but a Save.** Fixed. When an event ran a script in a shared file that opens with a check
+  (`goto_if_set FLAG_..., ..._AlreadyDone`), older versions removed that line from the shared file on Save, even
+  with no edit. A shared script is now written only when you edit an event that uses it, and an edited one keeps
+  its checks. To repair a project an older version saved: compare `data/scripts/move_tutors.inc`,
+  `data/scripts/cable_club.inc` and `data/event_scripts.s` with your project's history or a clean pokefirered,
+  and put the missing `goto_if_...` lines back.
 - **An event opens with a banner saying its script does not exist.** The map names a script no file defines,
   which is also what an `undefined reference` build error on that name means. Add commands, or just Save.
 - **A banner under the toolbar says the map's script file has damage.** Older builds could leave stray stubs

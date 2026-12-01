@@ -313,7 +313,10 @@ def test_viewing_relationships_saves_zero_bytes(qapp, tmp_path,
 
 # ── vanilla FireRed, real maps, disposable copies ────────────────────────
 
-def _load_vanilla(qapp, tmp_path, monkeypatch, map_name):
+def _load_vanilla(qapp, tmp_path, monkeypatch, root, map_name):
+    """Load *map_name* from a copy, with the editor ROOTED at *root* — a
+    private copy of the reference (the `vanilla_mirror` fixture). Rooting
+    it at the reference itself let a save write there (2026-11-25 shape)."""
     for name in ('information', 'warning', 'critical'):
         monkeypatch.setattr(eet.QMessageBox, name,
                             staticmethod(lambda *a, **k: None), raising=False)
@@ -338,20 +341,20 @@ def _load_vanilla(qapp, tmp_path, monkeypatch, map_name):
     from pathlib import Path
     from eventide.backend.macro_params import clear_cache
     clear_cache()
-    src = Path(_VANILLA) / 'data' / 'maps' / map_name
+    src = Path(root) / 'data' / 'maps' / map_name
     dest = tmp_path / map_name
     shutil.copytree(src, dest)
     t = eet.EventEditorTab(_StubMW())
-    t._root_dir = Path(_VANILLA)
+    t._root_dir = Path(root)
     t._load_map(dest)
     return t, dest
 
 
 @requires_vanilla
-def test_pewter_gym_guide_row_is_recognized(qapp, tmp_path, monkeypatch):
+def test_pewter_gym_guide_row_is_recognized(qapp, tmp_path, monkeypatch, vanilla_mirror):
     """Four tiles, four wrapper scripts, one scene — the commonest vanilla
     idiom must show as confirmed related, not as four strangers."""
-    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, 'PewterCity')
+    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, vanilla_mirror, 'PewterCity')
     obj = next(o for o in tab._objects if str(o.get('script', '')).startswith(
         'PewterCity_EventScript_GymGuideTrigger'))
     rel = tab._related_triggers_of(obj)
@@ -363,10 +366,10 @@ def test_pewter_gym_guide_row_is_recognized(qapp, tmp_path, monkeypatch):
 
 @requires_vanilla
 def test_oaks_lab_door_stacks_relate_across_tiles(qapp, tmp_path,
-                                                  monkeypatch):
+                                                  monkeypatch, vanilla_mirror):
     """Three staged door tiles: the don't-leave stage is ONE script on all
     three — confirmed same-script relation between the stacks."""
-    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch,
+    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, vanilla_mirror,
                            'PalletTown_ProfessorOaksLab')
     groups = [o for o in tab._objects if o.get('_stage_rows')]
     assert len(groups) == 3
@@ -379,8 +382,8 @@ def test_oaks_lab_door_stacks_relate_across_tiles(qapp, tmp_path,
 
 @requires_vanilla
 def test_route22_columns_relate_and_survive_saving(qapp, tmp_path,
-                                                   monkeypatch):
-    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, 'Route22')
+                                                   monkeypatch, vanilla_mirror):
+    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, vanilla_mirror, 'Route22')
     before = {n: (d / n).read_bytes()
               for n in ('scripts.inc', 'map.json') if (d / n).is_file()}
     groups = [o for o in tab._objects if o.get('_stage_rows')]

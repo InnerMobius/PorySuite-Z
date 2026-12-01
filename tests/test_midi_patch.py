@@ -267,9 +267,8 @@ class FallbackPolicyTest(unittest.TestCase):
                     return "refused", str(e)
             finally:
                 midi_patch.patch_midi = real
-                import hashlib
-                slug = hashlib.sha1(os.path.abspath(d).encode()).hexdigest()[:12]
-                shutil.rmtree(os.path.join(ROOT_DIR, "cache", slug), ignore_errors=True)
+                from core.app_info import get_cache_dir
+                shutil.rmtree(get_cache_dir(d), ignore_errors=True)
 
     def test_external_mid_is_refused(self):
         outcome, detail = self._attempt(own=False)

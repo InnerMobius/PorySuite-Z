@@ -427,8 +427,9 @@ def render_track(
     state.tempo = bpm
     state.key_shift = song_key_shift
 
-    import os, time as _t2
-    _dbg2 = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'sound_debug.log')
+    import time as _t2
+    from core.app_info import state_path
+    _dbg2 = state_path('sound_debug.log')
     def _tlog(msg):
         with open(_dbg2, 'a', encoding='utf-8', newline='\n') as _f:
             _f.write(f"[{_t2.strftime('%H:%M:%S')}]   track: {msg}\n")
@@ -629,8 +630,9 @@ def render_song(
     Returns:
         Stereo float32 array of shape (N, 2).
     """
-    import os, time as _t
-    _dbg = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'sound_debug.log')
+    import time as _t
+    from core.app_info import state_path
+    _dbg = state_path('sound_debug.log')
     def _log(msg):
         with open(_dbg, 'a', encoding='utf-8', newline='\n') as _f:
             _f.write(f"[{_t.strftime('%H:%M:%S')}] {msg}\n")

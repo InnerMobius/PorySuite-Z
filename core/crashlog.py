@@ -25,9 +25,11 @@ def _stream_is_usable(stream) -> bool:
 
 
 def _app_root() -> str:
-    # Root directory of the running application (repo root)
-    # This file lives in core/, so go up one level
-    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    # Where the app keeps its own files: the application folder, or the
+    # test suite's scratch folder (core/app_info.app_state_dir). Kept
+    # self-contained so the crash logger works before anything else imports.
+    return (os.environ.get("PORYSUITE_STATE_DIR")
+            or os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
 def logs_dir() -> str:

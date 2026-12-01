@@ -32,7 +32,8 @@ from ui.custom_widgets.scroll_guard import install_scroll_guard
 
 _log = logging.getLogger("SoundEditor")
 _log.setLevel(logging.DEBUG)
-_log_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "sound_editor.log")
+from core.app_info import state_path
+_log_path = state_path("sound_editor.log")
 # Appended, not overwritten: opening it with mode "w" at import meant that
 # anything importing this module (the test suite, a second window) wiped the
 # running app's log. Capped at 2 MB, with the previous file kept as .log.1.

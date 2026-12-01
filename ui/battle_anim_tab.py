@@ -38,10 +38,9 @@ from typing import Dict, List, Optional, Tuple
 _log = logging.getLogger("BattleAnim")
 if not _log.handlers:
     try:
-        _h = logging.FileHandler(
-            os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                         "battle_anim.log"),
-            mode="a", encoding="utf-8")
+        from core.app_info import state_path
+        _h = logging.FileHandler(state_path("battle_anim.log"),
+                                 mode="a", encoding="utf-8")
         _h.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         _log.addHandler(_h)
         _log.setLevel(logging.DEBUG)

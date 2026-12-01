@@ -48,8 +48,8 @@ from core.shop_data import Shop, KIND_MART, KIND_DECOR
 _log = logging.getLogger("ShopEditor")
 _log.setLevel(logging.DEBUG)
 try:
-    _log_path = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)), "shop_editor.log")
+    from core.app_info import state_path
+    _log_path = state_path("shop_editor.log")
     _fh = logging.FileHandler(_log_path, mode="w", encoding="utf-8")
     _fh.setFormatter(
         logging.Formatter("%(asctime)s  %(message)s", datefmt="%H:%M:%S"))

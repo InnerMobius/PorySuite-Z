@@ -5070,9 +5070,8 @@ QTabBar::tab:hover:!selected {
         if not diag_log.enabled():
             return
         import time
-        log_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "save_diag.log")
+        from core.app_info import state_path
+        log_path = state_path("save_diag.log")
         diag_log.append(log_path, f"[{time.strftime('%H:%M:%S')}] {msg}")
 
     def _load_national_order_from_header(self) -> list[str]:
@@ -5777,9 +5776,8 @@ QTabBar::tab:hover:!selected {
             logging.getLogger(__name__).exception(
                 "Form-change editor failed to open for %s", species_const)
             try:
-                diag = os.path.join(
-                    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                    "diag_formchange.log")
+                from core.app_info import state_path
+                diag = state_path("diag_formchange.log")
                 with open(diag, "a", encoding="utf-8", newline='\n') as f:
                     f.write(f"\n[{species_const}] {exc!r}\n{traceback.format_exc()}\n")
             except Exception:
@@ -7367,9 +7365,8 @@ in the game.</p>
             from core import diag_log
             if not diag_log.enabled():
                 return
-            p = os.path.join(
-                os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                "diag_dirty.log")
+            from core.app_info import state_path
+            p = state_path("diag_dirty.log")
             diag_log.append(p, f"{species} form={form} DIRTY[{tag}] "
                                f"stored={stored!r} ui={ui!r}")
 

@@ -1579,7 +1579,11 @@ class PokemonEvolutions(pokemon_data.PokemonEvolutions):
 
     @override
     def parse_to_c_code(self):
-        path = self.get_file_path("EVOLUTION_H")
+        # The stored path is relative to the PROJECT. Used bare, it was checked
+        # and created relative to wherever PorySuite was started, so a
+        # project without this file got a stub inside the app's own folder.
+        path = os.path.join(self.local_util.repo_root(),
+                            self.get_file_path("EVOLUTION_H"))
         if not os.path.isfile(path):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8", newline="\n") as tmp:

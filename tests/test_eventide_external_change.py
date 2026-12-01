@@ -409,8 +409,32 @@ def test_snapshot_does_not_leak_between_maps(tab, tmp_path):
     d2 = tmp_path / 'data' / 'maps' / 'Other'
     d2.mkdir(parents=True)
     data = dict(MAP_JSON, id='MAP_OTHER', name='Other')
+    # The second map runs its OWN script. Copying Town's event unchanged
+    # made Other point at `Town_EventScript_Boy`, and a script another map
+    # owns is now loaded from that map's file (and rightly snapshotted, see
+    # the next test) -- which is borrowing, not the leak this test is about.
+    data['object_events'] = [dict(MAP_JSON['object_events'][0],
+                                  script='Other_EventScript_A')]
     (d2 / 'map.json').write_text(json.dumps(data), encoding='utf-8')
     (d2 / 'scripts.inc').write_text('Other_EventScript_A::\n\tend\n',
                                     encoding='utf-8')
     tab._load_map(d2)
     assert all('Other' in str(p.parent) for p in tab._disk_state)
+
+
+def test_a_borrowed_scripts_file_is_snapshotted_too(tab, tmp_path):
+    """A map that runs a script ANOTHER map owns reads that map's file, and
+    Save can write it. THE RULE covers every file read: an outside change to
+    the owning file must be caught before Save writes over it."""
+    d2 = tmp_path / 'data' / 'maps' / 'Other'
+    d2.mkdir(parents=True)
+    data = dict(MAP_JSON, id='MAP_OTHER', name='Other')   # Town's own event
+    (d2 / 'map.json').write_text(json.dumps(data), encoding='utf-8')
+    (d2 / 'scripts.inc').write_text('Other_MapScripts::\n\t.byte 0\n',
+                                    encoding='utf-8')
+    tab._load_map(d2)
+    owner = tmp_path / 'data' / 'maps' / 'Town' / 'scripts.inc'
+    assert owner in tab._disk_state, 'the borrowed file was read unrecorded'
+    assert tab._changed_on_disk() == []
+    owner.write_text(EXTERNAL, encoding='utf-8')
+    assert owner in tab._changed_on_disk()

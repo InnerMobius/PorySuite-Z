@@ -55,9 +55,8 @@ from PyQt6.QtWidgets import (
 
 _log = logging.getLogger("EVENTide.EventEditor")
 _log.setLevel(logging.DEBUG)
-_log_path = os.path.join(
-    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-    "eventide.log")
+from core.app_info import state_path
+_log_path = state_path("eventide.log")
 try:
     from logging.handlers import RotatingFileHandler as _RFH
     if not any(getattr(h, 'baseFilename', None) == _log_path
@@ -7941,6 +7940,31 @@ _SPRITE_BTN_SS = (
 )
 
 
+#: pokefirered's hidden-item quantity field is 7 bits wide. Used only when a
+#: project's own header cannot be read.
+_VANILLA_HIDDEN_ITEM_QUANTITY_MAX = 127
+
+
+def _hidden_item_quantity_max(root) -> int:
+    """The most a hidden item can hold in the project at *root*:
+    ``(1 << HIDDEN_ITEM_QUANTITY_BITS) - 1`` from its own
+    ``include/global.fieldmap.h``, so a project that widened the field gets
+    its real limit. Falls back to vanilla's when the header or the define
+    is missing or not a plain number."""
+    if not root:
+        return _VANILLA_HIDDEN_ITEM_QUANTITY_MAX
+    path = Path(root) / 'include' / 'global.fieldmap.h'
+    try:
+        text = path.read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return _VANILLA_HIDDEN_ITEM_QUANTITY_MAX
+    m = re.search(r'^\s*#\s*define\s+HIDDEN_ITEM_QUANTITY_BITS\s+(\d+)\b',
+                  text, re.M)
+    if not m or not 1 <= int(m.group(1)) <= 31:
+        return _VANILLA_HIDDEN_ITEM_QUANTITY_MAX
+    return (1 << int(m.group(1))) - 1
+
+
 class _HiddenItemPanel(QWidget):
     """Property editor shown instead of the command list when a hidden item
     bg_event is selected.  Hidden items are pure data — no script needed."""
@@ -7983,9 +8007,12 @@ class _HiddenItemPanel(QWidget):
         self.flag_picker.currentIndexChanged.connect(self._emit_changed)
         form.addRow('Flag:', self.flag_picker)
 
-        # Quantity
+        # Quantity. The top of the range is the PROJECT's own limit, read
+        # from its headers on every load (_hidden_item_quantity_max). The box
+        # used to stop at a fixed 99, so merely SHOWING a vanilla 100-coin
+        # item turned it into 99 on the next save.
         self.qty_spin = QSpinBox()
-        self.qty_spin.setRange(1, 99)
+        self.qty_spin.setRange(1, _VANILLA_HIDDEN_ITEM_QUANTITY_MAX)
         self.qty_spin.setValue(1)
         self.qty_spin.setToolTip(_tt('How many of this item to give (usually 1)'))
         self.qty_spin.valueChanged.connect(self._emit_changed)
@@ -8039,9 +8066,17 @@ class _HiddenItemPanel(QWidget):
     def _emit_changed(self):
         self.changed.emit()
 
-    def load(self, obj: dict):
-        """Populate fields from a hidden_item bg_event dict."""
+    #: Number fields whose stored value is handed back unchanged unless the
+    #: user changed the box: a value the box cannot show (out of range, not
+    #: a whole number) must not be rewritten by being LOOKED at.
+    _KEPT_FIELDS = ('quantity', 'x', 'y', 'elevation')
+
+    def load(self, obj: dict, quantity_max: int | None = None):
+        """Populate fields from a hidden_item bg_event dict. *quantity_max*
+        is the open project's limit (``_hidden_item_quantity_max``)."""
         self.blockSignals(True)
+        if quantity_max:
+            self.qty_spin.setMaximum(quantity_max)
         self.item_picker.set_constant(obj.get('item', ''))
         self.flag_picker.set_constant(obj.get('flag', ''))
         self.qty_spin.setValue(int(obj.get('quantity', 1)))
@@ -8049,19 +8084,27 @@ class _HiddenItemPanel(QWidget):
         self.y_spin.setValue(int(obj.get('y', 0)))
         self.elev_spin.setValue(int(obj.get('elevation', 0)))
         self.underfoot_check.setChecked(bool(obj.get('underfoot', False)))
+        self._loaded = {k: obj[k] for k in self._KEPT_FIELDS if k in obj}
+        self._shown = self._spin_values()
         self.blockSignals(False)
+
+    def _spin_values(self) -> dict:
+        return {'quantity': self.qty_spin.value(), 'x': self.x_spin.value(),
+                'y': self.y_spin.value(), 'elevation': self.elev_spin.value()}
 
     def collect(self) -> dict:
         """Return field values as a dict (keys match map.json)."""
-        return {
+        out = {
             'item': self.item_picker.selected_constant(),
             'flag': self.flag_picker.selected_constant(),
-            'quantity': self.qty_spin.value(),
-            'x': self.x_spin.value(),
-            'y': self.y_spin.value(),
-            'elevation': self.elev_spin.value(),
+            **self._spin_values(),
             'underfoot': self.underfoot_check.isChecked(),
         }
+        shown = getattr(self, '_shown', {})
+        for key, value in getattr(self, '_loaded', {}).items():
+            if out[key] == shown.get(key):
+                out[key] = value          # untouched: keep what was stored
+        return out
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -8319,7 +8362,10 @@ class EventEditorTab(QWidget):
         self._objects = []
         self._texts = OrderedDict()
         self._local_text_labels: set[str] = set()
-        self._external_script_labels: set[str] = set()  # labels from data/scripts/
+        # Labels this map USES but does not OWN: shared files
+        # (data/scripts/*.inc, data/event_scripts.s) and other maps'
+        # scripts.inc. Never written into this map's own file.
+        self._external_script_labels: set[str] = set()
         self._external_script_files: dict[str, Path] = {}  # label → source file path
         # Comments / blank lines inside each external block, and the commands
         # exactly as read. _save_external_scripts needs both so it can replay
@@ -9623,12 +9669,7 @@ class EventEditorTab(QWidget):
         _rl = QVBoxLayout(self._raw_panel)
         _rl.setContentsMargins(4, 4, 4, 4)
         _rl.setSpacing(6)
-        self._raw_explain = QLabel(
-            'This event’s script uses advanced commands or a structure '
-            'EVENTide cannot safely display as visual commands, so its '
-            'original script is preserved exactly as written. You can read '
-            'it below — and edit it as text with Edit Raw Code, which '
-            'checks your changes before applying them.')
+        self._raw_explain = QLabel(self._RAW_EXPLAIN_TEXT)
         self._raw_explain.setWordWrap(True)
         self._raw_explain.setStyleSheet(
             'color:#ffb74d;font-size:11px;padding:2px 4px;')
@@ -10005,14 +10046,15 @@ class EventEditorTab(QWidget):
                     cmds[i] = tuple(fixed)
 
     def _resolve_external_scripts(self, missing: set[str]):
-        """Search shared script files for missing labels.
+        """Search every OTHER script file for missing labels.
 
         Overworld item ball scripts, shared trainer scripts, etc. live in
         data/scripts/*.inc instead of the map's own scripts.inc.  Common
         scripts (nurse, union room, etc.) may also live in
-        data/event_scripts.s.  This method searches both locations and adds
-        found scripts to self._all_scripts so the Event Editor can display
-        them.
+        data/event_scripts.s.  And a map may simply point an event at a
+        script that ANOTHER MAP's scripts.inc defines.  This method searches
+        all three, in that order, and adds found scripts to
+        self._all_scripts so the Event Editor can display them.
 
         Found labels are tracked in ``_external_script_labels`` so the save
         logic knows not to write them into the map's scripts.inc.
@@ -10047,6 +10089,26 @@ class EventEditorTab(QWidget):
         event_scripts_s = self._root_dir / 'data' / 'event_scripts.s'
         if event_scripts_s.is_file():
             search_files.append(event_scripts_s)
+
+        # 3) Every OTHER map's own scripts.inc, searched last so a label a
+        #    shared file defines is still found there first. A map row may
+        #    name a script another map owns: the three bike signs outside
+        #    the Cerulean bike shop, every Trainer Tower floor, a shop that
+        #    reuses another shop's clerk. `_label_defined_in_project`
+        #    always counted those files, so such a script was never
+        #    "missing" (Save must not define it again), but nothing LOADED
+        #    it either: the event became a Raw Page with no text in it and
+        #    "Nothing to edit" behind its Edit Raw Code button. In vanilla
+        #    FireRed that was 44 events.
+        maps_dir = self._root_dir / 'data' / 'maps'
+        own_map = self._map_dir.name if self._map_dir else ''
+        if maps_dir.is_dir():
+            for other in sorted(maps_dir.iterdir()):
+                if other.name == own_map:
+                    continue
+                other_inc = other / 'scripts.inc'
+                if other_inc.is_file():
+                    search_files.append(other_inc)
 
         for src_file in search_files:
             if not missing:
@@ -10111,7 +10173,7 @@ class EventEditorTab(QWidget):
         if found:
             self._mw.log_message(
                 f'Event Editor: resolved {found} external script(s) '
-                f'from shared files')
+                f'from shared files and other maps')
 
     def _load_map(self, map_dir: Path):
         # Reset current selection index BEFORE rebuilding _objects.
@@ -11318,6 +11380,65 @@ class EventEditorTab(QWidget):
             self._project_label_index_root = str(root)
         return label in self._project_label_index
 
+    def _object_touched(self, obj: dict) -> bool:
+        """Did the user edit this event since the map was loaded?
+
+        The one test both save paths use: any label the event owns or
+        shows (its script, each stacked trigger row's script, every page
+        label, every script listed inside a page) was marked by an edit.
+        """
+        touched = getattr(self, '_touched_labels', set()) or set()
+        if not touched:
+            return False
+        labels = {str(obj.get('script') or '')}
+        for row in (obj.get('_stage_rows') or ()):
+            labels.add(str(row.get('script') or ''))
+        for page in obj.get('_pages', []) or []:
+            labels.add(str(page.get('_label') or ''))
+            labels.update(str(s) for s in (page.get('_sub_labels') or []))
+        labels.discard('')
+        return bool(labels & touched)
+
+    @staticmethod
+    def _borrowed_compare_key(cmds) -> list:
+        """A borrowed script's commands in the form two versions of it are
+        compared in.
+
+        A LABELED message's embedded words are left out: the script file
+        only ever holds `message <label>` — the words live in a text file
+        and are saved by the TEXT writer. What was read at load is captured
+        before the words are filled in, so comparing them made every
+        message-bearing shared script look permanently "changed" and
+        rewrote its file (comment/whitespace churn) on every untouched
+        save. An INLINE message (no label) embeds its words in the script
+        line, so those still compare.
+        """
+        out = []
+        for c in cmds or []:
+            t = tuple(c)
+            if t and t[0] == 'message' and len(t) > 2 and t[1]:
+                t = t[:2] + ('',) + t[3:]
+            out.append(t)
+        return out
+
+    def _borrowed_blocks_that_differ(self, obj: dict) -> dict:
+        """``{label: commands}`` for every script this event holds that
+        lives in ANOTHER file and would be written differently from what
+        was read there. Empty for an event that would save every borrowed
+        script back exactly as it is — which is nearly all of them."""
+        ext = getattr(self, '_external_script_labels', set()) or set()
+        if not ext:
+            return {}
+        base = getattr(self, '_external_baseline', {}) or {}
+        out: dict = {}
+        blocks = self._object_to_save_pages(obj, borrowed_only=True)
+        for label, cmds in blocks.items():
+            if (label not in base
+                    or self._borrowed_compare_key(cmds)
+                    != self._borrowed_compare_key(base[label])):
+                out[label] = cmds
+        return out
+
     def _event_rewrites_unfaithfully(self, obj: dict) -> bool:
         """Would saving this event's pages change a script nobody edited?
 
@@ -11329,12 +11450,22 @@ class EventEditorTab(QWidget):
         rule); this check exists so the user can be told BEFORE they edit
         that an edit will rewrite the structure.
         """
-        baseline = getattr(self, '_script_baseline', {}) or {}
-        if not baseline:
-            return False
         if obj.get('_raw_mode'):
             # Already a Raw Page: unedited labels save as their baseline,
             # edits as the user's own text — nothing is restructured.
+            return False
+        # A script that lives in ANOTHER file counts too. The shared-file
+        # save writes an edited event's borrowed scripts back to their
+        # owner, so a borrowed script the pages cannot reproduce is
+        # restructured by the first edit exactly like a local one — in a
+        # file the rest of the project uses.
+        try:
+            if self._borrowed_blocks_that_differ(obj):
+                return True
+        except Exception:
+            return False
+        baseline = getattr(self, '_script_baseline', {}) or {}
+        if not baseline:
             return False
         try:
             blocks = self._object_to_save_pages(obj)
@@ -11463,23 +11594,101 @@ class EventEditorTab(QWidget):
                         frontier.append(tgt)
         # Baseline order == file order, so the raw view reads like the file.
         ordered = [l for l in baseline if l in wanted]
+        # A script this event ENTERS but this map does not own (a shared
+        # file, another map's scripts.inc) is still what the event runs:
+        # the raw view shows it, from the file that owns it, and Edit Raw
+        # Code changes it there. Leaving these out is what produced a Raw
+        # Page with an empty box and "Nothing to edit".
+        ext_base = getattr(self, '_external_baseline', {}) or {}
+        raw_files: dict = {}
+        foreign: list = []
+        for ent in [obj.get('script')] + [
+                r.get('script') for r in (obj.get('_stage_rows') or ())]:
+            for lbl in self._foreign_raw_labels(str(ent or '')):
+                if lbl not in raw_files:
+                    raw_files[lbl] = self._external_script_files[lbl]
+                    foreign.append(lbl)
+        # The event's own entry reads first.
+        if str(obj.get('script') or '') in raw_files:
+            shown = foreign + ordered
+        else:
+            shown = ordered + foreign
         obj['_raw_mode'] = True
-        obj['_raw_labels'] = ordered
+        obj['_raw_labels'] = shown
+        obj['_raw_files'] = raw_files
         obj['_raw_edits'] = {}
         obj['_pages'] = [
-            {'commands': [tuple(c) for c in baseline[l]],
+            {'commands': [tuple(c) for c in (
+                ext_base.get(l, ()) if l in raw_files else baseline[l])],
              '_label': l,
              '_short_label': self._shorten_label(l),
              '_raw': True}
-            for l in ordered]
+            for l in shown]
+
+    def _foreign_raw_labels(self, entry: str) -> list:
+        """The blocks a Raw Page shows for an ENTRY script this map does
+        not own: the entry itself and everything it jumps to inside the
+        SAME file, in that file's order. Empty for a local or unknown
+        entry.
+
+        The same-file limit is deliberate. A local Raw Page stops at this
+        map's own file; this stops at the entry's. Following a call out
+        into the project-wide common scripts would put routines half the
+        game depends on into one event's edit box.
+        """
+        ext = getattr(self, '_external_script_labels', set()) or set()
+        files = getattr(self, '_external_script_files', {}) or {}
+        base = getattr(self, '_external_baseline', {}) or {}
+        owner = files.get(entry)
+        if not entry or entry not in ext or owner is None:
+            return []
+        seen = {entry}
+        frontier = [entry]
+        hops = 0
+        while frontier and hops < 4096:
+            lbl = frontier.pop()
+            for cmd in base.get(lbl, ()):
+                hops += 1
+                try:
+                    tgt = self._extract_goto_target(cmd)
+                except Exception:
+                    tgt = None
+                if (tgt and tgt not in seen and tgt in ext
+                        and files.get(tgt) == owner):
+                    seen.add(tgt)
+                    frontier.append(tgt)
+        return [l for l in self._label_blocks_of(owner) if l in seen]
+
+    def _label_blocks_of(self, path) -> dict:
+        """``{label: exact block text}`` of a script file as it is on disk
+        right now; empty when it cannot be read."""
+        from eventide.backend.eventide_utils import split_label_blocks
+        try:
+            return split_label_blocks(Path(path).read_text(encoding='utf-8'))
+        except OSError:
+            return {}
+
+    def _script_file_display(self, path) -> str:
+        """A script file's path the way a person would say it: relative to
+        the project when it is inside it, else folder/name."""
+        path = Path(path)
+        root = getattr(self, '_root_dir', None)
+        if root:
+            try:
+                return path.relative_to(root).as_posix()
+            except ValueError:
+                pass
+        return f'{path.parent.name}/{path.name}'
 
     def _detect_raw_events(self) -> None:
         """Run after a map load: every event whose pages would not save
         back as the file reads becomes a Raw Page. Detection is empirical
         (compare what Save would write against the load baseline), never a
         guess about which commands look 'advanced'. In vanilla FireRed
-        this catches 61 of 2572 events (harbor sailors, prize clerks,
-        braille signs, Trainer Tower's cross-floor shared scripts...)."""
+        this catches 18 of 2572 events (harbor sailors, prize clerks, a
+        few guards). It was 62 until scripts owned by another map were
+        loaded: 44 of those were only "raw" because their script had never
+        been read, and showed an empty box."""
         n = 0
         for obj in self._objects:
             if obj.get('_event_type') == 'map_script':
@@ -11521,17 +11730,23 @@ class EventEditorTab(QWidget):
         """The event's script blocks as they are on disk RIGHT NOW, with
         any pending raw edits layered on top. This is what the Raw Page
         shows and what Edit Raw Code opens — the truth, not a re-render."""
-        from eventide.backend.eventide_utils import split_label_blocks
-        try:
-            text = (self._map_dir / 'scripts.inc').read_text(
-                encoding='utf-8')
-        except OSError:
-            text = ''
-        blocks = split_label_blocks(text)
+        # Each block is read from the file that OWNS it: this map's
+        # scripts.inc, or — for a script the event borrows — the shared
+        # file or other map it lives in.
+        own_file = self._map_dir / 'scripts.inc'
+        files = obj.get('_raw_files') or {}
+        by_file: dict = {}
+
+        def _block(lbl):
+            path = files.get(lbl, own_file)
+            if path not in by_file:
+                by_file[path] = self._label_blocks_of(path)
+            return by_file[path].get(lbl, '')
+
         edits = obj.get('_raw_edits') or {}
         parts: list[str] = []
         for lbl in obj.get('_raw_labels') or []:
-            piece = edits.get(lbl, blocks.get(lbl, ''))
+            piece = edits.get(lbl, _block(lbl))
             if not piece:
                 continue
             if parts and not parts[-1].endswith('\n\n'):
@@ -11539,11 +11754,37 @@ class EventEditorTab(QWidget):
             parts.append(piece)
         return ''.join(parts)
 
+    _RAW_EXPLAIN_TEXT = (
+        'This event’s script uses advanced commands or a structure '
+        'EVENTide cannot safely display as visual commands, so its '
+        'original script is preserved exactly as written. You can read '
+        'it below — and edit it as text with Edit Raw Code, which '
+        'checks your changes before applying them.')
+
+    def _raw_explanation(self, obj: dict) -> str:
+        """The Raw Page message for *obj*. When the script lives outside
+        this map's own file, say WHERE — an edit lands in that file, and
+        the user should know it before they make one."""
+        text = self._RAW_EXPLAIN_TEXT
+        owners: list = []
+        for path in (obj.get('_raw_files') or {}).values():
+            name = self._script_file_display(path)
+            if name not in owners:
+                owners.append(name)
+        if owners:
+            text += (' This script is not in this map’s own file: it '
+                     'lives in ' + ', '.join(owners) + '. Editing it '
+                     'changes that file, for every event that uses it.')
+        return text
+
     def _refresh_raw_panel(self, obj: dict) -> None:
         view = getattr(self, '_raw_view', None)
         if view is None:
             return
         view.setPlainText(self._on_disk_text_of(obj))
+        explain = getattr(self, '_raw_explain', None)
+        if explain is not None:
+            explain.setText(self._raw_explanation(obj))
 
     def _event_all_labels(self, obj: dict) -> set:
         """Every script label this event owns or points at."""
@@ -11741,7 +11982,10 @@ class EventEditorTab(QWidget):
         if 0 <= i < len(self._objects):
             self.obj_combo.setCurrentIndex(i)
 
-    def _object_to_save_pages(self, obj: dict) -> "OrderedDict":
+    def _object_to_save_pages(self, obj: dict,
+                              with_borrowed_entry: bool = False,
+                              borrowed_only: bool = False
+                              ) -> "OrderedDict":
         """Flatten ONE object's pages into an ``{label: commands}`` map, exactly
         as the main Save path does (condition-page goto re-insertion, preamble
         sharing, and _label_marker splitting). Read-only — used by the Raw Code
@@ -11749,6 +11993,21 @@ class EventEditorTab(QWidget):
 
         Kept deliberately parallel to the per-object block inside ``_on_save`` —
         if that logic changes, mirror it here.
+
+        Labels that live in other files are left out, because the map save
+        never writes them. ``with_borrowed_entry`` puts back the ones an
+        event must be able to SEE: when the event's own entry script lives
+        in another file (a shared file, another map), that file's blocks
+        are included. Without it Edit Raw Code and Copy as Script had
+        nothing at all to show for such an event. Scripts the event merely
+        calls in some other file stay out either way.
+
+        ``borrowed_only`` is the other half: ONLY the labels that live in
+        other files, every one of them, flattened the same way. This is
+        what the shared-file save writes, so a shared script whose opening
+        checks were lifted into condition pages gets them put back exactly
+        like a script in the map's own file does. A Raw Page contributes
+        nothing here: its borrowed blocks are saved as the user's own text.
         """
         from collections import OrderedDict
         out = OrderedDict()
@@ -11758,6 +12017,8 @@ class EventEditorTab(QWidget):
         # raw edit emits the user's exact text as a RawBlock the writer
         # splices in verbatim. Nothing is lowered, lifted or relabeled.
         if obj.get('_raw_mode'):
+            if borrowed_only:
+                return out
             from eventide.backend.eventide_utils import RawBlock
             edits = obj.get('_raw_edits') or {}
             for page in obj.get('_pages') or []:
@@ -11774,7 +12035,22 @@ class EventEditorTab(QWidget):
         # One unit per script the object renders: a plain event is one;
         # a stage-grouped trigger saves each stacked row's script as its
         # own unit, exactly like an independent trigger.
-        for script, pages in self._script_units(obj):
+        units = list(self._script_units(obj))
+        ext_files = getattr(self, '_external_script_files', {}) or {}
+        entry_files: set = set()
+        if with_borrowed_entry:
+            for script, _pages in units:
+                if (script in self._external_script_labels
+                        and script in ext_files):
+                    entry_files.add(ext_files[script])
+
+        def _emitted(label):
+            borrowed = label in self._external_script_labels
+            if borrowed_only:
+                return borrowed
+            return not borrowed or ext_files.get(label) in entry_files
+
+        for script, pages in units:
             if _is_no_script(script):
                 continue
 
@@ -11822,14 +12098,14 @@ class EventEditorTab(QWidget):
                 current_cmds: list[tuple] = []
                 for cmd in all_cmds:
                     if cmd and cmd[0] == '_label_marker':
-                        if current_label not in self._external_script_labels:
+                        if _emitted(current_label):
                             out[current_label] = current_cmds
                         current_label = (cmd[1] if len(cmd) > 1
                                          else current_label)
                         current_cmds = []
                     else:
                         current_cmds.append(cmd)
-                if current_label not in self._external_script_labels:
+                if _emitted(current_label):
                     out[current_label] = current_cmds
         return out
 
@@ -12236,7 +12512,8 @@ class EventEditorTab(QWidget):
         elif etype == 'bg' and obj.get('type') == 'hidden_item':
             # Hidden item — show dedicated panel instead of command list
             self._right_stack.setCurrentIndex(1)
-            self._hidden_item_panel.load(obj)
+            self._hidden_item_panel.load(
+                obj, _hidden_item_quantity_max(getattr(self, '_root_dir', None)))
             self.obj_id_edit.setText('Hidden Item')
             self._set_trigger_row_visible(False)
             self.obj_id_edit.setEnabled(False)
@@ -15956,16 +16233,25 @@ class EventEditorTab(QWidget):
         # that is never actually written.
         if obj.get('_raw_mode'):
             return self._on_disk_text_of(obj) or None
-        save_pages = self._object_to_save_pages(obj)
+        save_pages = self._object_to_save_pages(
+            obj, with_borrowed_entry=True)
         if not save_pages:
             return None
+
+        # Comments and blank lines inside borrowed blocks are kept in
+        # their own table; without them the text shown for a shared
+        # script would silently lose every comment.
+        hidden = self._hidden_lines
+        ext_hidden = getattr(self, '_external_hidden_lines', None)
+        if ext_hidden:
+            hidden = dict(hidden)
+            hidden.update(ext_hidden)
 
         render_texts: dict = {}
         script_lines: list[str] = []
         for label, cmds in save_pages.items():
             script_lines.extend(
-                _render_label_block(label, cmds, self._hidden_lines,
-                                    render_texts))
+                _render_label_block(label, cmds, hidden, render_texts))
 
         text_lines: list[str] = []
         for tlabel in render_texts:
@@ -16147,6 +16433,14 @@ class EventEditorTab(QWidget):
                 f'The raw code could not be parsed, so nothing was changed:\n\n'
                 f'{exc}\n\nFix the code and try again, or Cancel.')
             return False
+        # What the editor SHOWED, parsed the same way as what came back, so
+        # "the user changed this" can be told from "this was only listed".
+        # Taken now, before anything below alters the event.
+        shown_raw = self._render_event_raw(obj) or ''
+        try:
+            shown_texts = parse_raw_script_text(shown_raw, self._texts)[1]
+        except ValueError:
+            shown_texts = {}
         if entry_label not in scripts:
             QMessageBox.warning(
                 self, 'Main Label Missing',
@@ -16201,6 +16495,12 @@ class EventEditorTab(QWidget):
                     for m in _missing:
                         if m in btxt:
                             protected.add(m)
+                # a block that lives in ANOTHER file is never removed from
+                # here. The strip that follows a save only knows this map's
+                # scripts.inc, and a file other maps build from is not one
+                # event's to prune: it stays, and stays visible.
+                foreign_files = obj.get('_raw_files') or {}
+                protected |= {m for m in _missing if m in foreign_files}
                 # anything elsewhere in the project uses it. This map's
                 # own files are excluded: its other blocks were checked
                 # above, and THIS event's on-disk blocks are the very text
@@ -16221,6 +16521,13 @@ class EventEditorTab(QWidget):
                                  f'it will be removed from the file when '
                                  f'you Save.')
                 for m in raw_kept:
+                    if m in foreign_files:
+                        lines.append(
+                            f'• {m} — it lives in '
+                            f'{self._script_file_display(foreign_files[m])}'
+                            f'. Blocks in another file are never deleted '
+                            f'from here, so it stays there unchanged.')
+                        continue
                     lines.append(f'• {m} — something else still '
                                  f'uses it, so it CANNOT be deleted; it '
                                  f'stays in the file unchanged.')
@@ -16237,12 +16544,32 @@ class EventEditorTab(QWidget):
 
         # Apply: update texts, rebuild pages from the edited script dict.
         for tlabel, content in out_texts.items():
+            if not self._raw_text_is_this_maps(
+                    tlabel, content, shown_texts.get(tlabel)):
+                continue
             self._texts[tlabel] = content
             self._register_text(tlabel, content.replace(_BRAILLE_PREFIX, '')
                                 if content.startswith(_BRAILLE_PREFIX) else content)
+        # A borrowed block the user left exactly as it was shown keeps the
+        # commands it was loaded with. Parsing rendered text back is not
+        # guaranteed to give identical tuples, and for a script that lives
+        # in a shared file "compares different" means "rewrite that file"
+        # — for a block nobody touched.
+        untouched_borrowed: set = set()
+        if not obj.get('_raw_mode') and any(
+                l in self._external_script_labels for l in scripts):
+            from eventide.backend.eventide_utils import split_label_blocks
+            shown = split_label_blocks(shown_raw)
+            typed = split_label_blocks(new_raw)
+            untouched_borrowed = {
+                l for l in scripts
+                if l in self._external_script_labels and l in shown
+                and shown[l].strip() == typed.get(l, '').strip()}
         # Merge the edited script labels into the global script store so
         # _build_script_pages can follow sub-label gotos.
         for lbl, cmds in scripts.items():
+            if lbl in untouched_borrowed:
+                continue
             self._all_scripts[lbl] = cmds
 
         if obj.get('_raw_mode'):
@@ -16265,6 +16592,16 @@ class EventEditorTab(QWidget):
                     pages_by_label[lbl]['commands'] = [
                         tuple(c) for c in cmds]
                 else:
+                    # A block typed into a script that lives in another
+                    # file is saved beside it, in that file, where the raw
+                    # view finds it again after a reload. (A label this
+                    # map already owns keeps its own home.)
+                    home = (obj.get('_raw_files') or {}).get(entry_label)
+                    if home is not None and lbl not in (
+                            getattr(self, '_script_baseline', {}) or {}):
+                        obj['_raw_files'][lbl] = home
+                        self._external_script_labels.add(lbl)
+                        self._external_script_files[lbl] = home
                     obj['_pages'].append(
                         {'commands': [tuple(c) for c in cmds],
                          '_label': lbl,
@@ -16310,6 +16647,56 @@ class EventEditorTab(QWidget):
         self._mark_dirty()
         self._mw.log_message(
             f'Event Editor: applied raw-code edits to {entry_label}')
+        return True
+
+    def _raw_text_is_this_maps(self, label: str, content: str,
+                               shown) -> bool:
+        """Does a text block in hand-edited raw code belong in THIS map's
+        text.inc? True: register it as local (this map's own text, or a
+        brand-new one). False: it is not this map's to define.
+
+        The raw text lists every message an event prints, so the wording
+        can be edited in one place. That used to make every listed text
+        "local": applying ANY raw edit copied shared dialogue into this
+        map's text.inc — a second definition of a label the project
+        already defines, which the build rejects — and wrote an unresolved
+        one as an empty string. Listing a text is not a request to copy it.
+
+        * this map's own label → local, as before;
+        * a label owned by another file, left as it was shown → nothing;
+        * a label owned by another file, reworded → the new words go to
+          the file that owns it (``_save_external_texts``);
+        * a label defined nowhere → a new text, this map's.
+        """
+        if label in self._local_text_labels:
+            return True
+        if shown is not None and content == shown:
+            return False
+        if label not in self._external_text_files and self._root_dir:
+            from eventide.backend.eventide_utils import (
+                find_text_definitions, parse_text_inc,
+            )
+            owner = find_text_definitions(
+                self._root_dir, {label}, include_common=True).get(label)
+            if owner is not None:
+                on_disk = parse_text_inc(owner).get(label)
+                if on_disk is not None:
+                    self._external_text_files[label] = owner
+                    self._external_text_baseline[label] = on_disk
+                    self._remember_disk_state(owner)
+        if label in self._external_text_files:
+            self._texts[label] = content
+            return False
+        if self._label_defined_in_project(label):
+            # Defined somewhere this editor cannot rewrite as text. A copy
+            # in this map would be a second definition, which the build
+            # rejects, so the wording is left where it is and the user is
+            # told.
+            self._mw.log_message(
+                f'Event Editor: "{label}" is defined in another file and '
+                f'could not be changed from here; its wording was left as '
+                f'it is.')
+            return False
         return True
 
     def _on_delete_event(self):
@@ -19172,7 +19559,8 @@ class EventEditorTab(QWidget):
         exercised directly rather than inferred from reading the save path.
         """
         _PRIVATE = ('_pages', '_event_type', '_stage_rows', '_stage',
-                    '_coord_order', '_raw_mode', '_raw_labels', '_raw_edits')
+                    '_coord_order', '_raw_mode', '_raw_labels', '_raw_edits',
+                    '_raw_files')
         obj_events: list = []
         coord_records: list = []    # (original file order, record)
         bg_events: list = []
@@ -19370,7 +19758,11 @@ class EventEditorTab(QWidget):
             lines.insert(last + 1, inc)
         else:
             lines.append(inc)
-        es.write_text('\n'.join(lines), encoding='utf-8', newline='\n')
+        # Keep the file's own line endings: a forced '\n' turned the whole of
+        # a CRLF event_scripts.s into LF to add one line.
+        from eventide.backend.eventide_utils import file_newline
+        es.write_text('\n'.join(lines), encoding='utf-8',
+                      newline=file_newline(es))
         self._mw.log_message(
             f'Event Editor: registered {map_name}/{kind} in event_scripts.s')
 
@@ -19655,7 +20047,6 @@ class EventEditorTab(QWidget):
         # pipeline would mint for it (writing those while preserving the
         # entry appends orphan junk).
         _save_label_touched: dict[str, bool] = {}
-        _touched_now = getattr(self, '_touched_labels', set()) or set()
         ordered_objects = list(self._objects)
         if 0 <= self._current_obj_idx < len(ordered_objects):
             current_obj = ordered_objects.pop(self._current_obj_idx)
@@ -19679,18 +20070,7 @@ class EventEditorTab(QWidget):
                 self._mw.log_message(
                     f'Event Editor: auto-created script {script} for an event '
                     f'that had commands but no script label')
-            _obj_labels = {script}
-            for _row in (obj.get('_stage_rows') or ()):
-                _rs = str(_row.get('script') or '')
-                if _rs:
-                    _obj_labels.add(_rs)
-            for _p in obj.get('_pages', []) or []:
-                _lbl = str(_p.get('_label') or '')
-                if _lbl:
-                    _obj_labels.add(_lbl)
-                _obj_labels.update(
-                    str(s) for s in (_p.get('_sub_labels') or []))
-            _obj_touched = bool(_obj_labels & _touched_now)
+            _obj_touched = self._object_touched(obj)
 
             # Raw Page events bypass the page pipeline (see
             # _object_to_save_pages, kept in mirror): unedited labels emit
@@ -20082,6 +20462,9 @@ class EventEditorTab(QWidget):
                 else:
                     live_obj.pop('local_id', None)
 
+            # Raw Page edits to scripts that live in other files go into
+            # those files exactly as typed.
+            self._save_foreign_raw_edits()
             # Save any modified external scripts back to their source files
             self._save_external_scripts()
 
@@ -20142,6 +20525,38 @@ class EventEditorTab(QWidget):
                 f'{src.parent.name}/{src.name} ({", ".join(sorted(labels))}) '
                 f'— this text is shown wherever that label is used.')
 
+    def _save_foreign_raw_edits(self):
+        """Write Raw Page edits to scripts that live OUTSIDE this map.
+
+        A Raw Page can show a script the event borrows from a shared file
+        or another map (``_raw_files``). An edit to one of those blocks is
+        the user's exact text, so it is spliced into the owning file
+        verbatim: the same writer, and the same promise, as a raw edit to
+        this map's own scripts.inc. Blocks nobody edited are not touched.
+        """
+        from eventide.backend.eventide_utils import (
+            RawBlock, file_newline, write_scripts_inc,
+        )
+        by_file: dict = {}
+        for obj in self._objects:
+            if not obj.get('_raw_mode'):
+                continue
+            files = obj.get('_raw_files') or {}
+            for lbl, text in (obj.get('_raw_edits') or {}).items():
+                src = files.get(lbl)
+                if src is not None:
+                    by_file.setdefault(
+                        Path(src), OrderedDict())[lbl] = RawBlock(text)
+        for src, blocks in by_file.items():
+            write_scripts_inc(blocks, {}, self._texts, src,
+                              newline=file_newline(src))
+            self._remember_disk_state(src)
+            self._mw.log_message(
+                f'Event Editor: updated {len(blocks)} script block(s) in '
+                f'{self._script_file_display(src)}, exactly as typed '
+                f'({", ".join(blocks)}). Every event that uses them now '
+                f'runs the new version.')
+
     def _save_external_scripts(self):
         """Write CHANGED external scripts back to their source files.
 
@@ -20153,15 +20568,31 @@ class EventEditorTab(QWidget):
         time and only genuine edits are written. Writing all of them used to
         rewrite project-wide files on any save, stripping their comments.
         See docs/BUGS.md → "EVENTide: saving a map rewrites shared scripts".
+
+        Two rules, the same two the map's own save follows:
+
+        * VERBATIM UNLESS EDITED. Only an event the user actually edited
+          contributes anything. Looking at events is not editing them.
+        * WHAT IS WRITTEN IS WHAT THE MAP SAVE WOULD WRITE. A script that
+          opens with condition jumps is shown as condition pages, with the
+          jumps lifted out of its command list. They are put back here by
+          the very same flattening (``_object_to_save_pages``).
+
+        Without them a shared script that opens with `goto_if_set FLAG,
+        ..._AlreadyDone` lost that line on a save with no edits at all: the
+        page's commands (jump lifted out) were compared with the file (jump
+        present), looked "changed", and were written. Move tutors taught
+        their move again, the VS Seeker was handed out again.
         """
         if not self._external_script_labels:
             return
 
         from eventide.backend.eventide_utils import (
-            lines_from_commands, merge_hidden_lines,
+            file_newline, lines_from_commands, merge_hidden_lines,
+            write_file_atomically,
         )
 
-        # Collect current external script commands from loaded objects.
+        # Collect the shared scripts of every EDITED event.
         #
         # A resolved shared script is NOT a page of its own — it is appended
         # into the calling page's command list behind a `_label_marker`, which
@@ -20169,64 +20600,30 @@ class EventEditorTab(QWidget):
         # calls it. So the page's own `_label` is the CALLER's label, and
         # testing only that found no external script to write: edits to a
         # shared script were shown in the list, silently dropped on save, and
-        # the game kept running the old version. Split on the markers exactly
-        # the way the map-file save path above does, and collect each segment
-        # under the label that actually owns it.
-        ext_pages: dict[str, list] = {}
-        for obj in self._objects:
-            script = obj.get('script', '')
-            if not script:
-                continue
-            for page in obj.get('_pages', []):
-                current = page.get('_label', script)
-                current_cmds: list = []
-                for cmd in page.get('commands', []):
-                    if cmd and cmd[0] == '_label_marker':
-                        if current in self._external_script_labels:
-                            ext_pages[current] = current_cmds
-                        current = cmd[1] if len(cmd) > 1 else current
-                        current_cmds = []
-                    else:
-                        current_cmds.append(cmd)
-                if current in self._external_script_labels:
-                    ext_pages[current] = current_cmds
-
-        # Drop every label that still matches what was read from disk.
+        # the game kept running the old version. The flattening splits on the
+        # markers and hands back each segment under the label that owns it.
         #
-        # A LABELED message's embedded text is ignored in the comparison:
-        # the script file only ever contains `message <label>` — the words
-        # live in a text file and are saved by the TEXT writer. The
-        # baseline is captured before external-text resolution back-fills
-        # the live tuples' empty text, so comparing the text made every
-        # message-bearing shared script look permanently "changed" and
-        # rewrote its file (comment/whitespace churn) on every untouched
-        # save — the vanilla reference tree's data/scripts files were
-        # being silently rewritten by mere opens. An INLINE message
-        # (no label) embeds its words in the script line, so its text
-        # still compares.
-        def _cmp(cmds):
-            out = []
-            for c in cmds or []:
-                t = tuple(c)
-                if (t and t[0] == 'message' and len(t) > 2
-                        and len(t) > 1 and t[1]):
-                    t = t[:2] + ('',) + t[3:]
-                out.append(t)
-            return out
-
-        unchanged = [
-            label for label, cmds in ext_pages.items()
-            if label in self._external_baseline
-            and _cmp(cmds) == _cmp(self._external_baseline[label])
-        ]
-        for label in unchanged:
-            del ext_pages[label]
+        # Every event that uses a shared script holds its OWN copy from load,
+        # and only the one the user edited differs from what was read. So a
+        # copy that carries no change is never recorded, and can never
+        # replace one that does: three signs sharing one script used to keep
+        # an edit only when it was made on the third.
+        ext_pages: dict[str, list] = {}
+        seen: set = set()
+        for obj in self._objects:
+            # A Raw Page is never re-rendered from commands: its borrowed
+            # blocks are either untouched, or already written verbatim by
+            # _save_foreign_raw_edits.
+            if obj.get('_raw_mode') or not self._object_touched(obj):
+                continue
+            seen.update(self._object_to_save_pages(obj, borrowed_only=True))
+            ext_pages.update(self._borrowed_blocks_that_differ(obj))
 
         if not ext_pages:
             return
         self._mw.log_message(
             f'Event Editor: {len(ext_pages)} shared script(s) changed, '
-            f'{len(unchanged)} left untouched.')
+            f'{len(seen - set(ext_pages))} left untouched.')
 
         # Group labels by source file
         by_file: dict[Path, dict[str, list]] = {}
@@ -20297,10 +20694,17 @@ class EventEditorTab(QWidget):
 
             try:
                 src_file.parent.mkdir(parents=True, exist_ok=True)
-                src_file.write_text(''.join(output), encoding='utf-8')
+                # The file's OWN line endings, and all-or-nothing. A plain
+                # write_text put the platform's line ending on every line,
+                # so changing one script in a shared file rewrote the whole
+                # file on Windows (LF -> CRLF) — and a failure partway
+                # through would have left it cut short.
+                write_file_atomically(src_file, ''.join(output),
+                                      newline=file_newline(src_file))
+                self._remember_disk_state(src_file)
                 self._mw.log_message(
                     f'Event Editor: updated {len(labels_to_update)} script(s) '
-                    f'in {src_file.name}')
+                    f'in {self._script_file_display(src_file)}')
             except Exception as e:
                 self._mw.log_message(
                     f'Event Editor: WARNING — could not update {src_file.name}: {e}')

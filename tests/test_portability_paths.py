@@ -39,7 +39,8 @@ def test_piano_roll_debug_is_silent_and_safe_by_default(monkeypatch):
     monkeypatch.delenv(diag_log.ENV_VAR, raising=False)
     diag_log.reset_cache()
     try:
-        log = ROOT / 'piano_roll_debug.log'
+        from core.app_info import state_path
+        log = pathlib.Path(state_path('piano_roll_debug.log'))  # where it would go
         existed = log.exists()
         # `_debug` must not touch self at all when disabled — calling it with
         # no real canvas proves the mouse path cannot be broken by logging.
@@ -54,6 +55,9 @@ def test_piano_roll_debug_path_is_derived_from_the_app_not_a_drive(monkeypatch):
     import ui.piano_roll_widget as prw
     from core import diag_log
     monkeypatch.setenv(diag_log.ENV_VAR, '1')
+    # The test suite redirects app state (PORYSUITE_STATE_DIR); the rule
+    # under test is where the RUNNING APP puts it, so take that off here.
+    monkeypatch.delenv('PORYSUITE_STATE_DIR', raising=False)
     diag_log.reset_cache()
     seen = []
     monkeypatch.setattr(diag_log, 'append',

@@ -6,7 +6,6 @@ Piano Roll is opened with the user's own click on the "Piano Roll" button.
 Nothing in the real project is written. Yes/No questions answer Yes; any
 warning box is recorded in ``self.warnings`` instead of blocking the run.
 """
-import hashlib
 import os
 import shutil
 import sys
@@ -83,8 +82,10 @@ class GuiProjectCase(unittest.TestCase):
             win._is_dirty = False
             win.close()
         shutil.rmtree(cls.tmp, ignore_errors=True)
-        slug = hashlib.sha1(os.path.abspath(cls.root).encode()).hexdigest()[:12]
-        shutil.rmtree(os.path.join(ROOT_DIR, "cache", slug), ignore_errors=True)
+        # The app's cache for this project, wherever the app keeps it (a
+        # scratch folder under the test suite) — never a path built by hand.
+        from core.app_info import get_cache_dir
+        shutil.rmtree(get_cache_dir(cls.root), ignore_errors=True)
 
     # ── helpers ────────────────────────────────────────────────────────
     def midi_path(self, label, ext):

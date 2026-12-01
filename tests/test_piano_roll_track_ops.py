@@ -12,7 +12,6 @@ Editor -> select the song -> "Piano Roll" button -> edits -> several track
 operations in a row -> Save button -> close -> reopen. Nothing in the real
 project is written. The fake sound output is never used (no Play here).
 """
-import hashlib
 import os
 import shutil
 import sys
@@ -96,8 +95,8 @@ class PianoRollTrackOpsTest(unittest.TestCase):
             except RuntimeError:
                 pass
         shutil.rmtree(cls.tmp, ignore_errors=True)
-        slug = hashlib.sha1(os.path.abspath(cls.root).encode()).hexdigest()[:12]
-        shutil.rmtree(os.path.join(ROOT_DIR, "cache", slug), ignore_errors=True)
+        from core.app_info import get_cache_dir
+        shutil.rmtree(get_cache_dir(cls.root), ignore_errors=True)
 
     # ── helpers ────────────────────────────────────────────────────────
     def _midi(self, label, ext):

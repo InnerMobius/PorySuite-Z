@@ -5,7 +5,8 @@ verbatim-unless-edited). The earlier whole-project test in
 test_eventide_script_roundtrip.py compares whitespace-normalized command
 multisets through the parser/writer pair alone; this one drives the REAL
 editor — EventEditorTab._load_map → _on_save — over every map in the tree
-and requires scripts.inc, text.inc and map.json to come back byte-identical.
+and requires EVERY file of the project copy — the map's own and the shared
+ones — to come back byte-identical.
 
 The tree swept is the bundled test project at porysuite/pokefirered (skip
 when absent). Set EVENTIDE_SWEEP_ROOT to sweep a different compatible
@@ -28,7 +29,6 @@ from __future__ import annotations
 
 import difflib
 import os
-import shutil
 from pathlib import Path
 
 import pytest
@@ -51,15 +51,6 @@ requires_project = pytest.mark.skipif(
     reason='needs a project tree (porysuite/pokefirered or '
            'EVENTIDE_SWEEP_ROOT)')
 
-_FILES = ('scripts.inc', 'text.inc', 'map.json')
-
-# Everything the editor reads during load/save resolution: script and map
-# sources, constants headers, assembler macros. Graphics and binaries are
-# never read by the event editor and stay out of the mirror.
-_MIRROR = (('data', {'.inc', '.json', '.s', '.pory'}),
-           ('include', {'.h'}),
-           ('asm', {'.inc', '.s'}))
-
 
 @pytest.fixture(scope='module')
 def qapp():
@@ -73,17 +64,8 @@ def iso_root(tmp_path_factory):
     src = Path(_PROJECT)
     if not (src / 'data' / 'maps').is_dir():
         pytest.skip('no project tree to mirror')
-    dst = tmp_path_factory.mktemp('sweep_iso_project')
-    for sub, exts in _MIRROR:
-        base = src / sub
-        if not base.is_dir():
-            continue
-        for p in base.rglob('*'):
-            if p.is_file() and p.suffix.lower() in exts:
-                q = dst / p.relative_to(src)
-                q.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(p, q)
-    return dst
+    from _project_mirror import mirror_project
+    return mirror_project(src, tmp_path_factory.mktemp('sweep_iso_project'))
 
 
 class _StubMW:
@@ -114,6 +96,18 @@ def _first_diff(before: bytes, after: bytes, limit=6) -> str:
     return ' | '.join(out)
 
 
+def _stat_tree(root: Path) -> dict:
+    """``{path: (size, mtime_ns)}`` for every file in the mirror — cheap
+    enough to take after every map."""
+    out = {}
+    for dp, _dn, fn in os.walk(root):
+        for f in fn:
+            full = os.path.join(dp, f)
+            st = os.stat(full)
+            out[full] = (st.st_size, st.st_mtime_ns)
+    return out
+
+
 @requires_project
 def test_every_map_saves_byte_identically_untouched(qapp, iso_root,
                                                     monkeypatch):
@@ -137,25 +131,46 @@ def test_every_map_saves_byte_identically_untouched(qapp, iso_root,
     tab = eet.EventEditorTab(mw)
     tab._root_dir = iso_root
 
+    # The WHOLE mirror is checked after every map, not only the map's own
+    # three files: the 2026-11-25 damage was to SHARED files
+    # (data/scripts/*.inc, data/event_scripts.s), which a per-map check
+    # cannot see. Whatever a map changed is put back before the next map:
+    # one damaged shared file otherwise hides every later map that would
+    # have damaged it too (10 reported, 29 real — BUGS.md 2026-11-30).
+    pristine = {p: Path(p).read_bytes() for p in _stat_tree(iso_root)}
+    stats = _stat_tree(iso_root)
+
     broken: list[str] = []
     for dest in map_dirs:
-        before = {n: (dest / n).read_bytes()
-                  for n in _FILES if (dest / n).is_file()}
         try:
             tab._load_map(dest)
             tab._on_save()
         except Exception as e:  # a crash is a failure, not a skip
             broken.append(f'{dest.name}: load/save raised {e!r}')
-            continue
         # No tolerance of any kind: repairs of pre-existing damage are
         # opt-in (the Repair button), never a side effect of saving, so an
         # untouched save may not change one byte — damaged maps included.
-        for n, b in before.items():
-            after = (dest / n).read_bytes()
-            if after != b:
+        now = _stat_tree(iso_root)
+        for path in sorted(set(now) | set(stats)):
+            if now.get(path) == stats.get(path):
+                continue
+            rel = os.path.relpath(path, iso_root).replace(os.sep, '/')
+            old = pristine.get(path)
+            if old is None:
+                broken.append(f'{dest.name}: created {rel}')
+                os.remove(path)
+                continue
+            new = Path(path).read_bytes() if os.path.exists(path) else None
+            if new != old:
+                where = ('' if rel.startswith(f'data/maps/{dest.name}/')
+                         else 'ANOTHER FILE ')
                 broken.append(
-                    f'{dest.name}/{n}: changed on an untouched save — '
-                    f'{_first_diff(b, after)}')
+                    f'{dest.name}: {where}{rel} changed on an untouched '
+                    f'save — '
+                    + (_first_diff(old, new) if new is not None
+                       else 'DELETED'))
+                Path(path).write_bytes(old)
+        stats = _stat_tree(iso_root)
 
     assert not broken, (
         f'{len(broken)} file(s) changed when every map was opened and saved '

@@ -886,11 +886,9 @@ class PianoRollCanvas(QWidget):
         from core import diag_log
         if not diag_log.enabled():
             return
-        import os
         import time
-        log_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-            "piano_roll_debug.log")
+        from core.app_info import state_path
+        log_path = state_path("piano_roll_debug.log")
         diag_log.append(log_path, f"[{time.strftime('%H:%M:%S')}] {msg}")
 
     def mousePressEvent(self, event: QMouseEvent):

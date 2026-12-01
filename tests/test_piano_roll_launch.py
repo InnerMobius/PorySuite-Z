@@ -19,7 +19,6 @@ Two things are locked here:
 Nothing in the real project is written. (Importing ui.sound_editor_tab appends
 to porysuite/sound_editor.log; it no longer overwrites it.)
 """
-import hashlib
 import os
 import shutil
 import sys
@@ -119,8 +118,8 @@ class PianoRollLaunchTest(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
         # load_project keeps labels / the MIDI ledger in PorySuite's cache,
         # in a folder named after the project path: remove just that one.
-        slug = hashlib.sha1(os.path.abspath(cls.root).encode()).hexdigest()[:12]
-        shutil.rmtree(os.path.join(ROOT_DIR, "cache", slug), ignore_errors=True)
+        from core.app_info import get_cache_dir
+        shutil.rmtree(get_cache_dir(cls.root), ignore_errors=True)
 
     def _select(self, label):
         tree = self.tab._song_tree

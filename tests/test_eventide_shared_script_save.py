@@ -19,6 +19,13 @@ segment whose owning label is external. Untouched shared scripts must still be
 left completely alone -- that is the other half of this, guarded below, and the
 reason the baseline comparison exists at all (docs/BUGS.md, "EVENTide: saving a
 map rewrites shared scripts and deletes their comments").
+
+Since 2026-11-30 a shared script is written only for an event the user EDITED
+(the same "verbatim unless edited" rule the map's own file follows), so the
+tests below make their change through `_edit`, which marks the event the way
+any edit in the editor does. Changing a page behind the editor's back and
+calling the save is no longer an edit; `tests/test_eventide_shared_script_checks.py`
+covers why.
 """
 import json
 import os
@@ -127,6 +134,19 @@ def _find_page_with(t, head):
     return None, -1
 
 
+def _edit(t, page, idx, cmd):
+    """Change one command of `page` AS AN EDIT: the event is selected and
+    marked edited, exactly what the editor does on any change."""
+    for i, obj in enumerate(t._objects):
+        if any(p is page for p in obj.get('_pages', [])):
+            t._current_obj_idx = i
+            break
+    else:
+        raise AssertionError('page belongs to no event')
+    page['commands'][idx] = cmd
+    t._touch_current_labels()
+
+
 def test_shared_script_is_resolved_into_the_calling_page(tab):
     """The premise: Std_ChestOpen is NOT its own page, it is a marker inside one."""
     t, _ = tab
@@ -149,7 +169,7 @@ def test_editing_a_shared_script_writes_it_back(tab):
     # The parser keeps a trailing inline comment inside the argument, so this
     # is a prefix check rather than an equality one.
     assert page['commands'][idx][1].startswith('SE_LIFT_UP')
-    page['commands'][idx] = ('playse', 'SE_CLICK')
+    _edit(t, page, idx, ('playse', 'SE_CLICK'))
 
     t._save_external_scripts()
 
@@ -162,7 +182,7 @@ def test_edited_shared_script_keeps_its_comments_and_neighbours(tab):
     """Writing one label must not strip the file or disturb the other block."""
     t, root = tab
     page, idx = _find_page_with(t, 'playse')
-    page['commands'][idx] = ('playse', 'SE_CLICK')
+    _edit(t, page, idx, ('playse', 'SE_CLICK'))
 
     t._save_external_scripts()
 
@@ -194,7 +214,7 @@ def test_caller_page_does_not_absorb_the_shared_body(tab):
     """
     t, root = tab
     page, idx = _find_page_with(t, 'playse')
-    page['commands'][idx] = ('playse', 'SE_CLICK')
+    _edit(t, page, idx, ('playse', 'SE_CLICK'))
 
     t._save_external_scripts()
 

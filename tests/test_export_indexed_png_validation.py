@@ -33,6 +33,7 @@ If you touch `export_indexed_png` or `_rebuild_color_table`, keep this green.
 
 import os
 import sys
+import tempfile
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -83,8 +84,7 @@ def test_valid_16_colour_sprite_is_written():
     _app()
     u = _utils()
     im = _indexed(8, 8, 16, lambda x, y: (x + y) % 16)
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_valid16.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_valid16.png")
     try:
         assert u.export_indexed_png(im, PAL16, out) is True
         assert os.path.isfile(out)
@@ -103,8 +103,7 @@ def test_oversized_table_but_in_range_indices_is_written():
     _app()
     u = _utils()
     im = _indexed(8, 8, 256, lambda x, y: (x + y) % 16)
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_bigtable.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_bigtable.png")
     try:
         assert u.export_indexed_png(im, PAL16, out) is True
         assert os.path.isfile(out)
@@ -119,8 +118,7 @@ def test_256_colour_palette_with_high_indices_is_written():
     _app()
     u = _utils()
     im = _indexed(8, 8, 256, lambda x, y: (x * 8 + y) % 256)
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_pal256.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_pal256.png")
     try:
         assert u.export_indexed_png(im, PAL256, out) is True
         assert os.path.isfile(out)
@@ -133,8 +131,7 @@ def test_transparent_index_zero_is_preserved():
     _app()
     u = _utils()
     im = _indexed(4, 4, 16, lambda x, y: 0 if (x == 0) else 5)
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_alpha.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_alpha.png")
     try:
         assert u.export_indexed_png(im, PAL16, out, transparent_index=0) is True
         back = QImage(out)
@@ -153,8 +150,7 @@ def test_index_past_palette_is_REFUSED():
     _app()
     u = _utils()
     im = _indexed(8, 8, 256, lambda x, y: 16 if (x == 0 and y == 0) else 3)
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_oob.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_oob.png")
     assert not os.path.isfile(out)
     try:
         assert u.export_indexed_png(im, PAL16, out) is False
@@ -176,8 +172,7 @@ def test_quantised_rgb_image_is_REFUSED():
     conv = rgb.convertToFormat(QImage.Format.Format_Indexed8)
     assert conv.format() == QImage.Format.Format_Indexed8
     assert max(conv.pixelIndex(x, y) for y in range(8) for x in range(8)) > 15
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_quant.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_quant.png")
     try:
         assert u.export_indexed_png(conv, PAL16, out) is False
         assert not os.path.isfile(out)
@@ -190,8 +185,7 @@ def test_refusal_does_NOT_overwrite_an_existing_good_file():
     """Requirement: validation failure must never damage the artwork on disk."""
     _app()
     u = _utils()
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_keep.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_keep.png")
     good = _indexed(8, 8, 16, lambda x, y: (x + y) % 16)
     try:
         assert u.export_indexed_png(good, PAL16, out) is True
@@ -213,8 +207,7 @@ def test_non_indexed_input_still_refused():
     u = _utils()
     rgb = QImage(4, 4, QImage.Format.Format_ARGB32)
     rgb.fill(0xFF112233)
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_rgb.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_rgb.png")
     try:
         assert u.export_indexed_png(rgb, PAL16, out) is False
         assert not os.path.isfile(out)
@@ -226,8 +219,7 @@ def test_non_indexed_input_still_refused():
 def test_null_and_none_refused():
     _app()
     u = _utils()
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_null.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_null.png")
     assert u.export_indexed_png(None, PAL16, out) is False
     assert u.export_indexed_png(QImage(), PAL16, out) is False
     assert not os.path.isfile(out)
@@ -239,8 +231,7 @@ def test_refusal_reports_an_understandable_reason():
     _app()
     u = _utils()
     im = _indexed(8, 8, 256, lambda x, y: 16 if (x == 0 and y == 0) else 3)
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_reason.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_reason.png")
     try:
         assert u.export_indexed_png(im, PAL16, out) is False
         reason = u.last_export_error()
@@ -258,8 +249,7 @@ def test_success_clears_the_reason():
     _app()
     u = _utils()
     im = _indexed(8, 8, 16, lambda x, y: (x + y) % 16)
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_clear.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_clear.png")
     try:
         bad = _indexed(8, 8, 256, lambda x, y: 99)
         u.export_indexed_png(bad, PAL16, out)
@@ -277,8 +267,7 @@ def test_byte_equality_guard_still_skips_an_unchanged_write():
     _app()
     u = _utils()
     im = _indexed(8, 8, 16, lambda x, y: (x + y) % 16)
-    out = os.path.join(os.path.dirname(os.path.abspath(__file__)),
-                       "_tmp_bytes.png")
+    out = os.path.join(tempfile.gettempdir(), "_tmp_bytes.png")
     try:
         assert u.export_indexed_png(im, PAL16, out) is True
         mtime1 = os.path.getmtime(out)

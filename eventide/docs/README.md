@@ -68,9 +68,23 @@ on Route 22); the editor does the stacking.
   one and back.
 
 **Raw Pages.** A script the editor cannot rebuild exactly as the file has it opens as a Raw Page: the script
-text as written, plus an **Edit Raw Code** button. About 2% of stock FireRed's events load this way (braille
-signs, prize clerks, scripts shared across maps). Position, graphic and the other properties stay editable.
+text as written, plus an **Edit Raw Code** button. Under 1% of stock FireRed's events load this way (harbor
+sailors, prize clerks, a few guards). Position, graphic and the other properties stay editable.
 Removing a block in a raw edit asks first, and a block that something else still uses is kept.
+
+**Scripts that live in another file.** An event can run a script that another map's `scripts.inc` or a shared
+file defines: the bike signs outside the Cerulean bike shop, every Trainer Tower floor, a shop that reuses
+another shop's clerk.
+
+- Such a script is loaded and edited like any other, as a command list or, for the few the editor cannot
+  rebuild, as a Raw Page that names the file the script is in.
+- An edit is saved into the file that owns the script, so it changes every event that uses it. The first edit
+  lists the other maps that do.
+- A script in another file is written only when you edit an event that uses it. Looking at events and saving
+  never touches it. An edited script keeps its opening checks (a move tutor's "already taught" jump).
+- **Edit Raw Code** and **Copy as Script** show the script wherever it lives. The dialogue listed with it is
+  written back only where its wording was changed, into the file that owns that text.
+- A block that lives in another file is never deleted from here, even when a raw edit leaves it out.
 
 **A script that does not exist yet.** An event whose script no file defines (for example one placed from the
 map side) opens with one empty page and a banner naming the script. Add commands, or just Save, and the

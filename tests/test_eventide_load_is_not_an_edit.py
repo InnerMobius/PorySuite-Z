@@ -454,13 +454,24 @@ def test_there_is_an_eventide_log_file_handler():
         f'a user can read them. handlers: {paths}')
 
 
-def test_the_log_file_sits_beside_the_application_not_in_the_game():
+def test_the_log_file_sits_beside_the_application_not_in_the_game(
+        monkeypatch):
+    # In the running app the log sits beside the application. Under the test
+    # suite (tests/conftest.py sets PORYSUITE_STATE_DIR) it sits in a scratch
+    # folder, so a test run never appends to or rotates the real app's log.
     import os
     import eventide.ui.event_editor_tab as mod
+    from core.app_info import state_path
     assert os.path.basename(mod._log_path) == 'eventide.log'
-    parent = os.path.basename(os.path.dirname(mod._log_path))
-    assert parent == os.path.basename(_ROOT), (
-        f'the log must live beside the application, got {mod._log_path}')
+    assert os.path.normcase(mod._log_path) == os.path.normcase(
+        state_path('eventide.log'))
+    assert os.path.normcase(os.path.dirname(mod._log_path)) != (
+        os.path.normcase(str(_ROOT))), (
+        'under the test suite the log must NOT be the real app log')
+    monkeypatch.delenv('PORYSUITE_STATE_DIR', raising=False)
+    real = state_path('eventide.log')
+    assert os.path.normcase(os.path.dirname(real)) == os.path.normcase(
+        str(_ROOT)), f'the app log must live beside the application: {real}'
     assert 'pokefirered' not in mod._log_path, (
         'nothing of ours belongs in the game tree')
 

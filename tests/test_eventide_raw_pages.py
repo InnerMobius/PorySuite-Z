@@ -2,9 +2,10 @@
 
 docs/EVENTIDE_PAGES_REDESIGN_PLAN.md Phase 3. Detection is empirical: an
 event whose normally-built pages would save differently from the file
-becomes a Raw Page (in vanilla FireRed that is 61 of 2572 events — harbor
-sailors, prize clerks, braille signs, Trainer Tower's cross-floor shared
-scripts). A Raw Page shows the ON-DISK script text with a plain-English
+becomes a Raw Page (in vanilla FireRed that was 61 of 2572 events when this
+was written and is 18 since 2026-11-30, when scripts another map owns
+started loading as ordinary events instead of as empty Raw Pages — harbor
+sailors, prize clerks, a few guards). A Raw Page shows the ON-DISK script text with a plain-English
 explanation; the only edit path is the validating Raw Code editor, whose
 accepted text is spliced into scripts.inc byte-for-byte as typed.
 
@@ -466,26 +467,25 @@ def test_the_scan_is_cached_per_label_set(qapp, tmp_path, monkeypatch):
 _VANILLA_ISO: dict = {}
 
 
-def _vanilla_iso_root(tmp_path_factory=None):
-    import tempfile
-    from pathlib import Path
-    if 'root' in _VANILLA_ISO:
-        return _VANILLA_ISO['root']
-    src = Path(_VANILLA)
-    dst = Path(tempfile.mkdtemp(prefix='eventide_vanilla_iso_'))
-    for sub, exts in (('data', {'.inc', '.json', '.s', '.pory'}),
-                      ('include', {'.h'}),
-                      ('asm', {'.inc', '.s'})):
-        base = src / sub
-        if not base.is_dir():
-            continue
-        for p in base.rglob('*'):
-            if p.is_file() and p.suffix.lower() in exts:
-                q = dst / p.relative_to(src)
-                q.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(p, q)
-    _VANILLA_ISO['root'] = dst
-    return dst
+@pytest.fixture(scope='module', autouse=True)
+def _vanilla_iso_factory(tmp_path_factory):
+    """Hand the mirror builder pytest's own temp factory: its folders are
+    pruned by pytest after a few runs. A bare tempfile.mkdtemp here leaked a
+    full reference copy into the temp folder on every run (25 of them,
+    206 MB, found 2026-11-30)."""
+    _VANILLA_ISO.clear()
+    _VANILLA_ISO['factory'] = tmp_path_factory
+    yield
+    _VANILLA_ISO.clear()
+
+
+def _vanilla_iso_root():
+    """The module's private mirror of the reference, built on first use."""
+    if 'root' not in _VANILLA_ISO:
+        from _project_mirror import mirror_project
+        _VANILLA_ISO['root'] = mirror_project(
+            _VANILLA, _VANILLA_ISO['factory'].mktemp('vanilla_iso'))
+    return _VANILLA_ISO['root']
 
 
 def _load_vanilla(qapp, tmp_path, monkeypatch, map_name):
@@ -525,7 +525,7 @@ def _load_vanilla(qapp, tmp_path, monkeypatch, map_name):
 
 @requires_vanilla
 def test_vanilla_harbor_sailor_is_a_raw_page(qapp, tmp_path, monkeypatch):
-    """One of the 61 vanilla events the pipeline can't round-trip."""
+    """One of the vanilla events the pipeline can't round-trip."""
     tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, 'OneIsland_Harbor')
     obj = next((o for o in tab._objects
                 if o.get('script') == 'OneIsland_Harbor_EventScript_Sailor'),
@@ -559,7 +559,15 @@ def test_vanilla_trainer_tower_sharing_is_identified(qapp, tmp_path,
 def test_vanilla_raw_events_survive_selection_and_save(qapp, tmp_path,
                                                        monkeypatch):
     """Select every raw event on real fragile maps, then save: zero bytes
-    change. Looking at what the editor can't rebuild never rewrites it."""
+    change. Looking at what the editor can't rebuild never rewrites it.
+
+    Since 2026-11-30 two of these maps (Dotted Hole B1F, Trainer Tower 2F)
+    have no Raw Pages any more: their events run scripts ANOTHER MAP owns,
+    which used to open as Raw Pages with an EMPTY box and now load as
+    ordinary events. They stay in this test on purpose — an event whose
+    script lives in someone else's file is exactly the ground where a save
+    must not write — so the events selected here are the raw ones AND the
+    ones whose script another file owns."""
     iso = _vanilla_iso_root()
     # The whole shared surface a save's write-back can reach: shared
     # script files, the common script blob, and every other map's own
@@ -575,6 +583,9 @@ def test_vanilla_raw_events_survive_selection_and_save(qapp, tmp_path,
             out[str(es)] = es.read_bytes()
         for f in (iso / 'data' / 'maps').glob('*/text.inc'):
             out[str(f)] = f.read_bytes()
+        # Borrowed scripts are written back to the map that owns them.
+        for f in (iso / 'data' / 'maps').glob('*/scripts.inc'):
+            out[str(f)] = f.read_bytes()
         return out
 
     shared_before = _shared_state()
@@ -586,12 +597,14 @@ def test_vanilla_raw_events_survive_selection_and_save(qapp, tmp_path,
                   if (d / n).is_file()}
         raw_seen = 0
         for i, o in enumerate(tab._objects):
-            if o.get('_raw_mode'):
+            if (o.get('_raw_mode')
+                    or o.get('script') in tab._external_script_labels):
                 tab.obj_combo.setCurrentIndex(i)
                 tab._display_object(i)
                 tab._loading = False
                 raw_seen += 1
-        assert raw_seen, f'{map_name} should have raw events'
+        assert raw_seen, (
+            f'{map_name} should have raw or borrowed-script events')
         tab._on_save()
         for n, b in before.items():
             assert (d / n).read_bytes() == b, (

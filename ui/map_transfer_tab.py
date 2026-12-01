@@ -42,8 +42,8 @@ from ui.custom_widgets.scroll_guard import install_scroll_guard
 _log = logging.getLogger("MapTransfer")
 _log.setLevel(logging.DEBUG)
 try:
-    _lp = os.path.join(os.path.dirname(os.path.dirname(__file__)),
-                       "map_transfer.log")
+    from core.app_info import state_path
+    _lp = state_path("map_transfer.log")
     _fh = logging.FileHandler(_lp, mode="w", encoding="utf-8")
     _fh.setFormatter(logging.Formatter("%(asctime)s  %(message)s",
                                        datefmt="%H:%M:%S"))

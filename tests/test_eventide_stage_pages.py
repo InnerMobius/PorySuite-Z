@@ -414,7 +414,10 @@ def test_boulder_pads_show_their_nature_and_refuse_stages(qapp, tmp_path,
 
 # ── 9/10/12/13: vanilla staged triggers (real maps, disposable copies) ───
 
-def _load_vanilla(qapp, tmp_path, monkeypatch, map_name):
+def _load_vanilla(qapp, tmp_path, monkeypatch, root, map_name):
+    """Load *map_name* from a copy, with the editor ROOTED at *root* — a
+    private copy of the reference (the `vanilla_mirror` fixture). Rooting
+    it at the reference itself let a save write there (2026-11-25 shape)."""
     for name in ('information', 'warning', 'critical'):
         monkeypatch.setattr(eet.QMessageBox, name,
                             staticmethod(lambda *a, **k: None), raising=False)
@@ -439,19 +442,19 @@ def _load_vanilla(qapp, tmp_path, monkeypatch, map_name):
     from pathlib import Path
     from eventide.backend.macro_params import clear_cache
     clear_cache()
-    src = Path(_VANILLA) / 'data' / 'maps' / map_name
+    src = Path(root) / 'data' / 'maps' / map_name
     dest = tmp_path / map_name
     shutil.copytree(src, dest)
     t = eet.EventEditorTab(_StubMW())
-    t._root_dir = Path(_VANILLA)
+    t._root_dir = Path(root)
     t._load_map(dest)
     return t, dest
 
 
 @requires_vanilla
 def test_oaks_lab_exit_row_loads_as_three_staged_events(qapp, tmp_path,
-                                                        monkeypatch):
-    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch,
+                                                        monkeypatch, vanilla_mirror):
+    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, vanilla_mirror,
                            'PalletTown_ProfessorOaksLab')
     groups = [o for o in tab._objects if o.get('_stage_rows')]
     assert len(groups) == 3, 'one staged event per door tile'
@@ -464,10 +467,10 @@ def test_oaks_lab_exit_row_loads_as_three_staged_events(qapp, tmp_path,
 
 @requires_vanilla
 def test_oaks_lab_shared_dont_leave_script_locks_the_selector(
-        qapp, tmp_path, monkeypatch):
+        qapp, tmp_path, monkeypatch, vanilla_mirror):
     """The value-2 script is ONE script shared by all three door tiles —
     the selector must refuse to rewrite its tail from one tile."""
-    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch,
+    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, vanilla_mirror,
                            'PalletTown_ProfessorOaksLab')
     obj = next(o for o in tab._objects if o.get('_stage_rows'))
     i = tab._objects.index(obj)
@@ -486,11 +489,11 @@ def test_oaks_lab_shared_dont_leave_script_locks_the_selector(
 
 @requires_vanilla
 def test_vanilla_staged_maps_survive_browsing_untouched(qapp, tmp_path,
-                                                        monkeypatch):
+                                                        monkeypatch, vanilla_mirror):
     """Open, browse every page of every staged event, save: byte-identical.
     Looking at vanilla's staging must never convert or rewrite it."""
     for map_name in ('PalletTown_ProfessorOaksLab', 'Route22'):
-        tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, map_name)
+        tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, vanilla_mirror, map_name)
         before = {n: (d / n).read_bytes()
                   for n in ('scripts.inc', 'text.inc', 'map.json')
                   if (d / n).is_file()}
@@ -509,8 +512,8 @@ def test_vanilla_staged_maps_survive_browsing_untouched(qapp, tmp_path,
 
 
 @requires_vanilla
-def test_route22_stacks_group_per_tile_only(qapp, tmp_path, monkeypatch):
-    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, 'Route22')
+def test_route22_stacks_group_per_tile_only(qapp, tmp_path, monkeypatch, vanilla_mirror):
+    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, vanilla_mirror, 'Route22')
     groups = [o for o in tab._objects if o.get('_stage_rows')]
     assert groups, 'Route 22\'s per-tile stacks must group'
     for g in groups:

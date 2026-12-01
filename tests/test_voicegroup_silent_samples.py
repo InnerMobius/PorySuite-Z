@@ -16,7 +16,6 @@ The real ``SoundEditorTab`` on a throwaway copy of the game's sound folder:
 """
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
 import sys
@@ -72,8 +71,8 @@ def editor(qapp, tmp_path_factory):
         sys.modules['sounddevice'] = real_sd
     else:
         sys.modules.pop('sounddevice', None)
-    slug = hashlib.sha1(os.path.abspath(root).encode()).hexdigest()[:12]
-    shutil.rmtree(os.path.join(ROOT_DIR, 'cache', slug), ignore_errors=True)
+    from core.app_info import get_cache_dir
+    shutil.rmtree(get_cache_dir(root), ignore_errors=True)
 
 
 def _env(inst):

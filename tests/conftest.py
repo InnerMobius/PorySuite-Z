@@ -146,3 +146,228 @@ def pytest_runtest_protocol(item, nextitem):
         yield
     finally:
         _restore(saved)
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# The write boundary — tests cannot write outside their sandbox.
+# ═══════════════════════════════════════════════════════════════════════════
+#
+# Read tests/_write_guard.py for the why (a "copied each map to a temp dir"
+# test rewrote the maintainer's LIVE game through the editor's shared-file
+# write-back) and for what each layer can and cannot see.
+#
+# Installed at import, before pytest collects anything: a test file that
+# writes while it is being IMPORTED is refused too.
+
+import os as _os
+
+try:
+    import _write_guard
+except ImportError:                       # run from an unusual rootdir
+    sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+    import _write_guard
+
+_write_guard.install()
+
+# Every file the APP writes for itself — module logs (eventide.log,
+# sound_editor.log, ...), the per-project cache, settings.ini, the project
+# list — goes to a throwaway folder for the whole run (core/app_info.py
+# `state_path`). Set before any test module imports the app: several logs
+# are opened at import time, two of them in overwrite mode, and used to
+# append to — or wipe — the log of the app the user had open. Forced, not
+# defaulted: a test run must never use the real app's state.
+import tempfile as _tempfile
+
+# ONE temp folder per run holds everything the tests make with `tempfile`
+# (mkdtemp, NamedTemporaryFile, ...) and is removed when the run ends. Tests
+# that cleaned up after themselves with rmtree(ignore_errors=True) were
+# silently leaving folders behind (a child process still holding one, git's
+# read-only object files): 2000+ porysuite_sync_ folders, 25 full reference
+# copies, ~560 MB, found 2026-11-30. The write guard's allowed root is the
+# SYSTEM temp folder, captured before this line, so this changes nothing
+# about what is allowed.
+_RUN_TMP = _tempfile.mkdtemp(prefix='porysuite-tests-')
+_tempfile.tempdir = _RUN_TMP
+_STATE_DIR = _tempfile.mkdtemp(prefix='app-state-')
+_os.environ['PORYSUITE_STATE_DIR'] = _STATE_DIR
+
+#: Protected-tree differences found at a test-file boundary:
+#: (test file, [differences]).
+_TREE_CHANGES: list = []
+_tree_state: dict = {}
+
+
+#: The before-and-after file-integrity check (layer 3, tests/_write_guard.py):
+#: sha256 of every file in the live game, the reference and the app folder,
+#: taken when the run starts and again when it ends. ALWAYS ON, on purpose —
+#: it is the check that answers "did this run touch anything nobody told it
+#: to?", which is how the 2026-11 damage to the game went unnoticed.
+_INTEGRITY: dict = {}
+
+
+def pytest_sessionstart(session):
+    _tree_state['snap'] = _write_guard.snapshot_protected()
+    _tree_state['seen'] = 0
+    _INTEGRITY['before'] = _write_guard.snapshot_protected(content=True)
+
+
+def _format_violations(items) -> str:
+    lines = []
+    for kind, path, api, stack in items:
+        lines.append(f'  {api} -> {path}\n      ({kind})')
+        tail = [l for l in stack.strip().splitlines() if l.strip()][-6:]
+        lines.extend('      ' + l for l in tail)
+    return '\n'.join(lines)
+
+
+@pytest.fixture(autouse=True)
+def _write_boundary():
+    """Every test: fail it if it tried to write outside the sandbox, even
+    when the code under test swallowed the refusal."""
+    _write_guard.install_qt()
+    mark = len(_write_guard.VIOLATIONS)
+    yield
+    new = _write_guard.VIOLATIONS[mark:]
+    if new and _write_guard.MODE != 'report':
+        pytest.fail(
+            f'{len(new)} write(s) outside the test sandbox were refused:\n'
+            + _format_violations(new), pytrace=False)
+
+
+def pytest_runtest_teardown(item, nextitem):
+    """At each test-FILE boundary, re-scan the protected project trees.
+
+    This is the layer that sees what the Python wrappers cannot: Qt's C++
+    writers, child processes, C extensions. It detects; it cannot prevent.
+    """
+    this = item.getparent(pytest.Module)
+    nxt = nextitem.getparent(pytest.Module) if nextitem is not None else None
+    if nxt is not None and this is not None and nxt.nodeid == this.nodeid:
+        return
+    before = _tree_state.get('snap')
+    if before is None:
+        return
+    after = _write_guard.snapshot_protected()
+    changes = _write_guard.diff_snapshots(before, after)
+    _tree_state['snap'] = after
+    if changes:
+        where = this.nodeid if this is not None else item.nodeid
+        _TREE_CHANGES.append((where, changes))
+        if _write_guard.MODE != 'report':
+            pytest.fail(
+                f'PROTECTED FILES CHANGED while {where} ran (by one of its '
+                f'tests, or by something else running at the same time):\n  '
+                + '\n  '.join(changes[:40]), pytrace=False)
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """Violations outside any single test (import time, shared fixtures)
+    still fail the run."""
+    import logging as _logging
+    import shutil as _shutil
+    # The app's module logs still hold their files open, and Windows will not
+    # delete an open file: close every handler writing into the state folder
+    # first, so each run leaves nothing behind in the temp folder.
+    _prefix = _os.path.normcase(_os.path.abspath(_STATE_DIR))
+    for _lg in [_logging.getLogger()] + [
+            l for l in _logging.Logger.manager.loggerDict.values()
+            if isinstance(l, _logging.Logger)]:
+        for _h in list(_lg.handlers):
+            _f = getattr(_h, 'baseFilename', None)
+            if _f and _os.path.normcase(_f).startswith(_prefix):
+                _lg.removeHandler(_h)
+                _h.close()
+
+    def _force(func, path, _exc):
+        # git marks its object files read-only; Windows refuses to delete
+        # those until the bit is cleared.
+        try:
+            _os.chmod(path, 0o700)
+            func(path)
+        except OSError:
+            pass
+    _shutil.rmtree(_RUN_TMP, onexc=_force)
+
+    before = _INTEGRITY.get('before')
+    if before is not None:
+        after = _write_guard.snapshot_protected(content=True)
+        _INTEGRITY['changes'] = _write_guard.diff_snapshots(before, after)
+        _INTEGRITY['counts'] = {label: len(files)
+                                for label, files in after.items()}
+        # Fails the run in EVERY mode, census included: a changed protected
+        # file is the outcome this whole guard exists to rule out.
+        if _INTEGRITY['changes'] and session.exitstatus == 0:
+            session.exitstatus = 1
+
+    log = _os.environ.get('PORYSUITE_WRITE_GUARD_LOG')
+    if log:
+        import json as _json
+        with open(log, 'w', encoding='utf-8') as fh:
+            _json.dump({'violations': _write_guard.VIOLATIONS,
+                        'tree_changes': _TREE_CHANGES,
+                        'integrity_changes': _INTEGRITY.get('changes', []),
+                        'integrity_counts': _INTEGRITY.get('counts', {})},
+                       fh, indent=1)
+    if _write_guard.MODE == 'report':
+        return
+    if (_write_guard.VIOLATIONS or _TREE_CHANGES) and session.exitstatus == 0:
+        session.exitstatus = 1
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    tr = terminalreporter
+    v = _write_guard.VIOLATIONS
+    if v:
+        tr.section('WRITES OUTSIDE THE TEST SANDBOX', sep='!', red=True,
+                   bold=True)
+        tr.write_line(
+            f'{len(v)} attempt(s). Mode: {_write_guard.MODE} '
+            f'({"refused" if _write_guard.MODE != "report" else "RECORDED ONLY, NOT REFUSED"}).')
+        seen: dict = {}
+        for kind, path, api, _stack in v:
+            seen.setdefault((kind, path), []).append(api)
+        for (kind, path), apis in sorted(seen.items()):
+            tr.write_line(f'  {path}  [{kind}]  x{len(apis)}  via {apis[0]}')
+    if _TREE_CHANGES:
+        tr.section('PROTECTED PROJECT FILES CHANGED DURING THE RUN', sep='!',
+                   red=True, bold=True)
+        for where, changes in _TREE_CHANGES:
+            tr.write_line(f'  during {where}:')
+            for c in changes[:40]:
+                tr.write_line(f'      {c}')
+
+    # Printed on EVERY run, pass or fail, so its absence is noticeable.
+    changes = _INTEGRITY.get('changes')
+    counts = _INTEGRITY.get('counts', {})
+    if changes is None:
+        return
+    total = sum(counts.values())
+    if changes:
+        tr.section('FILE INTEGRITY: FILES CHANGED BY THIS RUN', sep='!',
+                   red=True, bold=True)
+        tr.write_line(
+            f'{len(changes)} file(s) differ between the start and the end of '
+            f'the run (sha256 of every byte). Something this run started — or '
+            f'something running at the same time (the app, a build, another '
+            f'session) — changed them:')
+        for c in changes[:200]:
+            tr.write_line(f'  {c}')
+        if len(changes) > 200:
+            tr.write_line(f'  ... and {len(changes) - 200} more')
+    else:
+        tr.write_line(
+            f'FILE INTEGRITY: {total} files hashed before and after the run '
+            f'(' + ', '.join(f'{label} {n}' for label, n in counts.items())
+            + ') - none changed.', green=True, bold=True)
+
+
+@pytest.fixture(scope='module')
+def vanilla_mirror(tmp_path_factory):
+    """A private, writable copy of the read-only reference's script surface
+    (tests/_project_mirror.py). One per test module. An editor under test
+    is rooted HERE, never at the reference itself."""
+    import _project_mirror as pm
+    if not pm.has_vanilla():
+        pytest.skip('needs the vanilla FireRed reference tree')
+    return pm.mirror_project(pm.VANILLA,
+                             tmp_path_factory.mktemp('vanilla_mirror'))

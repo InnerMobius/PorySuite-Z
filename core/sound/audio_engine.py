@@ -889,8 +889,9 @@ def render_instrument(
     if _depth == 0:
         render_instrument._log_count = getattr(render_instrument, '_log_count', 0) + 1
         if render_instrument._log_count <= 20:
-            import os, time as _t
-            _dbg = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), 'sound_debug.log')
+            import time as _t
+            from core.app_info import state_path
+            _dbg = state_path('sound_debug.log')
             with open(_dbg, 'a', encoding='utf-8', newline='\n') as _f:
                 _f.write(f"[{_t.strftime('%H:%M:%S')}] render_instrument: note={midi_note} vel={velocity} "
                          f"dur={duration_samples} type={instrument.voice_type} "
