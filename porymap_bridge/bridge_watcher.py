@@ -125,6 +125,14 @@ class BridgeWatcher(QObject):
             return
         self._last_timestamp = ts
 
+        # eventide.log: every Porymap message PorySuite acted on (jumps that
+        # land on the wrong event are diagnosed from these lines).
+        try:
+            import logging
+            logging.getLogger("EVENTide.EventEditor.Bridge").debug(
+                "PORYMAP SAYS %s", raw[:300])
+        except Exception:
+            pass
         self._dispatch(data.get("type", ""), data)
 
     def _dispatch(self, msg_type: str, data: dict):

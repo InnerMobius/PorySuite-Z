@@ -632,15 +632,19 @@ def rename_symbol(root, old: str, new: str, backup_root=None) -> tuple:
 
     changed: list = []
     for path in targets:
+        # Bytes in, bytes out: errors='ignore' silently DROPPED any byte that
+        # was not UTF-8 from every file it touched, and newline translation
+        # turned CRLF files into LF. surrogateescape carries such bytes
+        # through untouched, and no newline translation happens either way.
         try:
-            text = path.read_text(encoding='utf-8', errors='ignore')
+            text = path.read_bytes().decode('utf-8', 'surrogateescape')
         except OSError:
             continue
         new_text = pat.sub(new, text)
         if new_text == text:
             continue
         try:
-            path.write_text(new_text, encoding='utf-8', newline='\n')
+            path.write_bytes(new_text.encode('utf-8', 'surrogateescape'))
         except OSError:
             continue
         try:

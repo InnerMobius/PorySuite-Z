@@ -67,12 +67,15 @@ FLDEFF_FUNCTIONS = (
 # ── File IO ────────────────────────────────────────────────────────────
 
 def _read(path: str) -> str:
-    with open(path, encoding="utf-8", errors="replace") as f:
+    # surrogateescape: a byte that is not UTF-8 survives the round trip
+    # instead of being written back as a replacement character.
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
         return f.read()
 
 
 def _write(path: str, content: str) -> None:
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
+    with open(path, "w", encoding="utf-8", errors="surrogateescape",
+              newline="\n") as f:
         f.write(content)
 
 
@@ -138,20 +141,26 @@ def _add_tag_define(eom_text: str) -> Tuple[str, bool]:
     )
     if not anchor:
         return eom_text, False
-    new_line = f"#define {TAG_CONST:<44s} 0x{TAG_VALUE:04X}\n"
     return (
-        eom_text[:anchor.end()] + new_line + eom_text[anchor.end():],
+        eom_text[:anchor.end()] + _TAG_DEFINE_LINE + eom_text[anchor.end():],
         True,
     )
 
 
-def _remove_tag_define(eom_text: str) -> Tuple[str, bool]:
-    pat = re.compile(
-        r"^#define\s+" + re.escape(TAG_CONST) + r"\s+0x[0-9A-Fa-f]+\n",
-        flags=re.MULTILINE,
-    )
-    new_text, n = pat.subn("", eom_text, count=1)
+# The exact line apply() writes. remove() takes out only this exact line, so a
+# define the project wrote itself (apply reported it "already present") stays.
+_TAG_DEFINE_LINE = f"#define {TAG_CONST:<44s} 0x{TAG_VALUE:04X}\n"
+
+
+def _remove_exact_line(text: str, line: str) -> Tuple[str, bool]:
+    """Remove one whole line that is exactly *line* (which ends in a newline)."""
+    pat = re.compile(r"^" + re.escape(line), flags=re.MULTILINE)
+    new_text, n = pat.subn("", text, count=1)
     return new_text, n > 0
+
+
+def _remove_tag_define(eom_text: str) -> Tuple[str, bool]:
+    return _remove_exact_line(eom_text, _TAG_DEFINE_LINE)
 
 
 # ── sObjectEventSpritePalettes entry ──────────────────────────────────
@@ -178,22 +187,20 @@ def _add_palette_entry(eom_text: str) -> Tuple[str, bool]:
     sentinel = sentinel_pat.search(eom_text, pos=array_match.end())
     if not sentinel:
         return eom_text, False
-    pad = " " * max(1, 32 - len(DATA_SYMBOL))
-    new_line = f"    {{{DATA_SYMBOL},{pad}{TAG_CONST}}},\n"
     return (
-        eom_text[:sentinel.start()] + "\n" + new_line + eom_text[sentinel.start() + 1:],
+        eom_text[:sentinel.start()] + "\n" + _PALETTE_ENTRY_LINE
+        + eom_text[sentinel.start() + 1:],
         True,
     )
 
 
+# The exact sObjectEventSpritePalettes line apply() writes (removed only as is).
+_PALETTE_ENTRY_LINE = (f"    {{{DATA_SYMBOL},{' ' * max(1, 32 - len(DATA_SYMBOL))}"
+                       f"{TAG_CONST}}},\n")
+
+
 def _remove_palette_entry(eom_text: str) -> Tuple[str, bool]:
-    pat = re.compile(
-        r"^\s*\{" + re.escape(DATA_SYMBOL) + r"\s*,\s*"
-        + re.escape(TAG_CONST) + r"\}\s*,\s*\n",
-        flags=re.MULTILINE,
-    )
-    new_text, n = pat.subn("", eom_text, count=1)
-    return new_text, n > 0
+    return _remove_exact_line(eom_text, _PALETTE_ENTRY_LINE)
 
 
 # ── INCBIN declaration in object_event_graphics.h ─────────────────────
@@ -211,22 +218,20 @@ def _add_incbin(gfx_text: str) -> Tuple[str, bool]:
     if not last_pal:
         return gfx_text, False
     insert_pos = last_pal[-1].end()
-    new_line = (
-        f'\nconst u16 {DATA_SYMBOL}[] = INCBIN_U16("{GBAPAL_REL}");'
-    )
     return (
-        gfx_text[:insert_pos] + new_line + gfx_text[insert_pos:],
+        gfx_text[:insert_pos] + _INCBIN_TEXT + gfx_text[insert_pos:],
         True,
     )
 
 
+# The exact INCBIN text apply() writes (removed only in this exact form).
+_INCBIN_TEXT = f'\nconst u16 {DATA_SYMBOL}[] = INCBIN_U16("{GBAPAL_REL}");'
+
+
 def _remove_incbin(gfx_text: str) -> Tuple[str, bool]:
-    pat = re.compile(
-        r"\nconst\s+u16\s+" + re.escape(DATA_SYMBOL)
-        + r"\[\]\s*=\s*INCBIN_U\d+\([^)]+\);",
-    )
-    new_text, n = pat.subn("", gfx_text, count=1)
-    return new_text, n > 0
+    if _INCBIN_TEXT not in gfx_text:
+        return gfx_text, False
+    return gfx_text.replace(_INCBIN_TEXT, "", 1), True
 
 
 # ── trainer_see.c: sprite template paletteTag + load calls ────────────
@@ -471,11 +476,20 @@ def _patch_extern_decl(ts_text: str) -> Tuple[str, bool]:
     )
 
 
+# An earlier patcher revision inserted only the extern line (no #define, no
+# comment header), possibly several times, at the same anchor the block uses.
+# Only copies sitting right at that anchor are recognised as ours.
+_OLD_EXTERN_AT_ANCHOR_RE = re.compile(
+    r"^(?:extern void LoadObjectEventPalette\(u16 paletteTag\);\n)+"
+    r"(?=static\s+bool8\s+TrainerSeeFunc_)",
+    re.MULTILINE,
+)
+
+
 def _unpatch_extern_decl(ts_text: str) -> Tuple[str, bool]:
-    """Remove the extern block we inserted.  Also self-heals stale state
-    from earlier patcher versions: an older revision inserted only the
-    extern line (no #define, no comment header).  Strip that too if
-    present, AND deduplicate any double-inserted extern lines.
+    """Remove the extern block we inserted, plus any old-format extern
+    lines an earlier revision left at the same anchor. An identical extern
+    the project declared anywhere else is its own and stays.
     """
     changed = False
     new_text = ts_text
@@ -483,16 +497,8 @@ def _unpatch_extern_decl(ts_text: str) -> Tuple[str, bool]:
         new_text = new_text.replace(_EXTERN_BLOCK, "", 1)
         changed = True
 
-    # Old-format standalone extern (from pre-fix patcher runs)
-    old_extern = "extern void LoadObjectEventPalette(u16 paletteTag);\n"
-    # Don't touch if vanilla pokefirered already exported this somehow —
-    # only strip the ones we added.  Vanilla pokefirered does NOT have
-    # this declaration in trainer_see.c, so any occurrence is ours.
-    while old_extern in new_text:
-        new_text = new_text.replace(old_extern, "", 1)
-        changed = True
-
-    return new_text, changed
+    new_text, n = _OLD_EXTERN_AT_ANCHOR_RE.subn("", new_text, count=1)
+    return new_text, changed or n > 0
 
 
 # ── Public apply / remove ─────────────────────────────────────────────
@@ -583,7 +589,7 @@ def apply(project_root: str) -> Tuple[bool, List[str], List[str]]:
     ts, did = _patch_extern_decl(ts)
     if did:
         applied.append("trainer_see.c: extern LoadObjectEventPalette added")
-    elif _EXTERN_LINE in ts:
+    elif _EXTERN_BLOCK in ts:
         applied.append("trainer_see.c: extern LoadObjectEventPalette already present")
     else:
         failed.append("Could not add extern LoadObjectEventPalette in trainer_see.c")

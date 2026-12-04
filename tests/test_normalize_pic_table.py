@@ -4,8 +4,14 @@ Guards the kakrito / OLD_MAN_2 bug: a vanilla "standing" NPC whose frame table
 only references a few face frames and REPEATS them (plus a stray foreign frame)
 gets reused as a many-frame walker. The frame SIZE is unchanged, so the
 import-time size-change path never rebuilds the table — the NPC then moves
-WITHOUT animating. normalize_pic_table must rewrite the table to sequential
-frames 0..N-1 of the sprite's OWN symbol, N = the sheet's real frame count.
+WITHOUT animating.
+
+Round 2 (preserve audit): that table is hand-arranged project data. This test
+used to assert normalize_pic_table rewrote it unasked; the same unasked
+rewrite wiped Jigglypuff's repeating table and every borrowed frame. Now it is
+KEPT by default, and the Import Manually flow asks the user and passes
+rebuild=True when they choose one slot per picture, which rebuilds it as
+sequential frames 0..N-1 of the sprite's OWN symbol (the walker fix).
 
 Run: python tests/test_normalize_pic_table.py
 """
@@ -92,10 +98,19 @@ def main():
            "    overworld_frame(gObjectEventPic_OldWoman, 2, 4, 0),\n"
            "};\n")
 
+    pt = os.path.join(obj, "object_event_pic_tables.h")
+    before = open(pt, encoding="utf-8").read()
+
+    # Not asked to rebuild: the hand-arranged table is kept byte for byte.
     ok, applied, errors = osc.normalize_pic_table(root, "OldMan2")
     assert ok, f"normalize failed: {errors}"
+    assert open(pt, encoding="utf-8").read() == before, "custom table rewritten"
 
-    result = open(os.path.join(obj, "object_event_pic_tables.h")).read()
+    # The user chose "one slot per picture" in the import.
+    ok, applied, errors = osc.normalize_pic_table(root, "OldMan2", rebuild=True)
+    assert ok, f"rebuild failed: {errors}"
+
+    result = open(pt, encoding="utf-8").read()
     # Every slot must be sequential 0..9 of the OWN symbol; no foreign frame.
     for i in range(10):
         assert f"overworld_frame(gObjectEventPic_OldMan2, 2, 4, {i})" in result, \
@@ -105,10 +120,12 @@ def main():
 
     # Idempotent second run.
     ok2, applied2, _ = osc.normalize_pic_table(root, "OldMan2")
-    assert ok2 and "already normalized" in " ".join(applied2), \
+    assert ok2 and "already matches" in " ".join(applied2), \
         f"not idempotent: {applied2}"
+    assert open(pt, encoding="utf-8").read() == result
 
-    print("PASS: normalize_pic_table rebuilds broken table to 0..9, idempotent")
+    print("PASS: normalize_pic_table keeps a custom table unless asked; "
+          "rebuild gives 0..9; idempotent")
 
 
 if __name__ == "__main__":

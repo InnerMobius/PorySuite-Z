@@ -23,7 +23,12 @@ def is_text_file(path: str) -> bool:
 
 def replace_in_file(path: str, replacements: List[Tuple[str, str]],
                     whole_word: bool = False):
-    with open(path, 'r', encoding='utf-8', errors='ignore') as f:
+    # Bytes that are not UTF-8 and the file's own line endings survive: the
+    # read keeps both (`surrogateescape`, `newline=''`) and the write puts
+    # them back unchanged. It used to drop such bytes (`errors='ignore'`) and
+    # turn every CRLF file it touched into LF.
+    with open(path, 'r', encoding='utf-8', errors='surrogateescape',
+              newline='') as f:
         text = f.read()
     original = text
     for old, new in replacements:
@@ -33,7 +38,8 @@ def replace_in_file(path: str, replacements: List[Tuple[str, str]],
         else:
             text = text.replace(old, new)
     if text != original:
-        with open(path, 'w', encoding='utf-8', newline='\n') as f:
+        with open(path, 'w', encoding='utf-8', errors='surrogateescape',
+                  newline='') as f:
             f.write(text)
 
 

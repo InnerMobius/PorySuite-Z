@@ -86,6 +86,53 @@ def is_porymap_patched() -> bool:
     return os.path.isfile(marker)
 
 
+def porymap_features() -> set:
+    """Bridge abilities of the installed Porymap, from its install marker.
+
+    The installer records them (``features:`` line, from the source it
+    built). A marker from before that line existed is a patched build with
+    the original abilities only, so it can open maps but not select events.
+    Reinstalling through Tools brings the newer ones.
+    """
+    if not is_porymap_patched():
+        return set()
+    marker = os.path.join(os.path.dirname(porymap_exe_path()), ".psinstalled")
+    try:
+        with open(marker, "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("features:"):
+                    return set(line.split(":", 1)[1].split())
+    except OSError:
+        pass
+    return {"openMap"}
+
+
+def porymap_supports(feature: str) -> bool:
+    return feature in porymap_features()
+
+
+def porymap_missing_features() -> list:
+    """Plain names of the bridge abilities this PorySuite-Z can build into
+    Porymap but the installed build lacks (empty when not patched at all, or
+    when the patcher cannot be read). Updating Porymap from Tools adds them.
+    """
+    if not is_porymap_patched():
+        return []
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "porysuite_apply_patches",
+            os.path.join(_porysuite_root(), "porymap_patches",
+                         "apply_patches.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception:
+        return []
+    have = porymap_features()
+    return [mod.FEATURE_NAMES.get(name, name)
+            for name in mod.FEATURES if name not in have]
+
+
 def _exe_sha256(path: str) -> str:
     """Compute SHA-256 hex digest of a file."""
     h = hashlib.sha256()

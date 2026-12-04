@@ -20,6 +20,7 @@ All edits target the tool's project copy via this patcher — game source is nev
 hand-edited. Re-running produces no changes (byte-identical).
 """
 
+import contextlib
 import os
 import re
 
@@ -85,9 +86,11 @@ def _read(path):
         return f.read()
 
 
-def _write_if_changed(path, text):
+def _write_if_changed(path, text, newline="\n"):
     """Write only when content differs — byte-equality guard avoids phantom
-    git diffs on a no-op re-patch. Returns True if the file was written."""
+    git diffs on a no-op re-patch (the comparison reads with universal
+    newlines, so line endings alone never count as a difference). Returns
+    True if the file was written."""
     try:
         if os.path.isfile(path):
             with open(path, "r", encoding="utf-8") as f:
@@ -96,9 +99,166 @@ def _write_if_changed(path, text):
     except Exception:
         pass
     os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
+    with open(path, "w", encoding="utf-8", newline=newline) as f:
         f.write(text)
     return True
+
+
+# ── Whole files PorySuite generates (form_species.c, form_change.c, …) ──
+# Each is rewritten from a template on every apply so engine upgrades reach the
+# project. A fingerprint line on top records what PorySuite last wrote, so a file
+# the project has since edited — or a same-named file PorySuite never wrote — is
+# recognised instead of being overwritten.
+#
+# Such a "customised" file is never overwritten silently. Without a decision the
+# apply raises GeneratedFileEdited BEFORE writing anything; the caller asks the
+# user and re-runs inside ``generated_file_decisions({path: KEEP_FILE})`` (leave
+# the file exactly as it is, save everything else) or ``{path: BACKUP_AND_REGENERATE}``
+# (copy it to a backup the build ignores, verify the copy, then regenerate).
+_GEN_STAMP = ("// PorySuite-Z generated file (fingerprint {fp}). PorySuite rewrites "
+              "it while it is unedited; once edited, it is left alone.\n")
+_GEN_STAMP_RE = re.compile(
+    r"// PorySuite-Z generated file \(fingerprint ([0-9a-f]{16})\)[^\n]*\n")
+
+KEEP_FILE = "keep"
+BACKUP_AND_REGENERATE = "backup"
+_decisions = {}
+
+
+class GeneratedFileEdited(RuntimeError):
+    """A file PorySuite generates was changed by the project (or is the
+    project's own file with the same name) and no decision was given for it;
+    nothing was written. ``paths`` lists the files."""
+
+    def __init__(self, paths):
+        self.paths = list(paths)
+        names = "\n".join(f"  • {p}" for p in self.paths)
+        super().__init__(
+            "These files are normally written by PorySuite-Z, but they contain "
+            "changes PorySuite did not make (or are the project's own files with "
+            f"the same name):\n{names}\n\nNothing was changed. Choose, for each "
+            "file, either to KEEP it as it is (PorySuite saves everything else "
+            "and leaves this file alone) or to BACK IT UP and let PorySuite "
+            "regenerate it (your version is copied next to it first, under a "
+            "name the build ignores).")
+
+
+def _key(path):
+    return os.path.normcase(os.path.abspath(path))
+
+
+@contextlib.contextmanager
+def generated_file_decisions(decisions):
+    """Apply the user's per-file choices (``{path: KEEP_FILE |
+    BACKUP_AND_REGENERATE}``) to every generated-file write made inside the
+    block."""
+    global _decisions
+    saved = _decisions
+    _decisions = dict(saved)
+    _decisions.update({_key(p): d for p, d in (decisions or {}).items()})
+    try:
+        yield
+    finally:
+        _decisions = saved
+
+
+def is_kept(path):
+    """True when the user chose to keep their own version of *path*: its
+    content is theirs, so self-checks look only for the file, not inside it."""
+    return _decisions.get(_key(path)) == KEEP_FILE
+
+
+def _fingerprint(body):
+    import hashlib
+    return hashlib.sha256(body.encode("utf-8")).hexdigest()[:16]
+
+
+def _generated_file_is_ours(path, body, is_earlier=None):
+    """True when *path* is absent, or provably what PorySuite wrote.
+
+    A stamped file is ours while its content matches its fingerprint. An
+    unstamped file (written before fingerprints existed) is ours when it
+    equals the template PorySuite would write now, or — through *is_earlier*,
+    a predicate supplied per file — exactly an output an EARLIER PorySuite
+    version wrote. Such a file is upgraded like any unedited one."""
+    if not os.path.isfile(path):
+        return True
+    # surrogateescape: a project file holding non-UTF-8 bytes is simply not
+    # ours (it never equals a template) instead of crashing the save.
+    with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
+        text = f.read()
+    m = _GEN_STAMP_RE.match(text)
+    if m:
+        return _fingerprint(text[m.end():]) == m.group(1)
+    return text == body or bool(is_earlier and is_earlier(text))
+
+
+def _customised(targets):
+    """Paths among ``(path, body[, is_earlier])`` targets holding content
+    PorySuite did not write."""
+    return [t[0] for t in targets
+            if not _generated_file_is_ours(t[0], t[1], *t[2:3])]
+
+
+def check_generated_files(targets):
+    """Raise GeneratedFileEdited, before anything is written, when any
+    ``(path, body[, is_earlier])`` target holds content PorySuite did not write
+    and the user has not decided what to do with it."""
+    undecided = [p for p in _customised(targets) if _key(p) not in _decisions]
+    if undecided:
+        raise GeneratedFileEdited(undecided)
+
+
+def backup_path_for(path):
+    """A free backup name next to *path*. It deliberately does NOT end in
+    ``.c``: the Makefile compiles every ``src/*.c``, and a backup copy would
+    redefine every function of the file it backs up."""
+    import datetime
+    stem = f"{path}.custom-backup-{datetime.date.today().isoformat()}"
+    cand, n = stem, 2
+    while os.path.exists(cand):
+        cand, n = f"{stem}-{n}", n + 1
+    return cand
+
+
+def _back_up(path):
+    """Copy *path* byte-for-byte to a new backup file and verify the copy.
+    Returns the backup path; raises (nothing else written) on any mismatch."""
+    with open(path, "rb") as f:
+        data = f.read()
+    dest = backup_path_for(path)
+    with open(dest, "xb") as f:
+        f.write(data)
+    with open(dest, "rb") as f:
+        if f.read() != data:
+            raise OSError(f"the backup {dest} does not match {path}; "
+                          f"{path} was left unchanged")
+    import logging
+    logging.getLogger(__name__).info("backed up %s to %s before regenerating it",
+                                     path, dest)
+    return dest
+
+
+def write_generated_file(path, body, is_earlier=None):
+    """Write a PorySuite-generated file, never overwriting project edits
+    without the user's decision. Returns True if the file was written.
+
+    A customised file is left exactly as it is under KEEP_FILE (returns
+    False); under BACKUP_AND_REGENERATE it is first copied to a verified
+    backup. A rewrite keeps the file's CRLF line endings if it had them."""
+    if _customised(((path, body, is_earlier),)):
+        decision = _decisions.get(_key(path))
+        if decision == KEEP_FILE:
+            return False
+        if decision != BACKUP_AND_REGENERATE:
+            raise GeneratedFileEdited([path])
+        _back_up(path)
+    text = _GEN_STAMP.format(fp=_fingerprint(body)) + body
+    crlf = False
+    if os.path.isfile(path):
+        with open(path, "rb") as f:
+            crlf = b"\r\n" in f.read()
+    return _write_if_changed(path, text, newline="\r\n" if crlf else "\n")
 
 
 def _patch_pokemon_h(pokemon_h):
@@ -146,8 +306,15 @@ def _patch_species_h(species_h):
 
 
 def _create_form_species_c(c_path):
-    """Create src/form_species.c with the runtime helpers. Idempotent."""
-    return _write_if_changed(c_path, _FORM_SPECIES_C)
+    """Create src/form_species.c with the runtime helpers. Idempotent; never
+    overwrites a copy the project has edited without the user's decision."""
+    return write_generated_file(c_path, _FORM_SPECIES_C)
+
+
+def form_species_target(project_root):
+    """The ``(path, body)`` generated-file target of src/form_species.c, for
+    callers that check every generated file before writing anything."""
+    return (os.path.join(project_root, "src", "form_species.c"), _FORM_SPECIES_C)
 
 
 def _self_check(pokemon_h, species_h, form_c):
@@ -159,7 +326,8 @@ def _self_check(pokemon_h, species_h, form_c):
         raise RuntimeError("form patch self-check: prototypes missing")
     if _END_MARKER not in _read(species_h):
         raise RuntimeError("form patch self-check: FORM_SPECIES_END missing")
-    if not os.path.isfile(form_c) or "GetFormSpeciesId" not in _read(form_c):
+    if not os.path.isfile(form_c) or (
+            not is_kept(form_c) and "GetFormSpeciesId" not in _read(form_c)):
         raise RuntimeError("form patch self-check: form_species.c missing/empty")
 
 
@@ -259,11 +427,13 @@ def apply_form_system(project_root):
     inc = os.path.join(project_root, "include")
     pokemon_h = os.path.join(inc, "pokemon.h")
     species_h = os.path.join(inc, "constants", "species.h")
-    form_c = os.path.join(project_root, "src", "form_species.c")
+    form_c = form_species_target(project_root)[0]
 
     for p in (pokemon_h, species_h):
         if not os.path.isfile(p):
             raise FileNotFoundError(f"form patch: missing {p}")
+    # Refuse up front, before pokemon.h / species.h are touched.
+    check_generated_files((form_species_target(project_root),))
 
     result = {
         "pokemon_h": _patch_pokemon_h(pokemon_h),

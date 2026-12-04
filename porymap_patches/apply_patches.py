@@ -13,6 +13,8 @@ Patches applied:
     3. Callback invocation hooks in mainwindow.cpp (save + event selection)
     4. openMap() Q_INVOKABLE on MainWindow for script-based navigation
     5. CLI project path argument support in main.cpp
+    6. selectEvent() Q_INVOKABLE on MainWindow: select an event by its map.json
+       list and row, so PorySuite can show in Porymap the event it jumped to
 
 Usage:
     python apply_patches.py <porymap_source_dir>
@@ -408,6 +410,106 @@ def patch_main_cpp(src_dir: str):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+# Patch 7: Add Q_INVOKABLE selectEvent to MainWindow
+# ═════════════════════════════════════════════════════════════════════════════
+#
+# PorySuite names an event the way map.json does: the list it is in
+# ("object_events", "coord_events", "bg_events", ...) and its row in that
+# list. Porymap's own Event::groupToJsonKey() turns each of its event groups
+# into exactly those names, so nothing about any particular project is
+# assumed here. The bridge script feature-detects map.selectEvent, so an
+# older patched build simply keeps opening the map without selecting.
+
+def patch_mainwindow_h_select_event(src_dir: str):
+    """Declare Q_INVOKABLE selectEvent() on MainWindow."""
+    path = os.path.join(src_dir, "include", "mainwindow.h")
+    content = _read(path)
+    if "Q_INVOKABLE bool selectEvent" in content:
+        return
+
+    content = _insert_after(
+        content,
+        "Q_INVOKABLE void setFloorNumber(int floorNumber);",
+        """
+    // PorySuite-Z: allow scripts to select an event (map.json list + row)
+    Q_INVOKABLE bool selectEvent(const QString &jsonKey, int index);
+""",
+        label="selectEvent declaration",
+    )
+    _write(path, content)
+    print(f"  Patched {path}")
+
+
+def patch_mainwindow_select_event(src_dir: str):
+    """Add selectEvent() to mainwindow.cpp: switch to the Events tab, select
+    the event and scroll it into view. Returns false when the open map has no
+    such event."""
+    path = os.path.join(src_dir, "src", "mainwindow.cpp")
+    content = _read(path)
+    if "MainWindow::selectEvent(const QString" in content:
+        return
+
+    content = _insert_before(
+        content,
+        "// These parts of the UI only make sense when editing maps.",
+        """// PorySuite-Z: public Q_INVOKABLE for scripts to select an event by the
+// map.json list it is in ("object_events", "coord_events", ...) and its row.
+bool MainWindow::selectEvent(const QString &jsonKey, int index) {
+    if (!this->editor || !this->editor->map)
+        return false;
+    for (Event::Group group : Event::groups()) {
+        if (Event::groupToJsonKey(group) != jsonKey)
+            continue;
+        Event *event = this->editor->map->getEvent(group, index);
+        if (!event)
+            return false;
+        if (ui->mainTabBar->isTabEnabled(MainTab::Events))
+            on_mainTabBar_tabBarClicked(MainTab::Events);
+        this->editor->selectMapEvent(event);
+        if (event->getPixmapItem())
+            ui->graphicsView_Map->ensureVisible(event->getPixmapItem());
+        return true;
+    }
+    return false;
+}
+
+""",
+        label="selectEvent implementation",
+    )
+    _write(path, content)
+    print(f"  Patched {path}")
+
+
+#: What a build made from these patches can do, and the text in the patched
+#: source that proves each one is there. The installer records the abilities
+#: it finds in the source it actually built (porymap_installer.py), and
+#: PorySuite only uses an ability that record names.
+FEATURES = {
+    "openMap": (("src", "mainwindow.cpp"), "MainWindow::openMap(const QString"),
+    "selectEvent": (("src", "mainwindow.cpp"),
+                    "MainWindow::selectEvent(const QString"),
+}
+
+#: How the Tools menu names each ability when the installed build lacks it.
+FEATURE_NAMES = {
+    "openMap": "map following",
+    "selectEvent": "event selection",
+}
+
+
+def built_features(src_dir: str) -> list:
+    """The FEATURES present in a (patched) Porymap source folder."""
+    found = []
+    for name, (parts, proof) in FEATURES.items():
+        try:
+            if proof in _read(os.path.join(src_dir, *parts)):
+                found.append(name)
+        except OSError:
+            pass
+    return found
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 # Main
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -427,6 +529,8 @@ def apply_all(src_dir: str):
     patch_mainwindow_h(src_dir)
     patch_mainwindow_openmap(src_dir)
     patch_main_cpp(src_dir)
+    patch_mainwindow_h_select_event(src_dir)
+    patch_mainwindow_select_event(src_dir)
 
     print("All patches applied successfully!")
 

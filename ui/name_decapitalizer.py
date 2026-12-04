@@ -412,6 +412,13 @@ def _scan_abilities(ps, skip: list[str]) -> list[Entry]:
         def _fn(val: str):
             pending[const] = val
             _flush_abilities(path, pending)
+            # Mirror into the Abilities editor's own data, or its next Save
+            # (which writes the whole names table from that data) would put
+            # the old name back.
+            tab = getattr(ps, "abilities_tab", None)
+            data = getattr(tab, "_abilities_data", None) if tab is not None else None
+            if isinstance(data, dict) and const in data:
+                data[const]["display_name"] = val
         return _fn
 
     for m in _ABILITY_LINE_RX.finditer(text):
@@ -427,12 +434,10 @@ def _scan_abilities(ps, skip: list[str]) -> list[Entry]:
 
 def _flush_abilities(path: str, pending: dict[str, str]) -> None:
     """Rewrite abilities.h with all pending edits. Called repeatedly but
-    idempotent — reads file fresh each time."""
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            text = f.read()
-    except Exception:
-        return
+    idempotent — reads file fresh each time. A read or write failure raises,
+    so the caller counts the change as failed instead of applied."""
+    with open(path, "r", encoding="utf-8", newline="") as f:
+        text = f.read()
 
     def _sub(m: re.Match) -> str:
         const = m.group(2)
@@ -441,11 +446,9 @@ def _flush_abilities(path: str, pending: dict[str, str]) -> None:
         return m.group(0)
 
     new_text = _ABILITY_LINE_RX.sub(_sub, text)
-    try:
-        with open(path, "w", encoding="utf-8", newline='\n') as f:
+    if new_text != text:
+        with open(path, "w", encoding="utf-8", newline="") as f:
             f.write(new_text)
-    except Exception:
-        pass
 
 
 def _scan_ui_strings(ps, skip: list[str], unified_win) -> list[Entry]:
@@ -698,6 +701,19 @@ class NameDecapitalizerDialog(QDialog):
             if ret != QMessageBox.StandardButton.Yes:
                 return
 
+        # Commit what the Trainers and Abilities editors have open BEFORE the
+        # names change underneath them: both reload their open entry below,
+        # and an unflushed edit in it would otherwise be thrown away (or, for
+        # an ability, the old name in its Name box written back over ours).
+        for attr, method in (("trainers_editor", "_flush_current"),
+                             ("abilities_tab", "save_current")):
+            fn = getattr(getattr(self._ps, attr, None), method, None)
+            if callable(fn):
+                try:
+                    fn()
+                except Exception:
+                    logging.exception("flushing %s before decapitalize", attr)
+
         applied = 0
         failures = 0
         for e in to_apply:
@@ -768,7 +784,7 @@ class NameDecapitalizerDialog(QDialog):
             return 0
 
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8", newline="") as f:
                 lines = f.readlines()
         except OSError:
             return 0
@@ -782,9 +798,10 @@ class NameDecapitalizerDialog(QDialog):
             const = m.group(1)
             if const not in changed:
                 continue
-            # Cap at POKEMON_NAME_LENGTH (10) to be safe — smart-title-casing
-            # an all-caps string can't make it longer, but guard anyway.
-            new_name = (changed[const] or "")[:10]
+            # No length cap here: changing letter case never makes a name
+            # longer, so it already fits the project's own name length (which
+            # may be longer than vanilla's 10 — cutting at 10 lost letters).
+            new_name = changed[const] or ""
             # Escape any double quotes/backslashes just in case.
             escaped = new_name.replace("\\", "\\\\").replace('"', '\\"')
             new_line = re.sub(r'_\(".*?"\)', f'_("{escaped}")', ln, count=1)
@@ -794,7 +811,7 @@ class NameDecapitalizerDialog(QDialog):
 
         if updated:
             try:
-                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                with open(path, "w", encoding="utf-8", newline="") as f:
                     f.writelines(lines)
             except OSError:
                 return 0
@@ -876,15 +893,40 @@ class NameDecapitalizerDialog(QDialog):
                 # and header both pick up the new value.
                 current = getattr(trainers_editor, "_current_const", None)
                 if current:
+                    from ui.trainers_tab_widget import _extract_party_symbol
                     editor_trainers = getattr(trainers_editor, "_trainers", {})
                     parties = getattr(trainers_editor, "_parties", {})
                     panel = getattr(trainers_editor, "_detail_panel", None)
                     if current in editor_trainers and panel is not None:
-                        panel.load(
-                            current, editor_trainers[current], parties.get(current)
-                        )
+                        # Parties are keyed by their array symbol, not by the
+                        # trainer constant: looking one up by the constant
+                        # loaded an EMPTY party, which the next page switch
+                        # then wrote over the trainer's real team.
+                        trainer = editor_trainers[current]
+                        sym = _extract_party_symbol(trainer.get("party", ""))
+                        panel.load(current, trainer,
+                                   parties.get(sym) if sym else None)
             except Exception:
                 pass
+
+        # Abilities editor: show the new names (its data was updated by the
+        # apply step) and reload the open ability so its Name box matches.
+        abilities_tab = getattr(ps, "abilities_tab", None)
+        if abilities_tab is not None and hasattr(abilities_tab, "_rebuild_list"):
+            try:
+                current = getattr(abilities_tab, "_current_ability", None)
+                abilities_tab._rebuild_list()
+                lst = abilities_tab._list
+                from PyQt6.QtCore import Qt as _Qt
+                for i in range(lst.count()):
+                    if lst.item(i).data(_Qt.ItemDataRole.UserRole) == current:
+                        abilities_tab._on_row_changed(i)
+                        lst.blockSignals(True)
+                        lst.setCurrentRow(i)
+                        lst.blockSignals(False)
+                        break
+            except Exception:
+                logging.exception("refreshing the Abilities editor")
 
         # Other editors: call refresh methods if present
         for method_name in ("refresh_moves_list", "refresh_items_list"):

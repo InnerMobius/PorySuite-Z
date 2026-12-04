@@ -34,8 +34,31 @@ The centrepiece. A visual script editor modeled after RPG Maker XP's event edito
   command — puts the words on screen and nothing else, so the script decides what happens next; use it before a
   multichoice, which needs the window left open). The MSGBOX-type combo is disabled in the two non-Normal modes
   because neither command takes a type.
-- **Warp ID**: warp commands expose the engine's optional warp-ID argument. `(none)` writes the shorter
-  `warp MAP, x, y` form; a number writes `warp MAP, warpId, x, y`.
+- **Show Choices** (Everyday and Dialogue): type the question and the answers, one per line (up to 8). Answers
+  that are exactly *Yes* and *No* use the game's Yes/No box; any other words become a menu. Each answer gets its own
+  When [answer] branch: double-click it (or select it and add a command) to say what that answer does. An empty
+  branch says so in the list. A message selected when you add Show Choices becomes the question, and the question
+  is kept on screen while the player chooses. *If the player presses B* picks between "nothing happens" and a
+  Cancel branch. The menu is placed against the right edge just above the message box; tick *Choose where the menu
+  appears* to move it. If your game already has a menu with exactly those words it is used; otherwise EVENTide asks,
+  then adds one (its number to `include/constants/menu.h`, its words to `src/script_menu.c`) straight away, not with
+  the map's Save. Rebuild the game to see a new menu. Double-click the Show Choices line to change the question,
+  answers or B button; branches keep their commands, and an answer whose branch still has commands cannot be removed
+  until they are moved or deleted. On save the block becomes the usual `multichoice` / `switch VAR_RESULT` / `case`
+  script, each branch under its own label right below the script, and it opens as the same block next time.
+- **Warp destination**: a warp asks for the map and then *where on it the player appears*: on one of that map's
+  warps (listed with their tile and where they lead, read from the map's `map.json`) or on a tile you choose. It
+  writes only that one: `warp MAP, N` or `warp MAP, x, y`. (Given both, the game uses the warp and ignores the
+  tile, so an older `warp MAP, N, x, y` opens and shows as the warp.) Commands placed after a warp do not run: the
+  map reloads.
+- **If Player Has Enough Money** (Money & Coins): asks for an amount and makes two branches, *has N or more* and
+  *has less than N*. It takes no money; put a Take Money command in the first branch to charge. Saved as the usual
+  `checkmoney` + `goto_if_eq VAR_RESULT, FALSE`, and a script already written that way (with its branches under
+  their own labels) opens as the same block. Double-click its first line to change the amount.
+- **Scene warnings** — the Problems list also catches three mistakes the game never complains about: a "$" typed
+  inside a message (it ends the message there; use "¥" or write the word), a command placed after a Warp (the
+  map loads and the script stops, so it never finishes), and a locked scene that can end without a Release (the
+  map's characters stay frozen). Yes/No, money checks and menus can be nested inside each other's branches.
 - **Full save**: Writes scripts.inc + text.inc + map.json
 
 ### Event pages
@@ -137,15 +160,26 @@ Porymap would break on the user's next Porymap update and would not exist on any
 | Direction | File | Carries |
 |---|---|---|
 | Porymap → PorySuite | `porysuite_bridge.json`, watched by `BridgeWatcher` | `map_opened`, `sync_request`, `event_selected`, `edit_request` |
-| PorySuite → Porymap | `porysuite_command.json`, polled by patched Porymap | `openMap` only |
+| PorySuite → Porymap | `porysuite_command.json`, polled by patched Porymap | `openMap` (optionally with `select`), `selectEvent` |
 
 Both sides of the channel, plus the `onMapSaved` / `onEventSelected` callbacks and the CLI project argument,
 come from `porymap_patches/apply_patches.py`, which patches Porymap's C++ at install time by anchor string.
 
+**Jumps select the same event in Porymap.** When EVENTide is sent to an event (a trainer, a shop, a script line
+a project plugin opens), the map and that event go to Porymap in one command: Porymap opens the map, switches to
+its Events tab and selects the event, named the way `map.json` names it (its list and row). While Porymap is
+opening a map PorySuite-Z asked for, its own "event selected" reports are ignored: Porymap selects the map's first
+event by itself and reports it under the previous map's name. Selecting needs a Porymap installed with the
+`selectEvent` patch; the installer records each build's abilities in the `.psinstalled` marker (`features:`), and
+an older build keeps just following the map (the log says once to reinstall, and the Tools menu entry reads
+"⚠ Update Porymap (adds ...)..." naming what an update would add).
+
 **Porymap save → EVENTide: handled, and seamless.** The `SharedFileWatcher` sees `map.json` / `scripts.inc`
 change and calls `reload_current_map()`. With no unsaved edits that reloads silently, re-fingerprints, and
 restores the event and page the user was on. With unsaved edits the user gets exactly one Save/Discard/Cancel
-prompt.
+prompt. EVENTide's OWN saves are not reported back: the save records what it wrote (content hash,
+`core/own_writes`, via `_note_own_write`) and the watcher drops a file that still holds exactly that, so a save does
+not reload the map. Any later change by another program has different bytes and is still picked up.
 
 **EVENTide save → Porymap: deliberately left to Porymap (decided 2026-10-24).** Nothing is sent on save, so
 Porymap learns from its own file watcher and shows its "file has changed on disk, reload?" prompt
@@ -201,6 +235,11 @@ proper command instead, with a name, a description, a place in **Add Command**, 
 
 These are comments, so the build never sees them. The command list then reads `@>Give Treasure: Nugget`.
 
+A project plugin (see PorySuite-Z's `docs/PROJECT_PLUGINS.md`) can also offer names for a prefix. They appear in
+these dropdowns as soon as the plugin has saved them, before the next build has generated the header. A plugin
+can also add entries at the bottom of the command list's right-click menu, on the commands it cares about, and
+open a script line here from its own page (the map already open is not reloaded; changing map asks first).
+
 ### Picking a sprite by looking at it
 Both places that choose an overworld graphic — the NPC's **Graphic** field and the **Change Graphic** command —
 have a **Browse…** button beside them. It opens a searchable grid of every `OBJ_EVENT_GFX_*` the project defines,
@@ -252,7 +291,14 @@ The prompt says how much would be lost and points you to Insert Template. **No**
 script. An empty script, or one that is only `end`, is replaced without asking.
 
 ### Script creation
-- **New Script templates**: NPC Scripts, Signs, Map Scripts, Standard Wrappers, Field Objects, Item Balls
+- **New Script templates**: NPC Scripts, Signs, Map Scripts, Standard Wrappers, Field Objects, Item Balls.
+  Each one writes the same shape vanilla pokefirered uses for that job, with every step visible in the command
+  list: a talker is Lock, Face Player, Show Message, Release, End; an item giver checks its flag, gives the item
+  with the normal "obtained" message, stops if the bag is full, then sets the flag; the Nurse calls the shared
+  Pokémon Center script and releases afterwards; the Mart writes its own item list (ending in `ITEM_NONE`) on a
+  second page; Cut Tree, Rock Smash and Strength Boulder hand over to the game's shared scripts for those moves.
+  The Hidden Item *script* template gives its item once using the flag it picks; for the classic hidden item
+  that needs no script at all, use **New Hidden Item**.
 - **New Hidden Item**: Creates a data-only hidden item (no script) with auto-found unused flag
 - **Hidden Item Editor**: Dedicated property panel for hidden items (item, flag, quantity, position, elevation, underfoot)
 - **Find Unused Flag**: Scans the project for a slot that is referenced nowhere in `src`, `data`,
@@ -279,6 +325,26 @@ and the scene turns it off.
    hide flag, so they appear for the scene without the flag having to change.
 4. When they should be gone for good, `Remove Object` and `Set Flag` — and the flag keeps them away
    on every later visit.
+
+### Heal locations (where the player lands and respawns)
+
+**Tools → Heal Locations…** lists every place the game can send the player back to, read from the
+project's `src/data/heal_locations.json`. Add, remove and edit them there; the build turns the file into
+the `HEAL_LOCATION_*` constants.
+- **Where you land when flying or teleporting**: the map and tile Fly and Teleport bring you to.
+- **Where you reappear after the whole party faints**: the map, and the person you appear in front of
+  (picked from the people on that map, or *Nobody (0)*).
+- **Extra respawn settings, only when your project's engine reads them.** If the project's template
+  `src/data/heal_locations.json.txt` reads `respawn_x` / `respawn_y` (the tile you reappear on) or
+  `respawn_dir` (the way you face), those controls appear, each with an *Engine default* choice that
+  leaves the value out of the entry. Any other value the template reads gets a plain text box. A stock
+  project shows only the stock fields.
+- **Nothing you did not change is rewritten.** Values the dialog does not know, and every field you did
+  not touch, are saved exactly as they were. An entry with no ID or no map, or two entries with the same
+  ID, stop the save and are named.
+- Red entries point at a map that no longer exists, or lack a value the project's engine needs.
+- The **Set Respawn Point** command offers a newly added place as soon as you save, without a build, and
+  picks up edits made to `heal_locations.json` outside PorySuite.
 
 ### Command list interaction
 - **Keyboard**: `Del` delete, `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copy / cut / paste, `Ctrl+D` duplicate,

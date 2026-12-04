@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 6, 12, 13, 15, 17 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """
 Manages the song table, songs.h constants, and midi.cfg configuration.
 
@@ -42,6 +55,12 @@ class SongEntry:
     extra_flags: str = ''                    # any other flags (e.g. -E)
     midi_filename: Optional[str] = None      # e.g. 'mus_cycling.mid'
 
+    # Where this entry was read from, so the writers can patch that row and
+    # that #define in place instead of regenerating the files. None for an
+    # entry that is not on disk yet.
+    source_row: Optional[int] = None         # its row in song_table.inc
+    source_constant: Optional[str] = None    # its name in songs.h as read
+
     @property
     def player_name(self) -> str:
         return PLAYER_NAMES.get(self.music_player, f'PLAYER_{self.music_player}')
@@ -74,6 +93,10 @@ class SongTableData:
     #: project does not define. Such a row also will not assemble, so this is
     #: a build breaker to surface, not a curiosity to swallow.
     unresolved_fields: list[tuple[str, str]] = field(default_factory=list)
+
+    #: How many ``song`` rows song_table.inc had when this was read. A
+    #: songs.h number below it names a row; above it (MUS_NONE) it does not.
+    source_row_count: int = 0
 
     # Lookup helpers
     _by_index: dict[int, SongEntry] = field(default_factory=dict, repr=False)
@@ -126,7 +149,7 @@ class SongTableData:
 _RE_SONG_MACRO = re.compile(
     r'song\s+([A-Za-z_]\w*)\s*,\s*([A-Za-z0-9_]+)\s*,\s*([A-Za-z0-9_]+)')
 _RE_DEFINE = re.compile(
-    r'#define\s+((?:MUS|SE)_\w+)\s+(\d+)\s'
+    r'#define\s+((?:MUS|SE)_\w+)\s+(0[xX][0-9A-Fa-f]+|\d+)(?=\s|$)'
 )
 _RE_CFG_LINE = re.compile(
     r'^(\S+\.mid):\s*(.*)'
@@ -136,6 +159,13 @@ _RE_CFG_LINE = re.compile(
 _RE_MUSIC_PLAYER_ROW = re.compile(r'music_player\s+gMPlayInfo_(\w+)\s*,')
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §17 first. Contracts it carries: C79.
+# What: Player name -> index from the project's music_player_table.inc row order.
+# Why: Resolve against music_player_table.inc, never a hardcoded map (2026-11-12).
+# Record: BUGS.md: 'FIXED — a song added by PoryDAW is dropped silently, and its table row will not
+#   assemble — 2026-11-12'
 def parse_music_players(project_root: str) -> dict[str, int]:
     """``{'MUSIC_PLAYER_BGM': 0, 'MUSIC_PLAYER_SE1': 1, ...}``.
 
@@ -158,6 +188,13 @@ def parse_music_players(project_root: str) -> dict[str, int]:
     return out
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §17 first. Contracts it carries: C79.
+# What: A song-table field as a number; names resolved against the players.
+# Why: Same.
+# Record: BUGS.md: 'FIXED — a song added by PoryDAW is dropped silently, and its table row will not
+#   assemble — 2026-11-12'
 def _resolve_field(token: str, players: dict[str, int]) -> tuple[int, bool]:
     """A song-table field as a number. Returns (value, understood)."""
     if token.isdigit():
@@ -168,6 +205,13 @@ def _resolve_field(token: str, players: dict[str, int]) -> tuple[int, bool]:
     return 0, False
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §17 first. Contracts it carries: C79.
+# What: Parses song_table.inc, keeping unresolvable rows (value 0) and reporting them.
+# Why: Never drop a song table row: every later index shifts.
+# Record: BUGS.md: 'FIXED — a song added by PoryDAW is dropped silently, and its table row will not
+#   assemble — 2026-11-12'
 def _parse_song_table(filepath: str,
                       players: dict[str, int] | None = None,
                       unresolved: list | None = None
@@ -204,7 +248,9 @@ def _parse_songs_h(filepath: str) -> dict[int, str]:
         for line in f:
             m = _RE_DEFINE.search(line)
             if m:
-                mapping[int(m.group(2))] = m.group(1)
+                num = m.group(2)
+                value = int(num, 16) if num[:2].lower() == '0x' else int(num)
+                mapping[value] = m.group(1)
     return mapping
 
 
@@ -221,40 +267,38 @@ def _parse_midi_cfg(filepath: str) -> dict[str, dict]:
             m = _RE_CFG_LINE.match(line)
             if not m:
                 continue
-            midi_file = m.group(1)
-            flags_str = m.group(2).strip()
-
-            entry: dict = {'midi_filename': midi_file}
-            extra = []
-
-            for flag in flags_str.split():
-                if flag.startswith('-G'):
-                    try:
-                        entry['voicegroup_index'] = int(flag[2:])
-                    except ValueError:
-                        extra.append(flag)
-                elif flag.startswith('-R'):
-                    try:
-                        entry['reverb'] = int(flag[2:])
-                    except ValueError:
-                        extra.append(flag)
-                elif flag.startswith('-V'):
-                    try:
-                        entry['volume'] = int(flag[2:])
-                    except ValueError:
-                        extra.append(flag)
-                elif flag.startswith('-P'):
-                    try:
-                        entry['priority'] = int(flag[2:])
-                    except ValueError:
-                        extra.append(flag)
-                else:
-                    extra.append(flag)
-
-            entry['extra_flags'] = ' '.join(extra)
-            config[midi_file] = entry
+            config[m.group(1)] = _parse_cfg_flags(m.group(1), m.group(2))
 
     return config
+
+
+_CFG_FLAG_KEYS = {'-G': 'voicegroup_index', '-R': 'reverb',
+                  '-V': 'volume', '-P': 'priority'}
+
+
+def _parse_cfg_flags(midi_file: str, flags_str: str) -> dict:
+    """One midi.cfg line's flags as {midi_filename, voicegroup_index, reverb,
+    volume, priority, extra_flags}."""
+    entry: dict = {'midi_filename': midi_file}
+    extra = []
+    for flag in flags_str.split():
+        key = _CFG_FLAG_KEYS.get(flag[:2])
+        if key is not None:
+            try:
+                entry[key] = int(flag[2:])
+                continue
+            except ValueError:
+                pass
+        extra.append(flag)
+    entry['extra_flags'] = ' '.join(extra)
+    return entry
+
+
+def _cfg_line_matches(entry: SongEntry, midi_file: str, flags_str: str) -> bool:
+    """True when a midi.cfg line already says what *entry* holds."""
+    have = _parse_cfg_flags(midi_file, flags_str)
+    return (all(have.get(k) == getattr(entry, k) for k in _CFG_FLAG_KEYS.values())
+            and have['extra_flags'] == (entry.extra_flags or ''))
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +321,7 @@ def load_song_table(project_root: str) -> SongTableData:
     # Build unified entries
     data = SongTableData()
     data.unresolved_fields = unresolved
+    data.source_row_count = len(raw_entries)
     if unresolved:
         # Never let this pass unmentioned. A name this project does not define
         # also will not ASSEMBLE — `.2byte MUSIC_PLAYER_BGM` has no value to
@@ -297,6 +342,8 @@ def load_song_table(project_root: str) -> SongTableData:
             constant=constant,
             music_player=player,
             unknown=unk,
+            source_row=idx,
+            source_constant=constant,
         )
 
         # Match midi.cfg by filename convention: label + '.mid'
@@ -362,61 +409,230 @@ def _shrink_blocked(project_root: str, file_path: str, model_count: int,
     return True
 
 
+def _split_lines(text: str):
+    """``(lines, eols)`` -- every line keeps its own ending."""
+    parts = re.split(r'(\r\n|\n|\r)', text)
+    return parts[0::2], parts[1::2] + ['']
+
+
+def _check_model_order(data: SongTableData, n_rows: int) -> None:
+    """The in-place writers map the model back to the rows it was read from.
+    They can delete rows and append new ones at the end, nothing else."""
+    rows = [e.source_row for e in data.entries if e.source_row is not None]
+    if rows != sorted(set(rows)) or any(r >= n_rows for r in rows):
+        raise ValueError(
+            "the song list in memory no longer lines up with song_table.inc "
+            "on disk (it was changed by something else since it was read). "
+            "Nothing was written; reload the Sound Editor and try again.")
+    seen_new = False
+    for e in data.entries:
+        if e.source_row is None:
+            seen_new = True
+        elif seen_new:
+            raise ValueError(
+                "a new song sits between existing ones; songs can only be "
+                "added at the end of the song table. Nothing was written.")
+
+
+def patch_song_table_text(text: str, data: SongTableData,
+                          players: dict[str, int]) -> str:
+    """*text* (song_table.inc) brought in line with *data*, in place.
+
+    Each ``song`` row maps to the model entry read from it
+    (``SongEntry.source_row``). A row with no entry is removed; a row whose
+    label or numbers changed has only those fields rewritten (a field whose
+    value did not change keeps its text, e.g. ``MUSIC_PLAYER_BGM``); new
+    entries are added after the last row. Every other line -- comments,
+    directives, ``.if`` blocks, the footer -- stays byte-identical.
+    """
+    lines, eols = _split_lines(text)
+    rows = [i for i, ln in enumerate(lines) if _RE_SONG_MACRO.search(ln)]
+    _check_model_order(data, len(rows))
+    by_row = {e.source_row: e for e in data.entries if e.source_row is not None}
+
+    replace: dict[int, str] = {}
+    delete: set[int] = set()
+    for k, i in enumerate(rows):
+        e = by_row.get(k)
+        if e is None:
+            delete.add(i)
+            continue
+        line = lines[i]
+        m = _RE_SONG_MACRO.search(line)
+        new_tokens = [m.group(1), m.group(2), m.group(3)]
+        if e.label != m.group(1):
+            new_tokens[0] = e.label
+        if _resolve_field(m.group(2), players)[0] != e.music_player:
+            new_tokens[1] = str(e.music_player)
+        if _resolve_field(m.group(3), players)[0] != e.unknown:
+            new_tokens[2] = str(e.unknown)
+        out = line
+        for g in (3, 2, 1):                       # right to left keeps spans valid
+            if new_tokens[g - 1] != m.group(g):
+                out = out[:m.start(g)] + new_tokens[g - 1] + out[m.end(g):]
+        if out != line:
+            replace[i] = out
+
+    new_rows = [f'\tsong {e.label}, {e.music_player}, {e.unknown}'
+                for e in data.entries if e.source_row is None]
+    if rows:
+        anchor = rows[-1]
+    else:
+        anchor = next((i for i, ln in enumerate(lines)
+                       if ln.strip().startswith('gSongTable')), len(lines) - 1)
+
+    out_parts: list[str] = []
+    for i, line in enumerate(lines):
+        if i not in delete:
+            out_parts.append(replace.get(i, line) + eols[i])
+        if i == anchor and new_rows:
+            eol = eols[i] or next((x for x in eols if x), '\n')
+            if out_parts and not out_parts[-1].endswith(('\n', '\r')):
+                out_parts[-1] += eol
+            out_parts.extend(r + eol for r in new_rows)
+    return ''.join(out_parts)
+
+
 def write_song_table(project_root: str, data: SongTableData,
                      allow_shrink: bool = False):
-    """Write the song_table.inc file."""
+    """Write *data* into song_table.inc, patching the rows in place
+    (`patch_song_table_text`). A missing file is created."""
     table_path = os.path.join(project_root, 'sound', 'song_table.inc')
     if _shrink_blocked(project_root, table_path, len(data.entries),
                        allow_shrink, 'song_table.inc'):
         return
-    lines = ['gSongTable::\n']
-    for entry in data.entries:
-        lines.append(f'\tsong {entry.label}, {entry.music_player}, {entry.unknown}\n')
-    # Footer: dummy_song_header is required by the engine
-    lines.append('\n')
-    lines.append('dummy_song_header:\n')
-    lines.append('\t.byte 0, 0, 0, 0\n')
-    with open(table_path, 'w', encoding='utf-8', newline='\n') as f:
-        f.writelines(lines)
+    if not os.path.isfile(table_path):
+        lines = ['gSongTable::\n']
+        for entry in data.entries:
+            lines.append(f'\tsong {entry.label}, {entry.music_player}, {entry.unknown}\n')
+        # Footer: dummy_song_header is required by the engine
+        lines.append('\n')
+        lines.append('dummy_song_header:\n')
+        lines.append('\t.byte 0, 0, 0, 0\n')
+        with open(table_path, 'w', encoding='utf-8', newline='\n') as f:
+            f.writelines(lines)
+        return
+    with open(table_path, 'r', encoding='utf-8', newline='') as f:
+        text = f.read()
+    new_text = patch_song_table_text(text, data, parse_music_players(project_root))
+    if new_text != text:
+        with open(table_path, 'w', encoding='utf-8', newline='') as f:
+            f.write(new_text)
+
+
+_RE_DEFINE_LINE = re.compile(
+    r'^(\s*#\s*define\s+)((?:MUS|SE)_\w+)(\s+)(0[xX][0-9A-Fa-f]+|\d+)(?=\s|$)')
+
+
+def _format_like(old: str, value: int) -> str:
+    """*value* written the way *old* was (hex stays hex, same digit width)."""
+    if old[:2].lower() == '0x':
+        digits = old[2:]
+        body = f'{value:0{len(digits)}x}'
+        if digits.upper() == digits:
+            body = body.upper()
+        return old[:2] + body
+    return str(value)
+
+
+def patch_songs_h_text(text: str, data: SongTableData) -> str:
+    """*text* (songs.h) brought in line with *data*, in place.
+
+    A ``#define MUS_/SE_ <n>`` whose number is a song-table row maps to the
+    entry read from that row. Its number is updated when the row moved (a
+    delete renumbers the rows after it), its name when that entry was
+    renamed, and the line is removed when the row was deleted. Every other
+    line -- comments, trailing ``// ...`` notes, ``#if`` blocks, other
+    defines, aliases sharing a number, the value format (hex stays hex),
+    alignment -- is kept. Defines for new or newly named entries that have
+    no line are added after the last song define.
+    """
+    lines, eols = _split_lines(text)
+    n_rows = data.source_row_count
+    by_row = {e.source_row: e for e in data.entries if e.source_row is not None}
+
+    replace: dict[int, str] = {}
+    delete: set[int] = set()
+    defined: set[str] = set()
+    last_song_define = None
+    for i, line in enumerate(lines):
+        m = _RE_DEFINE_LINE.match(line)
+        if not m:
+            continue
+        name, ws, num = m.group(2), m.group(3), m.group(4)
+        value = int(num, 16) if num[:2].lower() == '0x' else int(num)
+        if value >= n_rows:
+            defined.add(name)                     # MUS_NONE and the like
+            continue
+        last_song_define = i
+        e = by_row.get(value)
+        if e is None:
+            delete.add(i)                         # its row was deleted
+            continue
+        new_name = name
+        if (e.source_constant is not None and name == e.source_constant
+                and e.constant != e.source_constant):
+            new_name = e.constant
+        new_num = num if e.index == value else _format_like(num, e.index)
+        defined.add(new_name)
+        if new_name == name and new_num == num:
+            continue
+        new_ws = ws
+        grow = len(new_name) - len(name)
+        if grow and ws.strip(' ') == '':
+            new_ws = ' ' * max(1, len(ws) - grow)
+        rest = line[m.end(4):]
+        shift = len(new_num) - len(num)
+        if shift and rest[:1] == ' ' and rest.strip():
+            lead = len(rest) - len(rest.lstrip(' '))
+            rest = ' ' * max(1, lead - shift) + rest.lstrip(' ')
+        replace[i] = m.group(1) + new_name + new_ws + new_num + rest
+
+    added = []
+    for e in data.entries:
+        if e.constant in defined:
+            continue
+        if e.source_row is None or e.constant != e.source_constant:
+            defined.add(e.constant)
+            added.append(f'#define {e.constant.ljust(25)} {e.index}')
+
+    if last_song_define is None:
+        last_song_define = next(
+            (i for i in range(len(lines) - 1, -1, -1)
+             if lines[i].strip().startswith('#endif')), len(lines)) - 1
+    out_parts: list[str] = []
+    if last_song_define < 0 and added:
+        out_parts.extend(a + (eols[0] or '\n') for a in added)
+    for i, line in enumerate(lines):
+        if i not in delete:
+            out_parts.append(replace.get(i, line) + eols[i])
+        if i == last_song_define and added:
+            eol = eols[i] or next((x for x in eols if x), '\n')
+            if out_parts and not out_parts[-1].endswith(('\n', '\r')):
+                out_parts[-1] += eol
+            out_parts.extend(a + eol for a in added)
+    return ''.join(out_parts)
 
 
 def write_songs_h(project_root: str, data: SongTableData,
                   allow_shrink: bool = False):
-    """Write the songs.h constants file."""
+    """Write *data* into songs.h, patching the defines in place
+    (`patch_songs_h_text`). A missing file is created."""
     songs_h_path = os.path.join(project_root, 'include', 'constants', 'songs.h')
     if _shrink_blocked(project_root, songs_h_path, len(data.entries),
                        allow_shrink, 'songs.h'):
         return
-    lines = [
-        '#ifndef GUARD_CONSTANTS_SONGS_H\n',
-        '#define GUARD_CONSTANTS_SONGS_H\n',
-        '\n',
-    ]
-
-    # Find max constant name length for alignment
-    max_len = max((len(e.constant) for e in data.entries), default=20)
-
-    # Emit each constant NAME only once. The song table pads reserved/unused
-    # slots with `song mus_dummy` fillers (e.g. at 332 and 346), so MUS_DUMMY
-    # appears several times in data.entries — writing one #define per slot
-    # produced `#define MUS_DUMMY 0 / 332 / 346` and a storm of "redefined"
-    # warnings. Vanilla defines MUS_DUMMY once (at 0) and leaves the filler
-    # slots as gaps in the header; do the same.
-    seen_constants: set[str] = set()
-    for entry in data.entries:
-        if entry.constant in seen_constants:
-            continue
-        seen_constants.add(entry.constant)
-        padded = entry.constant.ljust(max_len)
-        lines.append(f'#define {padded} {entry.index}\n')
-
-    lines.append('\n')
-    lines.append('#define MUS_NONE                    0xFFFF\n')
-    lines.append('\n')
-    lines.append('#endif  // GUARD_CONSTANTS_SONGS_H\n')
-
-    with open(songs_h_path, 'w', encoding='utf-8', newline='\n') as f:
-        f.writelines(lines)
+    if os.path.isfile(songs_h_path):
+        with open(songs_h_path, 'r', encoding='utf-8', newline='') as f:
+            text = f.read()
+    else:
+        text = ('#ifndef GUARD_CONSTANTS_SONGS_H\n#define GUARD_CONSTANTS_SONGS_H\n\n'
+                '#define MUS_NONE                    0xFFFF\n\n'
+                '#endif  // GUARD_CONSTANTS_SONGS_H\n')
+    new_text = patch_songs_h_text(text, data)
+    if new_text != text:
+        with open(songs_h_path, 'w', encoding='utf-8', newline='') as f:
+            f.write(new_text)
 
 
 def _resolve_voicegroup_index_from_s(project_root: str, entry) -> None:
@@ -446,6 +662,13 @@ def _resolve_voicegroup_index_from_s(project_root: str, entry) -> None:
         pass
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §15, §6 first. Contracts it carries: C71.
+# What: Rewrites only managed lines whose flags changed; keeps every other line; settles midi.cfg.
+# Why: A midi.cfg rewrite makes every .s stale under pret's rule (2026-11-15).
+# Record: BUGS.md: 'FIXED (PorySuite side) / PROPOSED (game side) - A harmless midi.cfg change made
+#   the build rebuild every song - 2026-11-15'
 def write_midi_cfg(project_root: str, data: SongTableData,
                    removed_midi_files: set[str] | None = None):
     """Write the midi.cfg file, preserving entries not in our data model.
@@ -479,7 +702,10 @@ def write_midi_cfg(project_root: str, data: SongTableData,
     existing_lines: list[str] = []
     seen_managed: set[str] = set()
     if os.path.isfile(cfg_path):
-        with open(cfg_path, 'r', encoding='utf-8') as f:
+        # newline='' keeps each line's own ending. A managed line whose flags
+        # did not change is kept exactly as written (flag order, -V90 vs
+        # -V090, padding) rather than re-formatted.
+        with open(cfg_path, 'r', encoding='utf-8', newline='') as f:
             for line in f:
                 stripped = line.strip()
                 if not stripped or stripped.startswith('#'):
@@ -493,22 +719,30 @@ def write_midi_cfg(project_root: str, data: SongTableData,
                         # Explicitly removed — skip this line
                         continue
                     elif midi_file in managed:
-                        # Replace with our version
                         seen_managed.add(midi_file)
                         entry = managed[midi_file]
-                        existing_lines.append(_format_cfg_line(entry) + '\n')
+                        if _cfg_line_matches(entry, midi_file, m.group(2)):
+                            existing_lines.append(line)
+                        else:
+                            eol = line[len(line.rstrip('\r\n')):] or '\n'
+                            existing_lines.append(_format_cfg_line(entry) + eol)
                     else:
                         # Not managed by us — preserve as-is
                         existing_lines.append(line)
                 else:
                     existing_lines.append(line)
 
-    # Append any managed entries that weren't already in the file
+    # Append any managed entries that weren't already in the file, with the
+    # file's own line ending.
+    file_eol = next((ln[len(ln.rstrip('\r\n')):] for ln in existing_lines
+                     if ln.endswith(('\n', '\r'))), '\n')
     for midi_file, entry in managed.items():
         if midi_file not in seen_managed:
-            existing_lines.append(_format_cfg_line(entry) + '\n')
+            if existing_lines and not existing_lines[-1].endswith(('\n', '\r')):
+                existing_lines[-1] += file_eol
+            existing_lines.append(_format_cfg_line(entry) + file_eol)
 
-    with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+    with open(cfg_path, 'w', encoding='utf-8', newline='') as f:
         f.writelines(existing_lines)
 
     # midi.cfg is a Makefile prerequisite of EVERY generated .s (rule:
@@ -519,6 +753,11 @@ def write_midi_cfg(project_root: str, data: SongTableData,
     settle_for_cfg_path(cfg_path)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §15, §12, §13 first. Contracts it carries: C59, C64.
+# What: Voicegroup name to -G index.
+# Why: A stale -G silently reverts a voicegroup change (docstring).
 def voicegroup_index_from_name(name: Optional[str]) -> Optional[int]:
     """Parse a voicegroup NAME ('voicegroup008', 'voicegroup8') to its int index
     (8). None if there's no number. Used to sync midi.cfg's -G to a song's
@@ -556,6 +795,11 @@ def apply_header_flags(flags: list[str], *, priority: Optional[int] = None,
     return out
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §15, §12, §13 first. Contracts it carries: C72, C59, C64.
+# What: Pure: new midi.cfg text plus old/new flags for one song.
+# Why: Used by header and editor saves.
 def midi_cfg_with_flags(cfg_text: str, label: str, *, priority: Optional[int] = None,
                         reverb: Optional[int] = None, volume: Optional[int] = None,
                         voicegroup: Optional[int] = None,
@@ -599,6 +843,13 @@ def midi_cfg_with_flags(cfg_text: str, label: str, *, priority: Optional[int] = 
     return cfg_text, None, []
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §15 first. Contracts it carries: C71.
+# What: Updates one song's flags in midi.cfg and settles.
+# Why: Same settle rule.
+# Record: BUGS.md: 'FIXED (PorySuite side) / PROPOSED (game side) - A harmless midi.cfg change made
+#   the build rebuild every song - 2026-11-15'
 def update_midi_cfg_flags(project_root: str, label: str,
                           priority: Optional[int] = None,
                           reverb: Optional[int] = None,
@@ -620,7 +871,8 @@ def update_midi_cfg_flags(project_root: str, label: str,
     if not os.path.isfile(cfg_path):
         return False
     mid_name = label + '.mid'
-    with open(cfg_path, encoding='utf-8') as f:
+    # newline='' keeps each line's own ending (vanilla midi.cfg is CRLF).
+    with open(cfg_path, encoding='utf-8', newline='') as f:
         lines = f.readlines()
 
     def _apply(flags: list[str]) -> list[str]:
@@ -635,12 +887,13 @@ def update_midi_cfg_flags(project_root: str, label: str,
         head, sep, rest = line.partition(':')
         if not sep or head.strip() != mid_name:
             continue
-        lines[i] = f"{(mid_name + ':').ljust(30)}{' '.join(_apply(rest.split()))}\n"
+        ending = line[len(line.rstrip('\r\n')):] or '\n'
+        lines[i] = f"{(mid_name + ':').ljust(30)}{' '.join(_apply(rest.split()))}{ending}"
         changed = True
         break
 
     if changed:
-        with open(cfg_path, 'w', encoding='utf-8', newline='\n') as f:
+        with open(cfg_path, 'w', encoding='utf-8', newline='') as f:
             f.writelines(lines)
         # Only songs whose flags really changed are left for the build to
         # rebuild (midi_cfg_freshness); this one is, unless its .s already

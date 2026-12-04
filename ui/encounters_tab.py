@@ -165,15 +165,21 @@ class _SlotTable(QWidget):
             grid.setCellWidget(i, 2, combo)
             self._combos.append(combo)
             self._refresh_icon(i)
-            mn = QSpinBox(); mn.setRange(1, 100)
-            mn.setValue(int(mon.get("min_level", 1)))
+            # The range always includes the stored value, so a project's own
+            # level (above 100, or 0) is shown as-is, never clamped.
+            lo = int(mon.get("min_level", 1))
+            hi = int(mon.get("max_level", 1))
+            mn = QSpinBox(); mn.setRange(min(1, lo), max(100, lo))
+            mn.setValue(lo)
             mn.setToolTip(_TIP_MIN)
-            mn.valueChanged.connect(lambda _n, r=i: self._on_level(r))
+            mn.valueChanged.connect(
+                lambda v, r=i: self._on_level(r, "min_level", v))
             grid.setCellWidget(i, 3, mn)
-            mx = QSpinBox(); mx.setRange(1, 100)
-            mx.setValue(int(mon.get("max_level", 1)))
+            mx = QSpinBox(); mx.setRange(min(1, hi), max(100, hi))
+            mx.setValue(hi)
             mx.setToolTip(_TIP_MAX)
-            mx.valueChanged.connect(lambda _n, r=i: self._on_level(r))
+            mx.valueChanged.connect(
+                lambda v, r=i: self._on_level(r, "max_level", v))
             grid.setCellWidget(i, 4, mx)
             ratio = ratios[i] if i < len(ratios) else 0
             ri = QTableWidgetItem(str(ratio))
@@ -189,9 +195,6 @@ class _SlotTable(QWidget):
         grid.horizontalHeader().setSectionResizeMode(
             2, QHeaderView.ResizeMode.Stretch)
         v.addWidget(grid)
-
-    def _mn(self, r):  # the min/max spinboxes
-        return (self._grid.cellWidget(r, 3), self._grid.cellWidget(r, 4))
 
     def relabel_rods(self, labels):
         """Refresh the read-only Rod column (col 1) after a reach change."""
@@ -247,10 +250,9 @@ class _SlotTable(QWidget):
             j = combo.findData(const)
             combo.setEditText(combo.itemText(j) if j >= 0 else "")
 
-    def _on_level(self, r):
-        mn, mx = self._mn(r)
-        self._table["mons"][r]["min_level"] = mn.value()
-        self._table["mons"][r]["max_level"] = mx.value()
+    def _on_level(self, r, key, value):
+        # Only the box the user changed is written.
+        self._table["mons"][r][key] = value
         self._tab._on_edited()
 
 
@@ -913,13 +915,22 @@ class EncountersTab(QWidget):
         map is time-aware."""
         if self._ep is None:
             return 0, []
+        from core.wild_encounter_tod_patch import TodPatchError
+        tod_refusal = None
         try:
             wrote = self._ep.save()
             if self._cap and self._cap.present and any(
                     EncounterProject.is_time_aware(e)
                     for e in self._ep.entries()):
                 from core.wild_encounter_tod_patch import apply as apply_patch
-                apply_patch(self._project_dir, self._cap)
+                try:
+                    apply_patch(self._project_dir, self._cap)
+                except TodPatchError as exc:
+                    # The encounter data itself was saved; only the
+                    # time-of-day engine scaffolding was refused. Show the
+                    # refusal's own explanation, not a generic failure.
+                    _log.warning("Time-of-day patch refused: %s", exc)
+                    tod_refusal = str(exc)
             # Fishing rod reach → the minigame's rod-tier table (only when the
             # user actually changed it; byte-identical otherwise).
             if self._rod_reach_dirty and self._rod_reach is not None:
@@ -931,4 +942,4 @@ class EncountersTab(QWidget):
         for label in list(self._dirty_labels):
             self._paint_row(label, False)
         self._dirty_labels.clear()
-        return (1 if wrote else 0), []
+        return (1 if wrote else 0), ([tod_refusal] if tod_refusal else [])

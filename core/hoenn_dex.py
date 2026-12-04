@@ -395,21 +395,53 @@ def parse(header_text: str, pokemon_c_text: str | None = None) -> HoennDex:
 # Serializing
 # ---------------------------------------------------------------------------
 
-def render_enum_body(dex: HoennDex) -> str:
+def render_enum_body(dex: HoennDex, attached: dict | None = None,
+                     trailing: list | None = None) -> str:
     """The enum body text for ``dex``, boundary comments pinned to the boundary.
+
+    ``attached`` maps a constant to the comment / blank lines (verbatim, with
+    their own newline) that stood directly above it in the file; they travel
+    with that constant. ``trailing`` lines stood after the last constant.
 
     Reproduces the engine's layout exactly for an unedited model, which is what
     makes a no-op save byte-identical.
     """
+    attached = attached or {}
     indent = dex.indent
     out = ["\n"]
+    out.extend(attached.get(_NONE, []))
     out.append(f"{indent}{_NONE},\n")
     for i, const in enumerate(dex.order):
+        out.extend(attached.get(const, []))
         out.append(f"{indent}{const},\n")
         if i + 1 == dex.regional_count:
             for comment in dex.boundary_comments:
                 out.append(f"{indent}{comment}\n")
+    out.extend(trailing or [])
     return "".join(out)
+
+
+def _attached_lines(body: str) -> tuple[dict, list]:
+    """The non-boundary comment and blank lines of an enum body, keyed by the
+    constant they stand above (the parser does not model them, so the writer
+    must carry them itself)."""
+    attached: dict = {}
+    pending: list = []
+    lines = body.splitlines(keepends=True)
+    # The first line is the remainder of the `enum {` line (normally just the
+    # newline the renderer writes itself).
+    for raw in lines[1:] if lines and not lines[0].strip() else lines:
+        line = raw.strip()
+        if not line or (line.startswith("//") and not _is_boundary_comment(line)):
+            pending.append(raw if raw.endswith("\n") else raw + "\n")
+            continue
+        m = _CONST_RE.match(line)
+        if m:
+            if pending:
+                attached.setdefault(m.group(1), []).extend(pending)
+            pending = []
+    # Blank lines left before the closing brace belong to the file's layout.
+    return attached, pending
 
 
 def serialize(header_text: str, dex: HoennDex) -> str:
@@ -421,7 +453,9 @@ def serialize(header_text: str, dex: HoennDex) -> str:
     validate(dex)
 
     start, end, _indent = find_hoenn_enum(header_text)
-    patched = header_text[:start] + render_enum_body(dex) + header_text[end:]
+    attached, trailing = _attached_lines(header_text[start:end])
+    patched = (header_text[:start] + render_enum_body(dex, attached, trailing)
+               + header_text[end:])
 
     last_included = dex.order[dex.regional_count - 1]
 

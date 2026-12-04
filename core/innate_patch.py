@@ -23,7 +23,10 @@ import re
 import logging
 
 _log = logging.getLogger(__name__)
-_re_num_slots = re.compile(r"#define\s+NUM_INNATE_SLOTS\s+(\d+)")
+# NUM_INNATE_SLOTS as a plain number: 4, (4), 0x4, with an optional comment.
+_re_num_slots = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+NUM_INNATE_SLOTS[ \t]+\(?[ \t]*(0[xX][0-9a-fA-F]+|\d+)"
+    r"[ \t]*\)?[ \t]*(?://[^\n]*|/\*.*?\*/)?[ \t]*\r?$", re.M)
 
 
 def _read(path):
@@ -85,7 +88,13 @@ def render_innate_table(rows, slots=None):
         clean = [a for a in (rows.get(species) or []) if a and a != "ABILITY_NONE"]
         if not clean:
             continue
-        clean = clean[:cap]
+        if len(clean) > cap:
+            # More innates than the engine has slots: the C array could not
+            # hold them. Say so in the log rather than drop them silently.
+            _log.warning("innate table: %s lists %d innates but the engine has "
+                         "%d slots; %s not written", species, len(clean), cap,
+                         ", ".join(clean[cap:]))
+            clean = clean[:cap]
         inner = ", ".join(clean)
         body_lines.append("    [{}] = {{ {} }},".format(species, inner))
     if body_lines:
@@ -128,7 +137,7 @@ def get_num_innate_slots(project_root, default=3):
     try:
         m = _re_num_slots.search(_read(ph))
         if m:
-            return int(m.group(1))
+            return int(m.group(1), 0)
     except Exception:
         pass
     return default

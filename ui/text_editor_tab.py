@@ -1034,9 +1034,17 @@ class TextEditorTab(QWidget):
         """Write all dirty entries back to their source files."""
         # Flush current editor first
         self._flush_editor()
-        self._index.save()
+        failed = self._index.save()
         # Refresh tree to clear dirty indicators
         self._populate_tree()
+        if failed:
+            # They stay dirty (amber) so nothing is lost; say which.
+            shown = ", ".join(failed[:15]) + (" ..." if len(failed) > 15 else "")
+            QMessageBox.warning(
+                self, "Some Text Was Not Saved",
+                f"{len(failed)} text entr{'y' if len(failed) == 1 else 'ies'} "
+                f"could not be written to the project files and are still "
+                f"marked as unsaved:\n\n{shown}")
 
     def flush_editor(self) -> None:
         """Commit the currently-open editor's text into its TextEntry.

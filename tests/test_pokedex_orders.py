@@ -405,17 +405,13 @@ class PokedexOrdersVanillaSmokeTest(unittest.TestCase):
             with open(orders_path, encoding="utf-8") as f:
                 after = f.read()
 
-            # Vanilla's alphabetical order already satisfies the sort
-            # spec, so that array must be byte-identical — comments
-            # inside it included.
-            alpha_before = _extract_array(before, "gPokedexOrder_Alphabetical")
-            alpha_after = _extract_array(after, "gPokedexOrder_Alphabetical")
-            self.assertEqual(alpha_before, alpha_after)
+            # Vanilla's arrays are already sorted for its data, and ties
+            # keep the order the file has, so nothing changes at all —
+            # comments inside the arrays included.
+            self.assertEqual(after, before)
             self.assertIn("// Actual pokemon start here.", after)
 
             sizes = po.parse_dex_entry_sizes(root)
-            enum = po.parse_national_dex_enum(root)
-            index = {c: i for i, c in enumerate(enum)}
 
             for array, key in (("gPokedexOrder_Weight", "weight"),
                                ("gPokedexOrder_Height", "height")):
@@ -424,8 +420,9 @@ class PokedexOrdersVanillaSmokeTest(unittest.TestCase):
                 # Same membership, every entry exactly once.
                 self.assertEqual(sorted(order_before), sorted(order_after))
                 self.assertEqual(len(order_after), len(set(order_after)))
-                # Ascending by value, ties in dex order.
-                keys = [(sizes[c][key], index[c]) for c in order_after]
+                # Ascending by value (ties keep the file's order, which in
+                # vanilla is NOT national-dex order).
+                keys = [sizes[c][key] for c in order_after]
                 self.assertEqual(keys, sorted(keys))
 
             # The type array and everything after it is untouched.

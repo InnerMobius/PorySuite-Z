@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 14, 7 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """
 Voicegroups Tab for the PorySuite-Z Sound Editor.
 
@@ -11,7 +24,6 @@ from __future__ import annotations
 
 import copy
 import logging
-import os
 from typing import Optional
 
 from PyQt6.QtCore import Qt, pyqtSignal
@@ -1328,6 +1340,16 @@ class VoicegroupsTab(QWidget):
             f"D {inst.decay}, S {inst.sustain}, R {inst.release})" for inst in silent))
         self._silent_row.setVisible(True)
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §14 first. Contracts it carries: C70.
+    # What: The Sort button: plans the whole sort (voicegroup_sort.prepare) before anything is
+    #   written, shows the plan, asks with No as the default, then renumbers every song on the
+    #   voicegroup (apply_sort) and marks the voicegroup unsaved.
+    # Why: The slot number IS the instrument; a sort that cannot carry every song must refuse
+    #   before writing (CHANGELOG 2026-11-18).
+    # Record: BUGS.md: 'PorySuite: owner-authorized music correction pass — three audit regressions
+    #   and protection gaps — FIXED 2026-12-04'
     def _on_sort_slots(self) -> None:
         """Put the current voicegroup's instruments in alphabetical order.
 
@@ -1924,92 +1946,41 @@ class VoicegroupsTab(QWidget):
         """Check if any voicegroups have been modified."""
         return len(self._dirty_voicegroups) > 0
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §14 first. Contracts it carries: C68, C69.
+    # What: Writes only the voicegroups marked changed into voice_groups.inc, in place, after a
+    #   verified backup; a failure leaves the edits pending.
+    # Why: Something overwrote 17 slots of a voicegroup (OPEN 2026-11-18); round 3 of the
+    #   preserve-unknown audit made the write patch only changed slot values.
+    # Record: BUGS.md: 'PorySuite: owner-authorized music correction pass — three audit regressions
+    #   and protection gaps — FIXED 2026-12-04'
+    # Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+    #   and standing rules — FIXED 2026-12-04'
     def save_to_disk(self):
-        """Write the full voice_groups.inc file to disk."""
+        """Write the edited voicegroups into voice_groups.inc, in place.
+
+        Only the voicegroups marked dirty are touched, and in them only the
+        slot lines whose values changed (core.sound.voicegroup_writer). The
+        file is backed up first; if the backup fails, or an edited slot holds
+        something that cannot be written back without loss, nothing is
+        written and the edits stay pending -- the caller reports the error.
+        """
         if not self._voicegroup_data or not self._project_root:
             return
 
-        out_path = os.path.join(
-            self._project_root, 'sound', 'voice_groups.inc')
-
-        # ── Preserve .include lines from the original file ──────────
-        # The file may contain lines like:
-        #   .include "sound/cry_tables.inc"
-        # inserted between voicegroup blocks.  We record which VG label
-        # each include appeared *after* so we can re-insert them.
-        include_after: dict[str, list[str]] = {}   # vg_name -> [include lines]
-        includes_before_first: list[str] = []       # includes before any VG
-        if os.path.isfile(out_path):
-            try:
-                with open(out_path, 'r', encoding='utf-8') as f:
-                    last_vg = None
-                    for raw in f:
-                        stripped = raw.strip()
-                        if stripped.endswith('::'):
-                            last_vg = stripped.rstrip(':')
-                        elif stripped.startswith('.include'):
-                            if last_vg is None:
-                                includes_before_first.append(stripped)
-                            else:
-                                include_after.setdefault(
-                                    last_vg, []).append(stripped)
-            except OSError:
-                pass
-
-        # ── Build output ────────────────────────────────────────────
-        lines = []
-        if includes_before_first:
-            lines.extend(includes_before_first)
-            lines.append("")
-
-        for vg_name in sorted(self._voicegroup_data.voicegroups.keys()):
-            vg = self._voicegroup_data.voicegroups[vg_name]
-            lines.append(f"\t.align 2")
-            lines.append(f"{vg_name}::")
-
-            for inst in vg.instruments:
-                line = self._instrument_to_asm(inst)
-                lines.append(f"\t{line}")
-
-            lines.append("")  # blank line between voicegroups
-
-            # Re-insert any .include lines that were after this VG
-            if vg_name in include_after:
-                for inc_line in include_after[vg_name]:
-                    lines.append(inc_line)
-                lines.append("")
-
-        # ── Back up what is on disk BEFORE overwriting it ───────────
-        # This writes the WHOLE file from memory -- every voicegroup, every
-        # slot -- so a wrong or stale in-memory state overwrites the lot,
-        # silently and without a diff. Nothing else kept a copy: src/ gets
-        # backups and data/event_scripts.s gets backups, sound/ got none.
-        # On 2026-11-18 seventeen slots of one voicegroup were overwritten
-        # and the committed copy in git was the only surviving record of
-        # what had been there.
-        #
-        # The copy goes into PorySuite's cache, never the game tree, and is
-        # verified byte for byte. If it cannot be made, NOTHING is written
-        # and the dirty flags stay set: an unsaved edit can be made again,
-        # an overwritten voicegroup cannot. The caller reports the failure.
-        if os.path.isfile(out_path):
-            from core.sound.song_sync import backup_song_file
-            try:
-                backup_path = backup_song_file(
-                    self._project_root, out_path, why='voicegroup_backups')
-            except OSError as exc:
-                _log.error(
-                    "voice_groups.inc NOT written — could not back it up "
-                    "first: %s", exc)
-                raise OSError(
-                    "voice_groups.inc was not saved: the existing file could "
-                    f"not be backed up first ({exc}). Nothing was changed on "
-                    "disk, and the edits are still pending.") from exc
-            _log.info("Backed up voice_groups.inc to %s", backup_path)
-
-        with open(out_path, 'w', encoding='utf-8', newline='\n') as f:
-            f.write('\n'.join(lines))
-            f.write('\n')
+        from core.sound.voicegroup_writer import write_voicegroups_in_place
+        try:
+            out_path = write_voicegroups_in_place(
+                self._project_root, self._voicegroup_data.voicegroups,
+                set(self._dirty_voicegroups))
+        except OSError as exc:
+            _log.error("voice_groups.inc NOT written: %s", exc)
+            raise
+        except ValueError as exc:
+            _log.error("voice_groups.inc NOT written: %s", exc)
+            raise OSError(
+                f"voice_groups.inc was not saved: {exc}") from exc
 
         self._dirty_voicegroups.clear()
         self._dirty_slots.clear()
@@ -2022,60 +1993,7 @@ class VoicegroupsTab(QWidget):
             for col in range(self._slot_tree.columnCount()):
                 item.setBackground(col, QColor(0, 0, 0, 0))
         self._slots_group.setStyleSheet("")
-        _log.info("Wrote voice_groups.inc (%d voicegroups)",
-                  len(self._voicegroup_data.voicegroups))
-
-    @staticmethod
-    def _instrument_to_asm(inst) -> str:
-        """Convert an Instrument back to its assembly macro line."""
-        vt = inst.voice_type
-
-        if vt in ('voice_directsound', 'voice_directsound_no_resample',
-                   'voice_directsound_alt'):
-            return (f"{vt} {inst.base_midi_key}, {inst.pan}, "
-                    f"{inst.sample_label}, "
-                    f"{inst.attack}, {inst.decay}, "
-                    f"{inst.sustain}, {inst.release}")
-
-        # PSG (square/noise/wave) voices: force the ADSR into the only ranges the
-        # Game Boy hardware accepts (attack/decay/release 0-7, sustain 0-15). A
-        # leaked DirectSound 0-255 value here makes a short effect fade in over
-        # ~a minute = dead silent (the voicegroup-013 `attack 255` noise bug);
-        # the converter maps it to its CGB equivalent so it can never be written.
-        from core.sound.sound_constants import clamp_psg_envelope
-        a, d, s, r = clamp_psg_envelope(
-            inst.attack, inst.decay, inst.sustain, inst.release)
-
-        if vt in ('voice_square_1', 'voice_square_1_alt'):
-            return (f"{vt} {inst.base_midi_key}, {inst.pan}, "
-                    f"{inst.sweep}, {inst.duty_cycle}, "
-                    f"{a}, {d}, {s}, {r}")
-
-        if vt in ('voice_square_2', 'voice_square_2_alt'):
-            return (f"{vt} {inst.base_midi_key}, {inst.pan}, "
-                    f"{inst.duty_cycle}, "
-                    f"{a}, {d}, {s}, {r}")
-
-        if vt in ('voice_programmable_wave',
-                   'voice_programmable_wave_alt'):
-            return (f"{vt} {inst.base_midi_key}, {inst.pan}, "
-                    f"{inst.wave_label}, "
-                    f"{a}, {d}, {s}, {r}")
-
-        if vt in ('voice_noise', 'voice_noise_alt'):
-            return (f"{vt} {inst.base_midi_key}, {inst.pan}, "
-                    f"{inst.period}, "
-                    f"{a}, {d}, {s}, {r}")
-
-        if vt == 'voice_keysplit':
-            return (f"{vt} {inst.target_voicegroup}, "
-                    f"{inst.keysplit_table}")
-
-        if vt == 'voice_keysplit_all':
-            return f"{vt} {inst.target_voicegroup}"
-
-        # Fallback — shouldn't happen
-        return f"@ unknown voice type: {vt}"
+        _log.info("Wrote %s in place", out_path)
 
     # ═══════════════════════════════════════════════════════════════════════
     # Public API

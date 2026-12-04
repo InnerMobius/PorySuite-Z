@@ -82,7 +82,7 @@ class TilesetRenamer:
         tilesets = []
         if not os.path.exists(self.graphics_h):
             raise FileNotFoundError(self.graphics_h)
-        with open(self.graphics_h) as f:
+        with open(self.graphics_h, encoding='utf-8') as f:
             for line in f:
                 m = TILESET_REGEX.search(line)
                 if m:
@@ -109,30 +109,44 @@ class TilesetRenamer:
                 raise FileExistsError(new_path)
             os.rename(old_path, new_path)
 
-        repls: List[Tuple[str, str]] = []
+        # Whole identifiers / whole folder names only. Plain substring
+        # replacement renaming `Cave` also rewrote gTileset_CaveDeep,
+        # gMetatiles_CaveDeep and secondary/cave_deep — another tileset's.
+        whole: List[Tuple[str, str]] = []
+        # Prefix-shaped names, matched with their trailing separator so
+        # `METATILE_Cave_` never matches `METATILE_CaveDeep_`. The door
+        # animation path stays a plain substring on purpose: it must keep
+        # matching the files `_rename_door_anim_files` moves (same rule).
+        plain: List[Tuple[str, str]] = []
         if old_folder != new_folder:
-            repls.append((f'secondary/{old_folder}', f'secondary/{new_folder}'))
+            whole.append((f'secondary/{old_folder}', f'secondary/{new_folder}'))
         short_old = _get_short_name(old_folder)
         short_new = _get_short_name(new_folder)
         if short_old != short_new:
-            repls.append((f'door_anims/{short_old}', f'door_anims/{short_new}'))
+            plain.append((f'door_anims/{short_old}', f'door_anims/{short_new}'))
         if old_label != new_label:
-            repls.extend([
+            whole.extend([
                 (f'gTilesetTiles_{old_label}', f'gTilesetTiles_{new_label}'),
                 (f'gTilesetPalettes_{old_label}', f'gTilesetPalettes_{new_label}'),
                 (f'gMetatiles_{old_label}', f'gMetatiles_{new_label}'),
                 (f'gMetatileAttributes_{old_label}', f'gMetatileAttributes_{new_label}'),
                 (f'gTileset_{old_label}', f'gTileset_{new_label}'),
-                (f'METATILE_{old_label}', f'METATILE_{new_label}'),
             ])
+            plain.append((f'METATILE_{old_label}_', f'METATILE_{new_label}_'))
         files = [self.graphics_h, self.metatiles_h, self.headers_h,
                  self.tileset_rules, self.layouts_json,
                  os.path.join(self.root_dir, 'include', 'constants', 'metatile_labels.h')]
         for path in files:
             if os.path.exists(path):
-                replace_in_file(path, repls)
+                if whole:
+                    replace_in_file(path, whole, whole_word=True)
+                if plain:
+                    replace_in_file(path, plain)
         self._rename_door_anim_files(old_label, new_label, old_folder, new_folder)
-        replace_repo_wide(self.root_dir, repls)
+        if whole:
+            replace_repo_wide(self.root_dir, whole, whole_word=True)
+        if plain:
+            replace_repo_wide(self.root_dir, plain)
 
     # ── door animations: plan, validate, then move with rollback ─────────
     # The three matching rules below are the ORIGINAL ones, unchanged — the

@@ -26,6 +26,9 @@ import logging
 import os
 import re
 
+from core.c_initializer import (c_find_indexed_entries, c_line_span,
+                                c_matching_brace, c_table_body)
+
 
 def _read(p):
     with open(p, "r", encoding="utf-8") as f:
@@ -319,10 +322,7 @@ def wire_form_table(project_root, table_name, members):
     hdr = "// Per-base alternate-form species tables (PorySuite-Z form system).\n\n"
     if os.path.isfile(fst):
         t = _read(fst)
-        pat = re.compile(
-            r"static const u16 " + re.escape(table_name) + r"\[\] = \{.*?\};\n",
-            re.DOTALL)
-        new = pat.sub(block, t, count=1) if pat.search(t) else t.rstrip() + "\n\n" + block
+        new = _patch_form_species_table(t, table_name, members, block)
         if new != t:
             _write(fst, new); changed["form_species_tables.h"] = True
     else:
@@ -354,6 +354,46 @@ def wire_form_table(project_root, table_name, members):
     return changed
 
 
+def _patch_form_species_table(text, table_name, members, block):
+    """Return *text* with *table_name* listing *members*, changing as little
+    as possible: comments, preprocessor lines and any other line inside the
+    table stay where they are; only the member lines are refilled in order.
+    A missing table is appended as *block*."""
+    span = c_table_body(text, r"\b" + re.escape(table_name) + r"\s*\[\s*\]\s*=")
+    if span is None:
+        return text.rstrip() + "\n\n" + block
+    open_i, close_i = span
+    body = text[open_i + 1:close_i]
+    lines = body.split("\n")
+    member_re = re.compile(r"^\s*(SPECIES_\w+)\s*,\s*$")
+    slots = [i for i, ln in enumerate(lines) if member_re.match(ln)]
+    current = [member_re.match(lines[i]).group(1) for i in slots]
+    if current == list(members):
+        return text
+    indent = re.match(r"\s*", lines[slots[0]]).group(0) if slots else "    "
+    new_lines = [f"{indent}{m}," for m in members]
+    if slots:
+        out = []
+        last = slots[-1]
+        fill = iter(new_lines)
+        for i, ln in enumerate(lines):
+            if i in slots:
+                nxt = next(fill, None)
+                if nxt is not None:
+                    out.append(nxt)
+            else:
+                out.append(ln)
+            if i == last:
+                out.extend(fill)
+        lines = out
+    else:
+        # no member lines yet: put them before the terminator line
+        end_i = next((i for i, ln in enumerate(lines)
+                      if "FORM_SPECIES_END" in ln), len(lines) - 1)
+        lines[end_i:end_i] = new_lines
+    return text[:open_i + 1] + "\n".join(lines) + text[close_i:]
+
+
 def _insert_first_entry(text, array_name, entry):
     """Insert *entry* as the FIRST element of a designated-initializer array
     (right after its opening brace). Designated indices are order-independent,
@@ -373,14 +413,9 @@ def _upsert_first_entry(text, array_name, entry):
     value replaces it instead of duplicating the key. Idempotent."""
     if entry in text:
         return text
-    key = entry[:entry.index("]") + 1]  # "[SPECIES_X]" or "[SPECIES_X - 1]"
-    # Drop the stale row. The value may span MULTIPLE lines (e.g. a tutor bitmask:
-    # `TUTOR(A)\n | TUTOR(B),`), so match non-greedily through newlines up to the
-    # `,` that ends the entry (followed by the next `[index]` or the closing `}`).
-    # A single-line `[^\n]*` here would leave a stale multi-line entry behind and
-    # duplicate the key. Mirrors _remove_indexed_entry.
-    text = re.sub(r"[ \t]*" + re.escape(key) + r"\s*=\s*.*?,\n(?=\s*(?:\[|\}))",
-                  "", text, count=1, flags=re.DOTALL)
+    token = entry[1:entry.index("]")]  # "SPECIES_X" or "SPECIES_X - 1"
+    # Drop the stale row (its value may span lines, e.g. a tutor bitmask).
+    text = _remove_indexed_entry(text, token, 1)
     return _insert_first_entry(text, array_name, entry)
 
 
@@ -729,8 +764,11 @@ def _write_species_graphics(project_root, sym, slug, image=False, palette=False)
         add[f"gMonShinyPalette_{sym}"] = {"png": f"{folder}/shiny.pal"}
     changed = False
     for k, v in add.items():
-        if d.get(k) != v:
-            d[k] = v
+        old = d.get(k)
+        # Merge into an existing record: only the png path is ours to set.
+        new = {**old, **v} if isinstance(old, dict) else v
+        if old != new:
+            d[k] = new
             changed = True
     if changed:
         with open(p, "w", encoding="utf-8", newline='\n') as f:
@@ -793,21 +831,24 @@ def create_form(project_root, base_const, suffix, stats,
 
 
 def _remove_block(text, index_token):
-    """Remove a designated `[index] =\\n{ ... },` initializer block. The block has
-    no nested newline-`},` (struct fields + inline `.types = {..}` are one-liners),
-    so a non-greedy match to the first `\\n    },` close is exact."""
-    pat = re.compile(r"[ \t]*\[" + re.escape(index_token) + r"\] =\n\s*\{.*?\n\s*\},\n",
-                     re.DOTALL)
-    return pat.sub("", text, count=1)
+    """Remove a designated `[index] = { ... },` initializer block (nested
+    initializers included)."""
+    return _remove_indexed_entry(text, index_token, 1)
 
 
 def _remove_indexed_entry(text, index_token, count=0):
-    """Remove `[index] = <value>,` rows (value may span lines, e.g. a tutor
-    bitmask). count=0 removes every matching row (the icon file has two)."""
-    pat = re.compile(
-        r"[ \t]*\[" + re.escape(index_token) + r"\]\s*=\s*.*?,\n(?=\s*(?:\[|\}))",
-        re.DOTALL)
-    return pat.sub("", text, count=count)
+    """Remove `[index] = <value>,` rows. The value is walked with real C
+    bracket/comment awareness, so it may span lines (a tutor bitmask), hold
+    nested braces, or be followed by a comment or by rows of a positional
+    table without taking any neighbouring row with it. count=0 removes every
+    matching row (the icon file has two)."""
+    spans = c_find_indexed_entries(text, index_token)
+    if count:
+        spans = spans[:count]
+    for start, end in reversed(spans):
+        s, e = c_line_span(text, start, end)
+        text = text[:s] + text[e:]
+    return text
 
 
 def _remove_line(text, prefix_pat):
@@ -956,6 +997,14 @@ def delete_form(project_root, form_const):
         ))
     orphans = [s for s in _cap_full
                if not re.search(r"\b" + re.escape(s) + r"\b", _tbl_blob)]
+    # Never drop a symbol that any OTHER source file still names (a project's
+    # own table, script or engine code): only the two declaration files below
+    # may mention a true orphan.
+    if orphans:
+        orphans = [s for s in orphans
+                   if not _symbol_used_elsewhere(project_root, s, (
+                       pf("src", "data", "graphics", "pokemon.h"),
+                       pf("include", "graphics.h")))]
     if orphans:
         # externs (graphics.h) + INCBINs (pokemon.h)
         for rel in ("src/data/graphics/pokemon.h", "include/graphics.h"):
@@ -990,6 +1039,29 @@ def delete_form(project_root, form_const):
 
 
 # ── Linking an EXISTING species as a form (no new species created) ───────────
+
+
+def _symbol_used_elsewhere(project_root, symbol, skip_paths):
+    """True when *symbol* appears in any .c/.h/.s/.inc file under src/,
+    include/ or data/ other than *skip_paths*."""
+    skip = {os.path.normcase(os.path.abspath(p)) for p in skip_paths}
+    pat = re.compile(r"\b" + re.escape(symbol) + r"\b")
+    for top in ("src", "include", "data"):
+        base = os.path.join(project_root, top)
+        for dirpath, _dirs, files in os.walk(base):
+            for name in files:
+                if not name.endswith((".c", ".h", ".s", ".inc")):
+                    continue
+                path = os.path.join(dirpath, name)
+                if os.path.normcase(os.path.abspath(path)) in skip:
+                    continue
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        if pat.search(fh.read()):
+                            return True
+                except OSError:
+                    continue
+    return False
 
 
 def form_family_of(project_root, species_const):
@@ -1094,18 +1166,33 @@ def wire_form_change_table(project_root, species_const, entries):
            '#include "constants/flags.h"\n'
            '#include "constants/battle.h"\n\n')
 
+    raw_now = _read(fct) if os.path.isfile(fct) else ""
+    old_span, old_rows, old_other = _fc_rows(raw_now, table_name)
+    # A row's fields past the third are not edited by the UI: carry them over
+    # from the existing row with the same method/target/param.
+    extras = {tuple(r[:3]): r[3:] for r in old_rows if len(r) > 3}
+    new_rows = []
+    for e in entries:
+        f = [str(e["method"]), str(e["target"]), str(e.get("param", "0"))]
+        new_rows.append(f + list(e.get("extra") or extras.get(tuple(f), [])))
+    table_same = old_span is not None and new_rows == old_rows
+    if not table_same and new_rows and old_span is not None and old_other:
+        raise RuntimeError(
+            f"{table_name} in form_change_tables.h contains comments or "
+            "preprocessor lines that PorySuite cannot keep when it rewrites the "
+            "table, so the form-change rules were NOT saved. Edit the table by "
+            "hand, or remove those lines and try again.")
+
     block = None
     if entries:
-        rows = "".join(
-            "    {{{}, {}, {}}},\n".format(e["method"], e["target"], e.get("param", "0"))
-            for e in entries)
+        rows = "".join("    {" + ", ".join(r) + "},\n" for r in new_rows)
         block = (f"static const struct FormChange {table_name}[] = {{\n"
                  f"{rows}    {{FORM_CHANGE_END}},\n}};\n")
 
     # 1. form_change_tables.h — create / replace / remove the table block. The
     #    header (comment + the FORM_CHANGE_* include) is normalized every call so
     #    the file is self-contained — pokemon.c does not include form_change_types.h.
-    raw = _read(fct) if os.path.isfile(fct) else ""
+    raw = raw_now
     body = re.sub(r'\A// Per-species[^\n]*\n', "", raw)
     body = re.sub(
         r'#include "constants/(form_change_types|items|weather|flags|battle)\.h"\n',
@@ -1120,7 +1207,7 @@ def wire_form_change_table(project_root, species_const, entries):
     else:
         body = pat.sub("", body, count=1)
     new = (hdr + body) if body.strip() else ""
-    if new != raw:
+    if new != raw and not table_same:
         _write(fct, new); changed["form_change_tables.h"] = True
 
     # 2. include in pokemon.c before species_info.h (once; only when a table exists)
@@ -1182,23 +1269,65 @@ def set_form_change(project_root, species_const, entries):
     return wire_form_change_table(project_root, species_const, entries)
 
 
+def _fc_rows(text, table_name):
+    """``(span, rows, has_other)`` for a form-change table: ``rows`` is a
+    list of field lists (FORM_CHANGE_END excluded), ``has_other`` is True when
+    the body holds anything besides rows (comments, preprocessor lines).
+    ``span`` is None when the table is absent."""
+    span = c_table_body(text, r"\b" + re.escape(table_name) + r"\s*\[\s*\]\s*=")
+    if span is None:
+        return None, [], False
+    open_i, close_i = span
+    rows = []
+    rest = []
+    i = open_i + 1
+    while i < close_i:
+        if text[i] == "{":
+            j = c_matching_brace(text, i)
+            fields = _split_top_level(text[i + 1:j])
+            if fields and fields[0] != "FORM_CHANGE_END":
+                rows.append(fields)
+            i = j + 1
+            continue
+        rest.append(text[i])
+        i += 1
+    other = re.sub(r"[\s,]", "", "".join(rest))
+    return span, rows, bool(other)
+
+
+def _split_top_level(s):
+    """Split a C initializer list on its top-level commas."""
+    out, depth, cur = [], 0, ""
+    for ch in s:
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        if ch == "," and depth == 0:
+            out.append(cur.strip())
+            cur = ""
+        else:
+            cur += ch
+    if cur.strip():
+        out.append(cur.strip())
+    return out
+
+
 def read_form_changes(project_root, species_const):
     """Parse a species' current in-game form-change entries from
     form_change_tables.h. Returns a list of {method, target, param} (strings);
-    empty if the species has no table."""
+    a row with more than three fields also carries them under ``extra``.
+    Empty if the species has no table."""
     fct = os.path.join(project_root, "src", "data", "pokemon", "form_change_tables.h")
     if not os.path.isfile(fct):
         return []
-    m = re.search(re.escape(_fc_table_name(species_const)) + r"\[\] = \{(.*?)\};",
-                  _read(fct), re.DOTALL)
-    if not m:
-        return []
+    _span, rows, _other = _fc_rows(_read(fct), _fc_table_name(species_const))
     out = []
-    for row in re.finditer(r"\{([^}]*)\}", m.group(1)):
-        parts = [p.strip() for p in row.group(1).split(",") if p.strip()]
-        if not parts or parts[0] == "FORM_CHANGE_END":
-            continue
-        out.append({"method": parts[0],
-                    "target": parts[1] if len(parts) > 1 else "",
-                    "param": parts[2] if len(parts) > 2 else "0"})
+    for parts in rows:
+        e = {"method": parts[0],
+             "target": parts[1] if len(parts) > 1 else "",
+             "param": parts[2] if len(parts) > 2 else "0"}
+        if len(parts) > 3:
+            e["extra"] = parts[3:]
+        out.append(e)
     return out

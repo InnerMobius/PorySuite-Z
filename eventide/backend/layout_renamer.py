@@ -23,12 +23,12 @@ class LayoutRenamer:
     def load_layouts(self) -> dict:
         if not os.path.exists(self.layouts_json):
             raise FileNotFoundError(self.layouts_json)
-        with open(self.layouts_json) as f:
+        with open(self.layouts_json, encoding='utf-8') as f:
             return json.load(f)
 
     def save_layouts(self):
-        with open(self.layouts_json, 'w', newline='\n') as f:
-            json.dump(self.data, f, indent=2)
+        with open(self.layouts_json, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(self.data, f, indent=2, ensure_ascii=False)
             f.write('\n')
 
     def get_layouts(self) -> List[dict]:
@@ -37,8 +37,9 @@ class LayoutRenamer:
     def rename_layout(self, old_id: str, new_id: str, *, new_folder: str = None,
                       primary_tileset: str = None, secondary_tileset: str = None):
         layout = None
+        # .get: vanilla layouts.json holds empty {} placeholder entries.
         for l in self.data.get('layouts', []):
-            if l['id'] == old_id:
+            if l.get('id') == old_id:
                 layout = l
                 break
         if layout is None:
@@ -98,12 +99,16 @@ class LayoutRenamer:
                 continue
             path = os.path.join(root, 'map.json')
             try:
-                with open(path) as f:
+                with open(path, encoding='utf-8') as f:
                     data = json.load(f)
-                if data.get('layout') == layout_id:
-                    matches.append(path)
             except Exception:
+                # A map that cannot be read MIGHT use this layout. Counting it
+                # keeps delete/clean from removing a layout still in use; it
+                # used to be skipped, so the layout looked unused.
+                matches.append(path)
                 continue
+            if data.get('layout') == layout_id:
+                matches.append(path)
         return matches
 
     def _layout_folder(self, layout: dict) -> str:
@@ -163,8 +168,9 @@ class LayoutRenamer:
 
     def delete_layout(self, layout_id: str):
         layout = None
+        # .get: vanilla layouts.json holds empty {} placeholder entries.
         for l in self.data.get('layouts', []):
-            if l['id'] == layout_id:
+            if l.get('id') == layout_id:
                 layout = l
                 break
         if layout is None:

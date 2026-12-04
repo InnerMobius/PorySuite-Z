@@ -139,12 +139,15 @@ REFACTORS: List[Dict] = [
 
 
 def _read(path: str) -> str:
-    with open(path, encoding="utf-8", errors="replace") as f:
+    # surrogateescape: a byte that is not UTF-8 survives the round trip
+    # instead of being written back as a replacement character.
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
         return f.read()
 
 
 def _write(path: str, content: str) -> None:
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
+    with open(path, "w", encoding="utf-8", errors="surrogateescape",
+              newline="\n") as f:
         f.write(content)
 
 
@@ -162,8 +165,18 @@ def _self_repair_concatenated_defines(text: str) -> str:
     expand to include the whole next line). Line-based logic in the
     current patcher prevents new corruption, but old projects that
     survived the bad versions still need this repair on next apply.
+
+    Only that corruption shape is split: a line that is itself a
+    ``#define`` with a second ``#define`` glued straight onto its value. A
+    ``//#define`` in a comment (or any other line) is left exactly as is.
     """
-    return re.sub(r"(\S)(#define\b)", r"\1\n\2", text)
+    glued = re.compile(r"^([ \t]*#[ \t]*define\b[^\n]*?[\w)])(#define\b)",
+                       re.MULTILINE)
+    while True:
+        fixed = glued.sub(r"\1\n\2", text)
+        if fixed == text:
+            return text
+        text = fixed
 
 
 def _ensure_palette_data(project_root: str, refactor: Dict) -> bool:
@@ -1006,32 +1019,27 @@ def _repair_legacy_c_palette_loads(
     CreateSprite(...)``) — ``agbcc`` rejects it outright — and the pair was
     re-injected on every run, duplicating itself.
 
-    This converts every affected function to the C89-legal comma-expression
-    form: duplicate ``extern`` declarations collapse to one, the standalone
+    This converts every affected site to the C89-legal comma-expression
+    form: the stacked ``extern`` declarations collapse to one, the injected
     ``LoadSpritePalette`` statement(s) are removed, and the load is folded
-    into the ``CreateSprite`` call via the comma operator.  Idempotent — a
-    file with no standalone ``LoadSpritePalette(&gSpritePalette_FldEff_*)``
-    line is left untouched.
+    into the ``CreateSprite`` call below them via the comma operator.  Only
+    that injected shape (pairs directly above a one-line create call) is
+    touched; idempotent.
 
     Returns ``(changed_files, messages)``.
     """
     changed: List[str] = []
     messages: List[str] = []
 
-    standalone_load = re.compile(
-        r"^[ \t]*LoadSpritePalette\(&(gSpritePalette_FldEff_\w+)\);[ \t]*$",
-        re.MULTILINE,
-    )
-    standalone_load_nl = re.compile(
-        r"^[ \t]*LoadSpritePalette\(&gSpritePalette_FldEff_\w+\);[ \t]*\n",
-        re.MULTILINE,
-    )
-    create_after = re.compile(
-        r"^[^\n]*CreateSprite[A-Za-z_]*\s*\([^\n]*$", re.MULTILINE,
-    )
-    dup_extern = re.compile(
-        r"(^[ \t]*extern const struct SpritePalette "
-        r"gSpritePalette_FldEff_\w+;[ \t]*\n)\1",
+    # The injected shape: one or more `extern …; LoadSpritePalette(&…);` pairs
+    # (the same symbol) stacked directly above a one-line CreateSprite* call.
+    # Only that exact shape is repaired; a LoadSpritePalette line anywhere
+    # else is the project's own code and is left alone.
+    injected = re.compile(
+        r"^(?P<pairs>(?:[ \t]*extern const struct SpritePalette "
+        r"(?P<sym>gSpritePalette_FldEff_\w+);[ \t]*\n"
+        r"[ \t]*LoadSpritePalette\(&(?P=sym)\);[ \t]*\n)+)"
+        r"(?P<create>[^\n]*CreateSprite[A-Za-z_]*\s*\([^\n]*)$",
         re.MULTILINE,
     )
 
@@ -1048,40 +1056,19 @@ def _repair_legacy_c_palette_loads(
                 text = _read(abs_path)
             except OSError:
                 continue
-            if not standalone_load.search(text):
+            if "LoadSpritePalette(&gSpritePalette_FldEff_" not in text:
                 continue                     # no legacy mangle in this file
 
             rel = os.path.relpath(abs_path, project_root).replace("\\", "/")
 
-            # 1. Pair each standalone LoadSpritePalette with the CreateSprite
-            #    line it was injected above (the next such line).
-            pairs: List[Tuple[str, str]] = []
-            for m in standalone_load.finditer(text):
-                sym = m.group(1)
-                cm = create_after.search(text, m.end())
-                if cm:
-                    pairs.append((cm.group(0), sym))
+            def _repair(m):
+                wrapped = _comma_wrap_create_line(m.group("create"), m.group("sym"))
+                if not wrapped:
+                    return m.group(0)        # can't fold it in: leave as is
+                extern = m.group("pairs").split("\n", 1)[0] + "\n"
+                return extern + wrapped
 
-            # 2. Strip every standalone LoadSpritePalette statement line.
-            new_text = standalone_load_nl.sub("", text)
-
-            # 3. Collapse runs of duplicate `extern` declarations to one.
-            while True:
-                collapsed = dup_extern.sub(r"\1", new_text, count=1)
-                if collapsed == new_text:
-                    break
-                new_text = collapsed
-
-            # 4. Fold each load into its CreateSprite call as a comma
-            #    expression.  Steps 2-3 only removed *other* lines, so the
-            #    create line text is unchanged and still findable.
-            for create_line, sym in pairs:
-                if create_line not in new_text:
-                    continue                 # already wrapped this pass
-                wrapped = _comma_wrap_create_line(create_line, sym)
-                if wrapped and wrapped != create_line:
-                    new_text = new_text.replace(create_line, wrapped, 1)
-
+            new_text = injected.sub(_repair, text)
             if new_text != text:
                 _write(abs_path, new_text)
                 changed.append(rel)
@@ -1095,15 +1082,25 @@ def _repair_legacy_c_palette_loads(
 class _FldeffTagAllocator:
     """Assigns unique FLDEFF_PAL_TAG_FLDEFF_* values from the 0x1302+ range.
 
-    Pre-claims every value used by the explicit REFACTORS list plus any
-    reserved-namespace values (currently `0x1200` for TAG_WEATHER_START).
+    Pre-claims every value used by the explicit REFACTORS list, any
+    reserved-namespace values (currently `0x1200` for TAG_WEATHER_START),
+    and every hex value a ``FLDEFF_PAL_TAG_*`` define in the project's
+    field_effects.h already uses (an earlier apply's tags, or the
+    project's own), so a re-apply never hands out a tag already taken.
     Subsequent `allocate()` calls return the next free slot.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, project_root: str) -> None:
         self._used = set(_RESERVED_TAG_VALUES)
         for r in REFACTORS:
             self._used.add(r["tag_value"])
+        fe_path = os.path.join(project_root, "include", "constants",
+                               "field_effects.h")
+        if os.path.isfile(fe_path):
+            for m in re.finditer(
+                    r"^[ \t]*#[ \t]*define[ \t]+FLDEFF_PAL_TAG_\w+[ \t]+"
+                    r"\(?(0x[0-9A-Fa-f]+)", _read(fe_path), re.MULTILINE):
+                self._used.add(int(m.group(1), 16))
         self._next = 0x1302  # first slot after Shadow (0x1300) + SurfBlob (0x1301)
 
     def allocate(self) -> int:
@@ -1144,7 +1141,7 @@ def _discover_auto_refactors(project_root: str) -> List[Dict]:
     fldeffobj_to_template = _parse_fldeffobj_to_template(project_root)
     template_to_fldeffobj = {v: k for k, v in fldeffobj_to_template.items()}
 
-    allocator = _FldeffTagAllocator()
+    allocator = _FldeffTagAllocator(project_root)
     refactors: List[Dict] = []
 
     for meta in templates:
@@ -1306,13 +1303,19 @@ def _save_auto_state(project_root: str, auto_refactors: List[Dict]) -> None:
     reverse them later.  Written to PorySuite-Z's per-project cache
     directory (NOT inside the user's pokefirered repo) so tool state
     never lands in the game source tree.
+
+    Entries saved by an earlier apply are kept: a re-apply only discovers
+    templates that are still untagged, and dropping the earlier ones would
+    leave their edits in the project with nothing able to reverse them.
     """
-    _migrate_legacy_state(project_root)
+    previous = _load_auto_state(project_root)
+    names = {r.get("name") for r in auto_refactors}
+    merged = [r for r in previous if r.get("name") not in names] + list(auto_refactors)
     state_path = _auto_state_path(project_root)
     os.makedirs(os.path.dirname(state_path), exist_ok=True)
     import json
     with open(state_path, "w", encoding="utf-8", newline='\n') as f:
-        json.dump(auto_refactors, f, indent=2)
+        json.dump(merged, f, indent=2)
 
 
 def _load_auto_state(project_root: str) -> List[Dict]:

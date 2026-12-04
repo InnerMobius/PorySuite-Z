@@ -105,6 +105,7 @@ def _unified_stand(**attrs):
         closeEvent = U.closeEvent
         _has_unsaved_changes = U._has_unsaved_changes
         _refresh_project = U._refresh_project
+        _unload_project_plugins = U._unload_project_plugins
 
         def __init__(self):
             super().__init__()

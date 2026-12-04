@@ -1,4 +1,5 @@
 import os
+import bisect
 import functools
 import json
 import re
@@ -211,6 +212,141 @@ def _guarded_token_sub(match, line: str, mapping: dict) -> str:
     return mapping[tok]
 
 
+# ── Game text is never rewritten by a rename ──────────────────────────────────
+# A species rename updates REFERENCES to the species (constants, symbols,
+# graphics paths, its own name-table entry). It never edits what characters
+# say: dialogue, sign text, dex descriptions and battle messages keep the word
+# the author wrote, even when it is the old species name.
+
+_ASM_TEXT_DIRECTIVE_RE = re.compile(r"^\s*\.(?:string|braille)\b")
+_NAME_ENTRY_RE = re.compile(
+    r"(?:\[\s*(SPECIES_[A-Za-z0-9_]+)\s*\]|(\.speciesName))\s*=\s*$")
+_SPECIES_KEY_RE = re.compile(r"\[\s*(SPECIES_[A-Za-z0-9_]+)\s*\]\s*=")
+_JSON_STRING_RE = re.compile(r'"(?:\\.|[^"\\\n])*"')
+
+
+def _c_text_spans(text: str, name_consts: frozenset) -> list[tuple[int, int]]:
+    """Spans of the string literals inside ``_( ... )`` groups of C source.
+
+    ``_("...")`` is how the game marks text the player reads. The one kind
+    that is not dialogue -- the name-table entry of a species in
+    *name_consts* (``[SPECIES_X] = _("...")``, or ``.speciesName = _("...")``
+    inside ``[SPECIES_X]``'s block) -- is left out, so it still follows a
+    rename. Plain strings (``INCBIN_U32("graphics/...")``, ``#include``) are
+    paths and are not text.
+    """
+    spans: list[tuple[int, int]] = []
+    stack: list[bool] = []          # one per open "(": True = a _( text group
+    i, n = 0, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            j = text.find("*/", i + 2)
+            i = n if j < 0 else j + 2
+        elif c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            if c == '"' and any(stack):
+                spans.append((i, min(j + 1, n)))
+            i = j + 1
+        elif c.isalpha() or c == "_":
+            j = i
+            while j < n and (text[j].isalnum() or text[j] == "_"):
+                j += 1
+            k = j
+            while k < n and text[k] in " \t":
+                k += 1
+            if text[i:j] == "_" and k < n and text[k] == "(":
+                line_start = text.rfind("\n", 0, i) + 1
+                m = _NAME_ENTRY_RE.search(text, line_start, i)
+                is_name_entry = False
+                if m and m.group(1):
+                    is_name_entry = m.group(1) in name_consts
+                elif m:
+                    keys = _SPECIES_KEY_RE.findall(text, 0, i)
+                    is_name_entry = bool(keys) and keys[-1] in name_consts
+                stack.append(not is_name_entry)
+                i = k + 1
+            else:
+                i = j
+        elif c == "(":
+            stack.append(False)
+            i += 1
+        elif c == ")":
+            if stack:
+                stack.pop()
+            i += 1
+        else:
+            i += 1
+    return spans
+
+
+def _game_text_spans(text: str, rel_path: str,
+                     name_consts: frozenset = frozenset()) -> list[tuple[int, int]]:
+    """Character spans of *text* that hold game text a rename must not edit.
+
+    * C (``.c`` / ``.h``): string literals inside ``_( ... )``, except the
+      renamed species' own name-table entry (see :func:`_c_text_spans`).
+    * Assembler (``.inc`` / ``.s``): the quoted part of ``.string`` and
+      ``.braille`` lines (``.include`` / ``.incbin`` paths are not text).
+    * Poryscript (``.pory``): every quoted string.
+    * JSON: a string value holding a C text literal (``"_(\\"...\\")"``,
+      e.g. a trainer's name in trainers.json).
+    """
+    ext = os.path.splitext(rel_path)[1].lower()
+    if ext in (".c", ".h"):
+        return _c_text_spans(text, name_consts)
+    spans: list[tuple[int, int]] = []
+    if ext in (".inc", ".s"):
+        pos = 0
+        for ln in text.splitlines(keepends=True):
+            if _ASM_TEXT_DIRECTIVE_RE.match(ln):
+                a, b = ln.find('"'), ln.rfind('"')
+                if a != -1:
+                    spans.append((pos + a, pos + (b + 1 if b > a else len(ln))))
+            pos += len(ln)
+    elif ext == ".pory":
+        spans = [m.span() for m in _JSON_STRING_RE.finditer(text)]
+    elif ext == ".json":
+        spans = [m.span() for m in _JSON_STRING_RE.finditer(text)
+                 if m.group(0).startswith('"_(')]
+    return spans
+
+
+def _in_spans(pos: int, spans: list[tuple[int, int]], starts: list[int]) -> bool:
+    """True if *pos* lies inside one of *spans* (sorted; *starts* = their starts)."""
+    k = bisect.bisect_right(starts, pos) - 1
+    return k >= 0 and spans[k][0] <= pos < spans[k][1]
+
+
+def _file_newline(path: str) -> str:
+    """The line ending *path* uses now (CRLF or LF), so a rewrite keeps it."""
+    try:
+        with open(path, "rb") as f:
+            return "\r\n" if b"\r\n" in f.read() else "\n"
+    except OSError:
+        return "\n"
+
+
+# Files the build makes from a graphics folder's sources (gitignored). A
+# folder holding nothing else is leftover build output and may be replaced.
+_BUILD_OUTPUT_EXTS = (".4bpp", ".1bpp", ".8bpp", ".gbapal", ".lz", ".rl")
+
+
+def _non_build_files(folder: str) -> list[str]:
+    """Files under *folder* (relative paths) that are not build output."""
+    out = []
+    for dirpath, _dirs, files in os.walk(folder):
+        for name in files:
+            if not name.lower().endswith(_BUILD_OUTPUT_EXTS):
+                out.append(os.path.relpath(os.path.join(dirpath, name), folder))
+    return sorted(out)
+
+
 class RefactorService:
     """Utility for renaming constants across a FireRed project."""
 
@@ -219,15 +355,28 @@ class RefactorService:
         self.project_info = project_info
         root = self.util.repo_root()
         self.history_path = os.path.join(root, "src", "data", "rename_history.json")
+        # True when the file exists but cannot be read as a JSON object: the
+        # first history write then moves it aside instead of overwriting it.
+        self._history_unreadable = False
         try:
             with open(self.history_path, "r", encoding="utf-8") as f:
                 self.history = json.load(f)
+            if not isinstance(self.history, dict):
+                raise ValueError("rename_history.json is not a JSON object")
+        except FileNotFoundError:
+            self.history = {}
         except Exception:
+            logging.warning("Could not read %s; it will be kept as a separate "
+                            "file on the next rename", self.history_path,
+                            exc_info=True)
+            self._history_unreadable = True
             self.history = {}
         # Pending operations staged until File > Save
         self.pending: list[dict] = []
         self._logger = None
         self._changed_files: set[str] = set()
+        # (file, line, text) of game-text lines a species rename left alone.
+        self._text_kept: list[tuple[str, int, str]] = []
         # Lazily-parsed map of SPECIES_<BASE> -> real gMonFrontPic_<Camel> symbol,
         # read from front_pic_table.h.  Needed because a mon's real graphics symbol
         # is NOT always reconstructible from its constant (Mr. Mime -> Mrmime,
@@ -367,6 +516,18 @@ class RefactorService:
 
     def _write_history(self) -> None:
         os.makedirs(os.path.dirname(self.history_path), exist_ok=True)
+        if (getattr(self, "_history_unreadable", False)
+                and os.path.isfile(self.history_path)):
+            # Keep the old records: move the unreadable file aside (never
+            # over an existing file) before a new history is started.
+            stem = self.history_path[:-len(".json")] + ".unreadable"
+            aside, n = stem + ".json", 1
+            while os.path.exists(aside):
+                n += 1
+                aside = f"{stem}.{n}.json"
+            os.replace(self.history_path, aside)
+            logging.warning("Moved unreadable %s to %s", self.history_path, aside)
+        self._history_unreadable = False
         with open(self.history_path, "w", encoding="utf-8", newline='\n') as f:
             json.dump(self.history, f, indent=2)
 
@@ -453,28 +614,60 @@ class RefactorService:
         if hits:
             raise UnsafeRenameError(old, new, hits, kind)
 
-    def _rename_in_file(self, path: str, old: str, new: str, preview: List[PreviewEntry]) -> None:
+    def _note_text_kept(self, entry: tuple) -> None:
+        """Record a line of game text a rename deliberately left unchanged."""
+        if not isinstance(getattr(self, "_text_kept", None), list):
+            self._text_kept = []
+        self._text_kept.append(entry)
+
+    def _rename_in_file(self, path: str, old: str, new: str, preview: List[PreviewEntry],
+                        *, keep_text: bool = False, write: bool = True) -> None:
+        """Replace *old* with *new* in one file, keeping its line endings.
+
+        With *keep_text*, game text in the file (see :func:`_game_text_spans`)
+        is left as it is and each such line is noted in ``_text_kept``.
+        With ``write=False`` nothing is written (preview only).
+        """
+        newline_style = _file_newline(path)
         try:
             with open(path, "r", encoding="utf-8", errors="surrogateescape") as f:
                 lines = f.readlines()
         except OSError:
             return
         changed = False
+        rel = os.path.relpath(path, self.util.repo_root())
+        spans: list[tuple[int, int]] = []
+        if keep_text:
+            spans = _game_text_spans("".join(lines), rel)
+        starts = [a for a, _b in spans]
         # Bounded, not substring. Before 2026-11-08 this was
         # `if old in ln: ln.replace(old, new)`, so renaming MOVE_THUNDER
         # rewrote MOVE_THUNDERBOLT and MOVE_THUNDER_PUNCH, and renaming Kabuto
         # would rewrite Kabutops. See _bounded for why the boundaries are
         # asymmetric and why \b is wrong here.
         pat = _bounded(old)
+        offset = 0
         for idx, ln in enumerate(lines):
             if pat.search(ln):
-                newline = _bounded_replace(old, new, ln)
+                kept = False
+
+                def _repl(m, _off=offset):
+                    nonlocal kept
+                    if spans and _in_spans(_off + m.start(), spans, starts):
+                        kept = True
+                        return m.group(0)
+                    return new
+                newline = pat.sub(_repl, ln)
+                if kept:
+                    self._note_text_kept((rel, idx + 1, ln.rstrip()))
                 if newline != ln:
-                    preview.append((os.path.relpath(path, self.util.repo_root()), idx + 1, ln.rstrip(), newline.rstrip()))
+                    preview.append((rel, idx + 1, ln.rstrip(), newline.rstrip()))
                     lines[idx] = newline
                     changed = True
-        if changed:
-            with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+            offset += len(ln)
+        if changed and write:
+            with open(path, "w", encoding="utf-8", errors="surrogateescape",
+                      newline=newline_style) as f:
                 f.writelines(lines)
             rel = os.path.relpath(path, self.util.repo_root())
             self._changed_files.add(rel)
@@ -482,7 +675,8 @@ class RefactorService:
                 self._logger(f"Updated {rel}")
 
     def _multi_search_and_replace(self, pairs: "List[Tuple[str, str]]", preview_only: bool,
-                                  bare_keys: "frozenset[str]" = frozenset()) -> List[PreviewEntry]:
+                                  bare_keys: "frozenset[str]" = frozenset(),
+                                  name_consts: "frozenset[str]" = frozenset()) -> List[PreviewEntry]:
         """Scan the source tree once, applying ALL (old, new) pairs atomically per line.
 
         *bare_keys* is the set of token KEYS that are BARE species-name words
@@ -490,6 +684,12 @@ class RefactorService:
         layout data subtrees (``_MAP_DATA_PREFIXES``) — only qualified tokens are —
         so renaming a monster can never corrupt a map name, folder, LOCALID_* or
         EventScript_* symbol that merely contains the same word.
+
+        No token is applied inside game text (dialogue, dex descriptions,
+        battle messages; see :func:`_game_text_spans`) apart from the
+        name-table entries of the species in *name_consts*. Each line left
+        alone for that reason is noted in ``_text_kept``. Every file keeps
+        its own line endings.
 
         This is the cascade-safe alternative to calling :meth:`_search_and_replace`
         repeatedly in a loop.  The old behaviour was:
@@ -602,18 +802,37 @@ class RefactorService:
                         continue
                     changed = False
                     new_lines = list(lines)
+                    spans: list[tuple[int, int]] | None = None
+                    starts: list[int] = []
+                    offset = 0
                     for idx, ln in enumerate(lines):
+                        line_offset = offset
+                        offset += len(ln)
                         if not use_re.search(ln):
                             continue
-                        new_ln = use_re.sub(
-                            lambda m, _ln=ln: _guarded_token_sub(m, _ln, mapping), ln)
+                        if spans is None:
+                            spans = _game_text_spans("".join(lines), rel_path,
+                                                     name_consts)
+                            starts = [a for a, _b in spans]
+                        kept = False
+
+                        def _repl(m, _ln=ln, _off=line_offset):
+                            nonlocal kept
+                            if spans and _in_spans(_off + m.start(), spans, starts):
+                                kept = True
+                                return m.group(0)
+                            return _guarded_token_sub(m, _ln, mapping)
+                        new_ln = use_re.sub(_repl, ln)
+                        if kept:
+                            self._note_text_kept((rel_path, idx + 1, ln.rstrip()))
                         if new_ln != ln:
                             preview.append((os.path.relpath(file_path, root), idx + 1, ln.rstrip(), new_ln.rstrip()))
                             new_lines[idx] = new_ln
                             changed = True
                     if changed and not preview_only:
                         try:
-                            with open(file_path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
+                            with open(file_path, "w", encoding="utf-8", errors="surrogateescape",
+                                      newline=_file_newline(file_path)) as f:
                                 f.writelines(new_lines)
                             rel = os.path.relpath(file_path, root)
                             self._changed_files.add(rel)
@@ -716,7 +935,7 @@ class RefactorService:
                             lines[i] = new_ln
                             changed = True
                 if changed:
-                    with open(names_path, "w", encoding="utf-8", newline="\n") as f:
+                    with open(names_path, "w", encoding="utf-8", newline=_file_newline(names_path)) as f:
                         f.writelines(lines)
                     self._changed_files.add(os.path.relpath(names_path, root))
             except OSError:
@@ -791,24 +1010,31 @@ class RefactorService:
             return
         changed = False
         # 1) Rename the species' own key + display fields.
-        if old in data:
-            entry = data.pop(old)
-            data[new] = entry
+        if old in data and new not in data:
+            entry = data[old]
+            # Same position in the file: a plain pop/insert moved the
+            # renamed entry to the end.
+            data = {(new if k == old else k): v for k, v in data.items()}
             changed = True
             if isinstance(entry, dict) and display is not None:
+                old_name = None
                 try:
                     entry["name"] = display
                 except Exception:
                     pass
                 si = entry.get("species_info") if isinstance(entry, dict) else None
                 if isinstance(si, dict):
+                    old_name = si.get("speciesName")
                     si["speciesName"] = display
                 forms = entry.get("forms") if isinstance(entry, dict) else None
                 if isinstance(forms, dict):
                     for form in forms.values():
                         if isinstance(form, dict):
                             fsi = form.get("species_info")
-                            if isinstance(fsi, dict):
+                            # A form that shares the base's name follows it;
+                            # one with a name of its own keeps that name.
+                            if (isinstance(fsi, dict)
+                                    and fsi.get("speciesName") in (None, old_name)):
                                 fsi["speciesName"] = display
 
         # 2) species.json bakes each species' evolutions INSIDE its
@@ -841,7 +1067,7 @@ class RefactorService:
         if not changed:
             return
         try:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
+            with open(path, "w", encoding="utf-8", newline=_file_newline(path)) as f:
                 json.dump(data, f, indent=2)
         except Exception:
             logging.exception("Failed writing %s", path)
@@ -930,7 +1156,7 @@ class RefactorService:
                         changed = True
         if changed:
             try:
-                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                with open(path, "w", encoding="utf-8", newline=_file_newline(path)) as f:
                     json.dump(data, f, indent=2)
             except Exception:
                 logging.exception("Failed writing %s", path)
@@ -951,7 +1177,7 @@ class RefactorService:
             return False
         sm[new] = sm.pop(old)
         try:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
+            with open(path, "w", encoding="utf-8", newline=_file_newline(path)) as f:
                 json.dump(data, f, indent=2)
         except Exception:
             logging.exception("Failed writing %s", path)
@@ -1058,7 +1284,7 @@ class RefactorService:
             updated[new_k] = new_v
         if changed:
             try:
-                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                with open(path, "w", encoding="utf-8", newline=_file_newline(path)) as f:
                     json.dump(updated, f, indent=2)
             except Exception:
                 logging.exception("Failed writing %s", path)
@@ -1083,7 +1309,7 @@ class RefactorService:
                 changed = True
         if changed:
             try:
-                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                with open(path, "w", encoding="utf-8", newline=_file_newline(path)) as f:
                     json.dump(data, f, indent=2)
             except Exception:
                 logging.exception("Failed writing %s", path)
@@ -1251,6 +1477,82 @@ class RefactorService:
             except Exception:
                 logging.exception("apply_pending failed for rename_species")
         return previews
+
+    def _species_sweep_tokens(self, old: str, new: str, display: str | None):
+        """The (old, new) token pairs and bare-word keys of a species rename's
+        source sweep -- shared by the save (apply_pending) and the preview of
+        what the save will leave alone (preview_kept_text), so the two can
+        never disagree.
+
+        The BARE species-name tokens (CamelCase / base-UPPER / slug) must not
+        run inside map/layout data -- a map named "Summit", a data/maps/<slug>/
+        folder, or a LOCALID_/EventScript_ symbol merely CONTAINS the word and
+        would be corrupted. Renaming a monster must never rename a map.
+        """
+        old_base = old[len("SPECIES_") :] if old.startswith("SPECIES_") else old
+        new_base = new[len("SPECIES_") :] if new.startswith("SPECIES_") else new
+        old_camel = self._real_graphics_camel(old_base)
+        new_camel = self._camel(display or new_base)
+        old_slug = self._slug(old_base)
+        new_slug = self._slug(new_base)  # constant, not display (see _build_tokens)
+        actual_old_slug = self._species_graphics_slug(old_camel, old_slug)
+        tokens = [
+            (old, new),
+            (f"NATIONAL_DEX_{old_base}", f"NATIONAL_DEX_{new_base}"),
+            (f"gMonFrontPic_{old_camel}", f"gMonFrontPic_{new_camel}"),
+            (f"gMonBackPic_{old_camel}", f"gMonBackPic_{new_camel}"),
+            (f"gMonIcon_{old_camel}", f"gMonIcon_{new_camel}"),
+            (f"gMonFootprint_{old_camel}", f"gMonFootprint_{new_camel}"),
+            (f"g{old_camel}PokedexText", f"g{new_camel}PokedexText"),
+            (f"CRY_{old_base}", f"CRY_{new_base}"),
+            (f"graphics/pokemon/{old_slug}", f"graphics/pokemon/{new_slug}"),
+            (old_camel, new_camel),
+            (old_base.upper(), new_base.upper()),
+            (old_slug, new_slug),
+        ]
+        # If the sprites live in a FOREIGN folder, also rewrite any INCBIN /
+        # path reference to it so front_pic_table etc. follow the moved
+        # folder to the new slug.
+        if actual_old_slug and actual_old_slug != old_slug:
+            tokens.insert(9, (f"graphics/pokemon/{actual_old_slug}",
+                              f"graphics/pokemon/{new_slug}"))
+        return tokens, frozenset({old_camel, old_base.upper(), old_slug})
+
+    def _rename_species_in_trainers_json(self, old: str, new: str,
+                                         write: bool = True) -> bool:
+        """src/data/trainers.json step of a species rename (the source sweep
+        never reaches it). Trainer constants embed the species base name
+        (e.g. TRAINER_RIVAL_OAKS_LAB_BULBASAUR) and must follow; a trainer's
+        NAME is game text and keeps its word. Returns True when the file
+        exists."""
+        path = os.path.join(self.util.repo_root(), "src", "data", "trainers.json")
+        if not os.path.isfile(path):
+            return False
+        old_base = old[len("SPECIES_") :] if old.startswith("SPECIES_") else old
+        new_base = new[len("SPECIES_") :] if new.startswith("SPECIES_") else new
+        _dummy: list = []
+        self._rename_in_file(path, old_base.upper(), new_base.upper(), _dummy,
+                             keep_text=True, write=write)
+        self._rename_in_file(path, old, new, _dummy, keep_text=True, write=write)
+        return True
+
+    def preview_kept_text(self, old: str, new: str,
+                          display: str | None) -> list[tuple[str, int, str]]:
+        """Lines of game text (dialogue, dex entries, battle messages) that a
+        species rename will LEAVE saying the old name, as (file, line, text).
+        Runs the exact sweep the save runs, writing nothing."""
+        saved = getattr(self, "_text_kept", None)
+        self._text_kept = []
+        try:
+            tokens, bare_keys = self._species_sweep_tokens(old, new, display)
+            self._multi_search_and_replace(tokens, preview_only=True,
+                                           bare_keys=bare_keys,
+                                           name_consts=frozenset({old}))
+            self._rename_species_in_trainers_json(old, new, write=False)
+            return sorted({(f.replace(os.sep, "/"), n, t)
+                           for f, n, t in self._text_kept})
+        finally:
+            self._text_kept = saved if isinstance(saved, list) else []
 
     def preview_patch_plan(self, old_const: str, new_const: str, display_name: str) -> List[PreviewEntry]:
         """Build a patch plan without queuing and return as preview entries.
@@ -1664,7 +1966,7 @@ class RefactorService:
                         try:
                             with open(abs_path, "r", encoding="utf-8") as fh:
                                 backups[abs_path] = fh.readlines()
-                            with open(abs_path, "w", encoding="utf-8", newline="\n") as fh:
+                            with open(abs_path, "w", encoding="utf-8", newline=_file_newline(abs_path)) as fh:
                                 fh.writelines(buf)
                             rel = os.path.relpath(abs_path, root)
                             self._changed_files.add(rel)
@@ -1676,7 +1978,7 @@ class RefactorService:
                     # Roll back plan file writes, but still proceed with token replacements
                     for abs_path, original in backups.items():
                         try:
-                            with open(abs_path, "w", encoding="utf-8", newline="\n") as fh:
+                            with open(abs_path, "w", encoding="utf-8", newline=_file_newline(abs_path)) as fh:
                                 fh.writelines(original)
                         except Exception:
                             pass
@@ -1692,40 +1994,11 @@ class RefactorService:
                 # like nidoran_f/ that doesn't match old_slug — an earlier setup
                 # never moved it). Used as the real move source + INCBIN-path token.
                 actual_old_slug = self._species_graphics_slug(old_camel, old_slug)
-                tokens = [
-                    (old, new),
-                    (f"NATIONAL_DEX_{old_base}", f"NATIONAL_DEX_{new_base}"),
-                    (f"gMonFrontPic_{old_camel}", f"gMonFrontPic_{new_camel}"),
-                    (f"gMonBackPic_{old_camel}", f"gMonBackPic_{new_camel}"),
-                    (f"gMonIcon_{old_camel}", f"gMonIcon_{new_camel}"),
-                    (f"gMonFootprint_{old_camel}", f"gMonFootprint_{new_camel}"),
-                    (f"g{old_camel}PokedexText", f"g{new_camel}PokedexText"),
-                    (f"CRY_{old_base}", f"CRY_{new_base}"),
-                    (f"graphics/pokemon/{old_slug}", f"graphics/pokemon/{new_slug}"),
-                    (old_camel, new_camel),
-                    (old_base.upper(), new_base.upper()),
-                    (old_slug, new_slug),
-                ]
-                # If the sprites live in a FOREIGN folder, also rewrite any INCBIN /
-                # path reference to it so front_pic_table etc. follow the moved
-                # folder to the new slug.
-                if actual_old_slug and actual_old_slug != old_slug:
-                    tokens.insert(9, (f"graphics/pokemon/{actual_old_slug}",
-                                      f"graphics/pokemon/{new_slug}"))
-                # The BARE species-name tokens (CamelCase / base-UPPER / slug).
-                # These must not run inside map/layout data — a map named "Summit",
-                # a data/maps/<slug>/ folder, or a LOCALID_/EventScript_ symbol
-                # merely CONTAINS the word and would be corrupted. Renaming a
-                # monster must never rename a map.
-                bare_keys = frozenset({old_camel, old_base.upper(), old_slug})
-                # Atomic multi-token sweep.  Each file is scanned once with a
-                # combined regex; longer tokens win at overlap; no pass can
-                # re-match the output of an earlier pass.  This kills the
-                # cascade bug where renaming e.g. Kabuto → Kabutops produced
-                # SPECIES_KABUTOPSPS because the later KABUTO→KABUTOPS token
-                # was finding KABUTO inside the just-written KABUTOPS.
+                tokens, bare_keys = self._species_sweep_tokens(old, new, display)
+                self._text_kept = []
                 self._multi_search_and_replace(tokens, preview_only=False,
-                                               bare_keys=bare_keys)
+                                               bare_keys=bare_keys,
+                                               name_consts=frozenset({old}))
 
                 # Re-assert the human-readable display name LAST. The
                 # (old_base.upper() -> new_base.upper()) token above is needed
@@ -1743,14 +2016,7 @@ class RefactorService:
                 # is never reached.  Trainer constants embed the species base name
                 # (e.g. TRAINER_RIVAL_OAKS_LAB_BULBASAUR) and must be updated so
                 # parse_to_c_code regenerates trainers.h with the right constants.
-                trainers_json_path = os.path.join(root, "src", "data", "trainers.json")
-                if os.path.isfile(trainers_json_path):
-                    _dummy: list = []
-                    # Replace base-name token (e.g. BULBASAUR -> GHOMAKTITE) which
-                    # is what embeds into trainer constant names.
-                    self._rename_in_file(trainers_json_path, old_base.upper(), new_base.upper(), _dummy)
-                    # Also replace the full SPECIES_ constant if it appears in trainer data.
-                    self._rename_in_file(trainers_json_path, old, new, _dummy)
+                if self._rename_species_in_trainers_json(old, new):
                     if self._logger:
                         self._logger("Updated src/data/trainers.json")
 
@@ -1758,9 +2024,21 @@ class RefactorService:
                 # ACTUALLY live in (foreign folder included), not the constant slug.
                 old_dir = os.path.join(root, "graphics", "pokemon", actual_old_slug)
                 new_dir = os.path.join(root, "graphics", "pokemon", new_slug)
-                if os.path.isdir(old_dir) and old_dir != new_dir:
-                    # Remove stale destination if it exists (e.g. leftover compiled
-                    # build artifacts that survived git clean because they are gitignored)
+                # A destination that holds real files (another species'
+                # sprites, the user's own art) is never deleted or moved into.
+                _dest_keep = (_non_build_files(new_dir)
+                              if os.path.isdir(new_dir) else [])
+                if _dest_keep and os.path.isdir(old_dir) and old_dir != new_dir:
+                    logging.warning("Not moving %s: %s already holds %s",
+                                    old_dir, new_dir, ", ".join(_dest_keep[:5]))
+                    if self._logger:
+                        self._logger(
+                            f"Graphics folder NOT moved: "
+                            f"{os.path.relpath(new_dir, root)} already exists "
+                            f"and holds files that are not build output")
+                elif os.path.isdir(old_dir) and old_dir != new_dir:
+                    # Remove a stale destination holding only build output
+                    # (gitignored compiled artifacts that survived git clean).
                     if os.path.isdir(new_dir):
                         try:
                             import shutil as _shutil
@@ -1866,7 +2144,7 @@ class RefactorService:
                                         changed = True
                         if changed:
                             try:
-                                with open(dex_path, "w", encoding="utf-8", newline='\n') as f:
+                                with open(dex_path, "w", encoding="utf-8", newline=_file_newline(dex_path)) as f:
                                     json.dump(dex, f, indent=2)
                             except Exception:
                                 logging.exception("Failed writing %s", dex_path)
@@ -1898,6 +2176,19 @@ class RefactorService:
                     if self._logger:
                         self._logger("Updated src/data/moves.json species_moves")
 
+                if self._text_kept:
+                    kept_lines = sorted(set(self._text_kept))
+                    logging.info("Rename %s -> %s left %d line(s) of game text "
+                                 "unchanged: %s", old, new, len(kept_lines),
+                                 "; ".join(f"{f}:{n}" for f, n, _t in kept_lines))
+                    if self._logger:
+                        self._logger(
+                            f"Not changed (dialogue / game text): {len(kept_lines)} "
+                            f"line(s) still say the old name")
+                        for f, n, t in kept_lines[:20]:
+                            self._logger(f"  {f.replace(os.sep, '/')}:{n}  {t.strip()}")
+                        if len(kept_lines) > 20:
+                            self._logger(f"  ...and {len(kept_lines) - 20} more")
                 self._record("species", old, new)
                 applied.append(op)
 
@@ -1950,7 +2241,7 @@ class RefactorService:
                                 lambda m: m.group(1) + display + m.group(2),
                                 text,
                             )
-                            with open(names_h, "w", encoding="utf-8", newline="\n") as fh:
+                            with open(names_h, "w", encoding="utf-8", newline=_file_newline(names_h)) as fh:
                                 fh.write(text)
                             if self._logger:
                                 self._logger(f"Updated move name in move_names.h: {display}")
@@ -1979,7 +2270,7 @@ class RefactorService:
                                 lambda m: m.group(1) + ab_display + m.group(2),
                                 text,
                             )
-                            with open(text_h, "w", encoding="utf-8", newline="\n") as fh:
+                            with open(text_h, "w", encoding="utf-8", newline=_file_newline(text_h)) as fh:
                                 fh.write(text)
                             if self._logger:
                                 self._logger(f"Updated ability name in abilities.h: {ab_display}")

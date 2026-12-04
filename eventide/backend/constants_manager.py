@@ -33,7 +33,6 @@ class ConstantsManager:
 
     # ── Maps & locations ─────────────────────────────────────────────────────
     MAP_CONSTANTS: list[str] = []   # MAP_* from map_groups.h
-    MAP_NAMES: list[str] = []       # Folder names from data/maps/
     HEAL_LOCATIONS: list[str] = []  # HEAL_LOCATION_*
 
     # ── Trainers & opponents ─────────────────────────────────────────────────
@@ -151,21 +150,54 @@ class ConstantsManager:
         # Weather constants from weather.h
         cls.WEATHER = cls._from_header(root, 'include/constants/weather.h', 'WEATHER_')
 
-        # Heal locations from enum
-        cls.HEAL_LOCATIONS = cls._load_enum_constants(
-            root, 'include/constants/heal_locations.h', 'HEAL_LOCATION_')
+        # Heal locations: the JSON source plus the generated header
+        cls.HEAL_LOCATIONS = cls._load_heal_locations(root)
 
         # Map constants from map_groups.h
         cls.MAP_CONSTANTS = cls._from_header(root, 'include/constants/map_groups.h', 'MAP_')
-
-        # Map folder names from data/maps/
-        cls.MAP_NAMES = cls._load_map_folder_names(root)
 
         # Object graphics
         cls.OBJECT_GFX, cls.OBJECT_GFX_PATHS = cls._load_object_gfx(root)
 
         # Special functions from data/specials.inc
         cls.SPECIALS = cls._load_specials(root)
+
+    @classmethod
+    def _load_heal_locations(cls, root: Path) -> list[str]:
+        """Every HEAL_LOCATION_* id the project has right now.
+
+        ``include/constants/heal_locations.h`` is GENERATED from
+        ``src/data/heal_locations.json`` by the build, so on its own it lags:
+        a place added in Tools -> Heal Locations would not be offered until
+        the next build, and an unbuilt project has no header at all. The JSON
+        is the source, so its ids are listed (in file order); from the header
+        only ids the JSON cannot hold are kept (HEAL_LOCATION_NONE). An id in
+        the header but no longer in the JSON was deleted and goes with the
+        next build, so it is not offered. Without a readable JSON the header
+        is used as before.
+        """
+        header = cls._load_enum_constants(
+            root, 'include/constants/heal_locations.h', 'HEAL_LOCATION_')
+        try:
+            from eventide.backend import heal_locations as _hl
+            json_ids = _hl.ids(str(root))
+        except Exception:
+            json_ids = []
+        if not json_ids:
+            return header
+        lead = [n for n in header
+                if n not in json_ids and n.endswith('_NONE')]
+        return lead + json_ids
+
+    @classmethod
+    def refresh_heal_locations(cls) -> bool:
+        """Re-read only the heal-location ids (after the Heal Locations
+        dialog saves, or the JSON changes on disk). Returns False when no
+        project has been loaded."""
+        if not cls._loaded or cls._root is None:
+            return False
+        cls.HEAL_LOCATIONS = cls._load_heal_locations(cls._root)
+        return True
 
     @classmethod
     def is_loaded(cls) -> bool:
@@ -211,9 +243,9 @@ class ConstantsManager:
             'MOVEMENT_TYPE_': cls.MOVEMENT_TYPES,
         }
         if prefix in known:
-            return list(known[prefix])
+            return cls._with_provided(prefix, known[prefix])
         if prefix in cls._prefix_cache:
-            return list(cls._prefix_cache[prefix])
+            return cls._with_provided(prefix, cls._prefix_cache[prefix])
         found: list[str] = []
         inc = cls._root / 'include' / 'constants' if cls._root else None
         if inc and inc.is_dir():
@@ -229,7 +261,47 @@ class ConstantsManager:
                         seen.add(name)
                         found.append(name)
         cls._prefix_cache[prefix] = found
-        return list(found)
+        return cls._with_provided(prefix, found)
+
+    # ── Names offered by project plugins ────────────────────────────────────
+    # A project plugin can create a constant the headers will only define
+    # after the next build (core/project_plugins, PluginContext
+    # .provide_constants). Its names are asked for live, on every call, and
+    # never cached, so a picker opened right after the plugin created one
+    # already lists it. owner -> [(prefix, names_callable)].
+    _providers: dict[str, list] = {}
+
+    @classmethod
+    def add_provider(cls, owner: str, prefix: str, names) -> None:
+        cls._providers.setdefault(owner, []).append((prefix, names))
+
+    @classmethod
+    def remove_providers(cls, owner: str) -> None:
+        cls._providers.pop(owner, None)
+
+    @classmethod
+    def _with_provided(cls, prefix: str, base) -> list[str]:
+        out = list(base)
+        if not cls._providers:
+            return out
+        seen = set(out)
+        for owner, entries in list(cls._providers.items()):
+            for pfx, names in entries:
+                if pfx != prefix:
+                    continue
+                try:
+                    extra = list(names() or [])
+                except Exception:
+                    import logging
+                    logging.getLogger(__name__).exception(
+                        'constant provider %s failed for %s', owner, prefix)
+                    continue
+                for name in extra:
+                    if (isinstance(name, str) and name.startswith(prefix)
+                            and name not in seen):
+                        seen.add(name)
+                        out.append(name)
+        return out
 
     # ════════════════════════════════════════════════════════════════════════
     # Internal loaders
@@ -283,17 +355,6 @@ class ConstantsManager:
                     if name:
                         results.append(name)
         return results
-
-    @classmethod
-    def _load_map_folder_names(cls, root: Path) -> list[str]:
-        """Load map folder names from data/maps/."""
-        maps_dir = root / 'data' / 'maps'
-        if not maps_dir.is_dir():
-            return []
-        return sorted(
-            name for name in maps_dir.iterdir()
-            if name.is_dir() and (name / 'map.json').is_file()
-        )
 
     @classmethod
     def _load_object_gfx(cls, root: Path) -> tuple[list[str], dict[str, Path]]:

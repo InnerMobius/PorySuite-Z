@@ -319,7 +319,7 @@ class RegionMapManager:
         path = os.path.join(self.template_dir, filename)
         if not os.path.exists(path):
             return None
-        with open(path) as f:
+        with open(path, encoding='utf-8') as f:
             lines = f.readlines()
 
         def _parse_layer(lines, start_marker, end_marker=None):
@@ -421,14 +421,20 @@ class RegionMapManager:
     def rename_section(self, old_id: str, new_id: str):
         if old_id == new_id:
             return
+        # Start from the file as it is NOW: the Maps tab writes it too, and
+        # saving the copy read at startup wiped its sections and names.
+        self.sections = self.load_sections()
         changed = False
         for entry in self.sections.get('map_sections', []):
-            if entry['id'] == old_id:
+            if entry.get('id') == old_id:
                 entry['id'] = new_id
                 changed = True
         if changed:
             self.save_sections()
-            replace_repo_wide(self.root_dir, [(old_id, new_id)])
+            # Whole identifiers only: a plain substring replace renaming
+            # MAPSEC_ROUTE_1 also rewrote MAPSEC_ROUTE_10 .. MAPSEC_ROUTE_19.
+            replace_repo_wide(self.root_dir, [(old_id, new_id)],
+                              whole_word=True)
 
     def list_regions(self) -> List[str]:
         return sorted(self.layouts.keys())
@@ -499,7 +505,10 @@ class RegionMapManager:
         # Engine table: append new region.
         self._engine_state.regions.append(_codegen.RegionRecord(name=clean))
         self._run_engine_codegen()
-        self.save_sections()
+        # Region ops never change region_map_sections.json: rewriting it
+        # from the copy read at startup wiped what the Maps tab had
+        # written since. Only the generated headers are refreshed.
+        self._generate_headers()
         return clean
 
     def rename_region(self, old: str, new: str) -> str:
@@ -544,7 +553,10 @@ class RegionMapManager:
         if self.region == old:
             self.region = clean
         self._run_engine_codegen()
-        self.save_sections()
+        # Region ops never change region_map_sections.json: rewriting it
+        # from the copy read at startup wiped what the Maps tab had
+        # written since. Only the generated headers are refreshed.
+        self._generate_headers()
         return clean
 
     def delete_region(self, region: str):
@@ -584,7 +596,10 @@ class RegionMapManager:
             self.region = self._engine_state.regions[0].name
 
         self._run_engine_codegen()
-        self.save_sections()
+        # Region ops never change region_map_sections.json: rewriting it
+        # from the copy read at startup wiped what the Maps tab had
+        # written since. Only the generated headers are refreshed.
+        self._generate_headers()
 
     # ------------------------------------------------------------------
     # Phase 5 staging API (UI cutover lands in Phase 5)
@@ -783,13 +798,21 @@ class RegionMapManager:
             self._save_layout_both()
             return
 
-        # Map layer: recalculate section coordinates from the grid
-        by_id: Dict[str, Dict] = {s['id']: s for s in self.sections.get('map_sections', [])}
+        # Map layer: recalculate section coordinates from the grid. Start
+        # from the file as it is NOW (the Maps tab writes it too; saving the
+        # copy read at startup wiped the sections it had created or renamed).
+        self.sections = self.load_sections()
+        by_id: Dict[str, Dict] = {s.get('id'): s for s in self.sections.get('map_sections', [])}
         ids_in_grid = {cell for row in grid for cell in row if cell}
 
         prev_grid = self.layouts.get(self.region, [])
         region_ids = {cell for row in prev_grid for cell in row if cell}
-        for sid in region_ids:
+        # A section another region still draws keeps its coordinates; they
+        # are not this region's to clear.
+        elsewhere = {cell for name, g in self.layouts.items()
+                     if name != self.region
+                     for row in g for cell in row if cell}
+        for sid in region_ids - elsewhere:
             entry = by_id.get(sid)
             if entry:
                 entry.pop('x', None)
@@ -839,47 +862,42 @@ class RegionMapManager:
         with open(path, 'r', encoding='utf-8', newline='') as fh:
             lines = fh.readlines()
 
-        # Find the MAP layer region
-        map_start = map_end = None
-        dng_start = dng_end = None
-        for i, line in enumerate(lines):
-            if map_start is None and '[LAYER_MAP]' in line:
-                map_start = i + 2  # skip marker + opening brace/comment
-            elif map_start is not None and map_end is None and '[LAYER_DUNGEON]' in line:
-                map_end = i - 1    # before the closing brace line
-                dng_start = i + 2  # skip marker + opening brace/comment
-            elif dng_start is not None and dng_end is None:
-                # End of dungeon block — the inner closing brace of the
-                # LAYER_DUNGEON array, which is `}` (vanilla, no comma —
-                # last entry in outer array) or `},` (intermediate). Row
-                # lines start with `{`, so stripping a row gives `{...}`,
-                # which never matches a stripped `}` exactly. This is the
-                # ONLY safe way to find the inner close — earlier code
-                # matched `};` and wound up eating the inner `}` along with
-                # the dungeon rows.
-                stripped = line.strip()
-                if stripped == '}' or stripped == '},':
-                    dng_end = i
-                    break
+        # Each layer's rows are found by SHAPE — the run of `{...},` lines
+        # after its marker — not at fixed offsets from the marker, so a file
+        # with `[LAYER_MAP] = {` on one line (or a comment above the rows) is
+        # not cut in the wrong place. Only those row lines are replaced; the
+        # markers, braces and comments around them stay as they are.
+        row_re = re.compile(r'^\s*\{[^{}]*\},?\s*$')
 
-        if map_start is None or map_end is None:
+        def _row_run(marker):
+            at = next((i for i, ln in enumerate(lines) if marker in ln), None)
+            if at is None:
+                return None
+            start = next((i for i in range(at + 1, len(lines))
+                          if row_re.match(lines[i])), None)
+            if start is None:
+                return None
+            end = start
+            while end < len(lines) and row_re.match(lines[end]):
+                end += 1
+            return start, end
+
+        map_run = _row_run('[LAYER_MAP]')
+        if map_run is None:
             return
+        dng_run = _row_run('[LAYER_DUNGEON]')
+        eol = '\r\n' if lines[map_run[0]].endswith('\r\n') else '\n'
 
-        # Write MAP layer
-        map_grid = self.layouts.get(self.region, [])
-        map_rows = self._grid_to_rows(map_grid)
-        lines[map_start:map_end] = map_rows
+        def _rows(grid):
+            return [r[:-1] + eol for r in self._grid_to_rows(grid)]
 
-        # Recalculate dungeon positions after MAP layer replacement
-        if dng_start is not None and dng_end is not None:
-            offset = len(map_rows) - (map_end - map_start)
-            dng_start += offset
-            dng_end += offset
-
-            dungeon_grid = self.dungeon_layouts.get(self.region, [])
-            if dungeon_grid:
-                dng_rows = self._grid_to_rows(dungeon_grid)
-                lines[dng_start:dng_end] = dng_rows
+        edits = [(map_run, self.layouts.get(self.region, []))]
+        dungeon_grid = self.dungeon_layouts.get(self.region, [])
+        if dng_run is not None and dng_run != map_run and dungeon_grid:
+            edits.append((dng_run, dungeon_grid))
+        # Bottom-most first, so a replacement never moves the other's lines.
+        for (start, end), grid in sorted(edits, key=lambda e: -e[0][0]):
+            lines[start:end] = _rows(grid)
 
         with open(path, 'w', encoding='utf-8', newline='') as fh:
             fh.writelines(lines)

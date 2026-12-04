@@ -54,6 +54,8 @@ import os
 import re
 import logging
 
+from core.text_coloring_patch import c_block_end
+
 _log = logging.getLogger(__name__)
 
 
@@ -217,10 +219,20 @@ def _replace_once(text, old, new, where):
 def _patch_species_h(text):
     """Remove the 27 appended SPECIES_UNOWN_* form defines. Leaves NUM_SPECIES,
     NUM_TOTAL_SPECIES and every numeric SPECIES_OLD_UNOWN_* untouched."""
-    text = re.sub(r"^#define SPECIES_UNOWN_\w+ \(NUM_SPECIES \+ \d+\)\n",
-                  "", text, flags=re.M)
-    text = re.sub(r"\n{3,}", "\n\n", text)
-    return text
+    pieces = re.split(r"^#define SPECIES_UNOWN_\w+ \(NUM_SPECIES \+ \d+\)\n",
+                      text, flags=re.M)
+    # Only where defines were taken out is a run of blank lines tidied up;
+    # spacing anywhere else in the file stays as the project wrote it.
+    out = pieces[0]
+    for piece in pieces[1:]:
+        if not piece:
+            continue
+        lead = len(piece) - len(piece.lstrip("\n"))
+        trail = len(out) - len(out.rstrip("\n"))
+        if lead and trail + lead > 2:
+            piece = piece[min(lead, trail + lead - 2):]
+        out += piece
+    return out
 
 
 def _patch_pokemon_h(text):
@@ -270,18 +282,24 @@ def _patch_battle_anim(text):
         "    struct BattleSpriteInfo *spriteInfo;\n",
         "battle_anim_mons.c GetBattlerSpriteCoordAttr locals")
 
-    # ...and the personality assignments that are now set-but-unused. These exact
-    # lines survive only inside GetBattlerSpriteCoordAttr after the branch removal.
+    # ...and the personality assignments that are now set-but-unused — removed
+    # inside GetBattlerSpriteCoordAttr only. The same line written anywhere else
+    # in the file is the project's own and stays.
+    head = re.search(r"^s16 GetBattlerSpriteCoordAttr\(u8 battlerId, u8 attr\)\s*\{",
+                     text, re.MULTILINE)
+    _require(head, "battle_anim_mons.c GetBattlerSpriteCoordAttr not found")
+    end = c_block_end(text, head.end() - 1)
+    _require(end, "battle_anim_mons.c GetBattlerSpriteCoordAttr body not closed")
+    body = text[head.start():end]
     for dead in (
         "            personality = GetMonData(&gPlayerParty"
         "[gBattlerPartyIndexes[battlerId]], MON_DATA_PERSONALITY);\n",
         "            personality = GetMonData(&gEnemyParty"
         "[gBattlerPartyIndexes[battlerId]], MON_DATA_PERSONALITY);\n",
+        "            personality = gTransformedPersonalities[battlerId];\n",
     ):
-        text = text.replace(dead, "")
-    text = text.replace(
-        "            personality = gTransformedPersonalities[battlerId];\n", "")
-    return text
+        body = body.replace(dead, "")
+    return text[:head.start()] + body + text[end:]
 
 
 def _patch_battle_main(text):

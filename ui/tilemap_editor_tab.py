@@ -297,7 +297,7 @@ class PaletteEditorWidget(QWidget):
             return
         from ui.palette_utils import write_jasc_pal
         colors = self._palette_set.palettes[slot]
-        write_jasc_pal(path, colors)
+        write_jasc_pal(path, colors, merge=False)
 
     def _extract_from_png(self, slot: int):
         if not self._palette_set:
@@ -365,7 +365,7 @@ class PaletteEditorWidget(QWidget):
                 if self._palette_set.is_slot_loaded(slot):
                     path = os.path.join(
                         dir_path, _slot_export_filename(self._palette_set, slot))
-                    write_jasc_pal(path, self._palette_set.palettes[slot])
+                    write_jasc_pal(path, self._palette_set.palettes[slot], merge=False)
                     count += 1
             QMessageBox.information(
                 self, "Export", f"Exported {count} palette(s) to {dir_path}")
@@ -379,7 +379,7 @@ class PaletteEditorWidget(QWidget):
                 return
             from ui.palette_utils import write_jasc_pal
             all_colors = self._palette_set.get_flat_colors()
-            write_jasc_pal(path, all_colors)
+            write_jasc_pal(path, all_colors, merge=False)
             QMessageBox.information(
                 self, "Export", f"Exported 256-color palette to {path}")
 
@@ -2868,7 +2868,7 @@ class TilemapEditorTab(QWidget):
                 if self._palettes.is_slot_loaded(slot):
                     path = os.path.join(
                         dir_path, _slot_export_filename(self._palettes, slot))
-                    write_jasc_pal(path, self._palettes.palettes[slot])
+                    write_jasc_pal(path, self._palettes.palettes[slot], merge=False)
                     count += 1
             QMessageBox.information(
                 self, "Export", f"Exported {count} palette(s) to {dir_path}")
@@ -2881,7 +2881,7 @@ class TilemapEditorTab(QWidget):
                 return
             from ui.palette_utils import write_jasc_pal
             all_colors = self._palettes.get_flat_colors()
-            write_jasc_pal(path, all_colors)
+            write_jasc_pal(path, all_colors, merge=False)
             QMessageBox.information(
                 self, "Export", f"Exported 256-color palette to {path}")
 

@@ -1,3 +1,14 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# Some functions in this module are part of PorySuite-Z's protected music architecture (sections 11,
+#   13 of docs/MUSIC_ARCHITECTURE.md); each one carries its own "PROTECTED MUSIC BEHAVIOR" warning.
+#   Behaviour in them that looks redundant or backwards is intentional. A general bug-fix, audit,
+#   data-preservation or clean-up request does NOT authorize changing them;
+#   tests/test_music_architecture_contract.py checks them. The rest of this module is not covered by
+#   that protection.
+# ==================================================================================================
 """
 Sound Editor tab for PorySuite-Z.
 
@@ -483,6 +494,17 @@ class SoundEditorTab(QWidget):
     # Project loading
     # ═════════════════════════════════════════════════════════════════════════
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §2, §17 first. Contracts it carries: C5, C12, C78.
+    # What: Opening a project runs the integrity sweep over every song BEFORE the song list paints,
+    #   so every .s-only song that plays notes gets the .mid other MIDI tools (PoryDAW) need.
+    # Why: Hand-edited .s files beside placeholder .mid's were emptied by a rebuild (2026-10-29);
+    #   the sweep was put back by the owner on 2026-12-04 and is permanent. Only the sweep call is
+    #   protected here; the rest of project loading is ordinary code.
+    # Record: BUGS.md: 'PorySuite: owner-authorized music correction pass — three audit regressions
+    #   and protection gaps — FIXED 2026-12-04'
+    # Record: BUGS.md: 'SONG WRITER — CORRECTION … — 2026-10-29'
     def load_project(self, project_root: str):
         """Load all sound data from the project. Called when project opens."""
         self._project_root = project_root
@@ -822,6 +844,13 @@ class SoundEditorTab(QWidget):
         if state == Qt.ApplicationState.ApplicationActive and self._current_song_key:
             self._update_midi_sync(self._current_song_key)
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §11 first. Contracts it carries: C52.
+    # What: Shows the Refresh from MIDI button only when the song can be refreshed.
+    # Why: Button shown only when applicable (2026-11-15).
+    # Record: BUGS_ARCHIVE: 'FIXED - A song's .mid changed by another program could only reach
+    #   PorySuite through a full game build - 2026-11-15'
     def _update_midi_sync(self, label: str) -> None:
         """Show whether *label*'s .s still matches its .mid, and offer Refresh
         from MIDI when it does not."""
@@ -840,6 +869,14 @@ class SoundEditorTab(QWidget):
             self._midi_sync_label.setVisible(True)
             self._btn_refresh_midi.setVisible(True)
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §11 first. Contracts it carries: C51, C52.
+    # What: Refuses while the Piano Roll has unsaved edits; asks (default No); passes allow_conflict
+    #   only for a confirmed conflict.
+    # Why: Same.
+    # Record: BUGS_ARCHIVE: 'FIXED - A song's .mid changed by another program could only reach
+    #   PorySuite through a full game build - 2026-11-15'
     def _on_refresh_from_midi(self):
         label = self._current_song_key
         if not label or not self._project_root:
@@ -1274,6 +1311,11 @@ class SoundEditorTab(QWidget):
             self._pending_inline_flags = True
         self._inline_save_timer.start()  # restarts the countdown each tick
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §13 first. Contracts it carries: C67.
+    # What: Flushes the debounced inline save, saving exactly the kinds of edit made.
+    # Why: A volume tweak never drags the tempo path along (docstring).
     def _flush_inline_save(self):
         """Run the pending debounced inline save now — fired by the timer, or
         forced before switching songs / closing so an edit is never lost."""
@@ -1290,6 +1332,13 @@ class SoundEditorTab(QWidget):
         self._pending_tempo_bpm = None
         self._save_song_inline(song, tempo=tempo, flags=flags, tempo_bpm=bpm)
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §13 first. Contracts it carries: C67.
+    # What: Runs the tempo and/or header save, re-reads the song from disk, reports refusals.
+    # Why: No fallback to PorySuite's own .s writer (2026-11-15).
+    # Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a
+    #   lossy converter and destroys music - 2026-11-15'
     def _save_song_inline(self, song, *, tempo: bool = False, flags: bool = False,
                           tempo_bpm=None):
         """Persist inline header edits through core.sound.safe_song_save.

@@ -61,6 +61,13 @@ def _parse_innate_abilities(root: str) -> dict:
     return out
 
 
+def _pad_innates(innates) -> list:
+    """Innate slots padded with ABILITY_NONE to at least 3. Never cut: a
+    project whose NUM_INNATE_SLOTS is larger keeps slot 4 and up."""
+    out = list(innates)
+    return out + ["ABILITY_NONE"] * (3 - len(out))
+
+
 def _order_learnset_entries(entries):
     """Return learnset entries sorted like FireRed headers."""
     if not entries:
@@ -83,6 +90,114 @@ def _order_learnset_entries(entries):
             return (base, num, idx)
         return (base, str(entry.get('move') or ''), idx)
     return [entry for _, entry in sorted(enumerate(entries), key=sort_key)]
+
+
+def _backup_unreadable_cache(path: str) -> str | None:
+    """Copy a cache file that exists but does not parse to PorySuite's own
+    state folder before it is overwritten, and return the copy's path.
+
+    A JSON file with one typo used to be treated as "missing" and silently
+    replaced by a fresh extraction, losing everything only it held. The copy
+    is verified byte for byte; when it cannot be made, the caller must not
+    overwrite the file.
+    """
+    import shutil
+    import time
+    from core.app_info import state_path
+    folder = state_path("cache_backups")
+    os.makedirs(folder, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    base = os.path.basename(path)
+    dest = os.path.join(folder, f"{base}.{stamp}.unreadable")
+    n = 1
+    while os.path.exists(dest):
+        n += 1
+        dest = os.path.join(folder, f"{base}.{stamp}-{n}.unreadable")
+    shutil.copyfile(path, dest)
+    with open(path, "rb") as a, open(dest, "rb") as b:
+        if a.read() != b.read():
+            raise OSError(f"backup copy of {path} does not match")
+    return dest
+
+
+_LEARN_METHODS = {"LEVEL", "TM", "HM", "TUTOR", "EGG"}
+
+
+def _tutor_table_moves(tutor_text: str) -> set:
+    """Moves listed in the project's sTutorMoves[] table ('' -> empty set)."""
+    m = re.search(r"sTutorMoves\s*\[[^\]]*\]\s*=\s*\{(.*?)\}\s*;", tutor_text or "",
+                  re.DOTALL)
+    return set(re.findall(r"=\s*(MOVE_[A-Z0-9_]+)", m.group(1))) if m else set()
+
+
+def _carry_over_moves_cache(fresh: dict, species_moves: dict, previous,
+                            tutor_text: str) -> list[str]:
+    """Bring forward what only the previous moves.json held when the cache is
+    rebuilt from the headers. Mutates *fresh* / *species_moves*; returns
+    plain-English notes.
+
+    Carried: top-level keys the extractor does not produce; extra keys on a
+    move or learnset entry; learnset entries the headers cannot express (a
+    tutor move missing from sTutorMoves, an unknown method). NOT carried: an
+    entry the headers could hold but do not -- the headers are the authority
+    for those, and resurrecting one would undo a hand edit.
+    """
+    notes: list[str] = []
+    if not isinstance(previous, dict):
+        return notes
+    for key, val in previous.items():
+        if key not in fresh and key != "species_moves":
+            fresh[key] = val
+    old_moves = previous.get("moves")
+    if isinstance(old_moves, dict):
+        for name, info in fresh.get("moves", {}).items():
+            old = old_moves.get(name)
+            if isinstance(old, dict) and isinstance(info, dict):
+                for k, v in old.items():
+                    info.setdefault(k, v)
+    old_sm = previous.get("species_moves")
+    if not isinstance(old_sm, dict):
+        return notes
+    table = _tutor_table_moves(tutor_text)
+    kept = 0
+    unsure: list[str] = []
+    for sp, entries in old_sm.items():
+        if not isinstance(entries, list):
+            notes.append(f"{sp}: the previous learnset entry was not a list "
+                         "and could not be carried over")
+            continue
+        new = species_moves.setdefault(sp, [])
+        index = {(e.get("move"), str(e.get("method") or "").upper(),
+                  str(e.get("value") if e.get("value") is not None else "")): e
+                 for e in new if isinstance(e, dict)}
+        for e in entries:
+            if not isinstance(e, dict):
+                continue
+            method = str(e.get("method") or "").upper()
+            key = (e.get("move"), method,
+                   str(e.get("value") if e.get("value") is not None else ""))
+            if key in index:
+                for k, v in e.items():
+                    index[key].setdefault(k, v)
+                continue
+            header_cannot_hold = (
+                method not in _LEARN_METHODS
+                or (method == "TUTOR" and table and e.get("move") not in table))
+            if header_cannot_hold:
+                new.append(dict(e))
+                index[key] = new[-1]
+                kept += 1
+            elif method == "TUTOR" and not table:
+                unsure.append(f"{sp} {e.get('move')}")
+    if kept:
+        notes.append(f"Kept {kept} learnset entr{'y' if kept == 1 else 'ies'} that "
+                     "only the previous moves.json held (tutor moves outside "
+                     "the tutor table, or methods the headers cannot store).")
+    if unsure:
+        notes.append("The tutor table (sTutorMoves) could not be read, so these "
+                     "tutor moves from the previous moves.json were not kept "
+                     "(they are not in tutor_learnsets.h): " + ", ".join(unsure))
+    return notes
 
 
 def _clean_line(line: str) -> str:
@@ -137,6 +252,24 @@ def _write_json(path: str, data: dict | list, min_entries: int = 1) -> bool:
         return False
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
+    # A file that exists but does not parse may hold the only copy of data
+    # (a hand edit with one typo). Keep a verified copy before replacing it;
+    # if no copy can be made, do not replace it.
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as _f:
+                json.loads(_f.read() or "null")
+        except (ValueError, UnicodeDecodeError):
+            try:
+                kept = _backup_unreadable_cache(path)
+            except OSError as exc:
+                print(f"Not replacing unreadable {os.path.abspath(path)}: "
+                      f"no backup could be made ({exc})")
+                return False
+            print(f"{os.path.abspath(path)} could not be read; a copy was kept "
+                  f"at {kept} before it was rebuilt")
+        except OSError:
+            pass
     # Default to upstream's escaped style; if the file already exists and holds
     # literal UTF-8, preserve that so we don't churn a project that diverged.
     ensure_ascii = True
@@ -854,13 +987,14 @@ class SpeciesDataExtractor(PokemonDataExtractor):
             # from there (authoritative): without this a re-extract dropped every
             # innate to NONE and the next save wrote an empty gSpeciesInnates.
             # A species with a header row takes it; one without keeps whatever
-            # it had (normally none). Always padded to 3 slots.
+            # it had (normally none). Padded to at least 3 slots; a project
+            # with more NUM_INNATE_SLOTS keeps slot 4 and up.
             header_innates = innate_map.get(name)
             if header_innates is not None:
                 si["innates"] = header_innates
             elif not isinstance(si.get("innates"), list):
                 si["innates"] = ["ABILITY_NONE", "ABILITY_NONE", "ABILITY_NONE"]
-            si["innates"] = (list(si["innates"]) + ["ABILITY_NONE"] * 3)[:3]
+            si["innates"] = _pad_innates(si["innates"])
 
             valid[name] = info
 
@@ -957,7 +1091,12 @@ class SpeciesDataExtractor(PokemonDataExtractor):
                 _hforms = _hinfo.get("forms") or {}
                 if not _hforms:
                     continue
-                _form_members.update(_hforms)
+                # A LINKED member is an existing species that keeps its own
+                # dex entry: it is only referenced under the base, never a
+                # leaked form, so it must not be dropped from the top level.
+                _form_members.update(_fc for _fc, _frec in _hforms.items()
+                                     if not (isinstance(_frec, dict)
+                                             and _frec.get("linked")))
                 _base = data.get(_sp)
                 if _base is not None:
                     _base.setdefault("forms", {})
@@ -1521,37 +1660,63 @@ class PokemonConstantsExtractor(PokemonDataExtractor):
             return data
 
         print(f"Reading {os.path.abspath(header)}")
-        type_pattern = re.compile(r"^#define\s+(TYPE_[A-Z0-9_]+)\s+(\d+)")
-        evo_pattern = re.compile(r"^#define\s+(EVO_[A-Z0-9_]+)\s+(\d+)")
-        egg_pattern = re.compile(r"^#define\s+(EGG_GROUP_[A-Z0-9_]+)\s+(\d+)")
-        growth_pattern = re.compile(r"^#define\s+(GROWTH_[A-Z0-9_]+)\s+(\d+)")
-        types: dict[str, dict] = {}
-        evolutions: dict[str, dict] = {}
-        egg_groups: dict[str, dict] = {}
-        growth_rates: dict[str, dict] = {}
+        # Every #define in the header, so a constant defined through another
+        # one (`#define TYPE_X NUMBER_OF_MON_TYPES`, `(TYPE_Y + 1)`) resolves
+        # to its number instead of being dropped.
+        defines: dict[str, str] = {}
+        define_re = re.compile(r"^#define\s+([A-Za-z_]\w*)\s+(.+)$")
         with open(header, encoding="utf-8") as f:
             for ln in f:
-                ln = _clean_line(ln)
-                m = type_pattern.match(ln)
+                m = define_re.match(_clean_line(ln))
                 if m:
-                    const, ident = m.groups()
-                    name = const[len("TYPE_"):].title().replace("_", " ")
-                    types[const] = {"name": name, "value": int(ident)}
-                m = evo_pattern.match(ln)
-                if m:
-                    const, ident = m.groups()
-                    name = const[len("EVO_"):].title().replace("_", " ")
-                    evolutions[const] = {"name": name, "value": int(ident)}
-                m = egg_pattern.match(ln)
-                if m:
-                    const, ident = m.groups()
-                    name = const[len("EGG_GROUP_"):].title().replace("_", " ")
-                    egg_groups[const] = {"name": name, "value": int(ident)}
-                m = growth_pattern.match(ln)
-                if m:
-                    const, ident = m.groups()
-                    name = const[len("GROWTH_"):].title().replace("_", " ")
-                    growth_rates[const] = {"name": name, "value": int(ident)}
+                    defines.setdefault(m.group(1), m.group(2).strip())
+
+        def _resolve(expr: str, depth: int = 0):
+            expr = expr.strip()
+            while expr.startswith("(") and expr.endswith(")"):
+                expr = expr[1:-1].strip()
+            if re.fullmatch(r"\d+", expr):
+                return int(expr)
+            if re.fullmatch(r"0[xX][0-9A-Fa-f]+", expr):
+                return int(expr, 16)
+            if depth > 16:
+                return None
+            if expr in defines:
+                return _resolve(defines[expr], depth + 1)
+            m = re.fullmatch(r"(.+?)\s*([+-])\s*(.+)", expr)
+            if m:
+                lhs, rhs = _resolve(m.group(1), depth + 1), _resolve(m.group(3), depth + 1)
+                if lhs is not None and rhs is not None:
+                    return lhs + rhs if m.group(2) == "+" else lhs - rhs
+            return None
+
+        def _family(prefix: str, cache_key: str) -> dict[str, dict]:
+            """Constants of one family, in header order. A cached entry's
+            other fields are kept (only ``value`` comes from the header, and
+            ``name`` when the entry had none); a constant whose value cannot
+            be resolved keeps its cached entry rather than vanishing."""
+            old = data.get(cache_key) if isinstance(data.get(cache_key), dict) else {}
+            out: dict[str, dict] = {}
+            for const, expr in defines.items():
+                if not re.fullmatch(prefix + r"[A-Z0-9_]+", const):
+                    continue
+                value = _resolve(expr)
+                prev = old.get(const) if isinstance(old.get(const), dict) else None
+                if value is None:
+                    if prev is not None:
+                        out[const] = prev
+                    continue
+                name = const[len(prefix):].title().replace("_", " ")
+                entry = dict(prev) if prev is not None else {"name": name}
+                entry.setdefault("name", name)
+                entry["value"] = value
+                out[const] = entry
+            return out
+
+        types = _family("TYPE_", "types")
+        evolutions = _family("EVO_", "evolution_types")
+        egg_groups = _family("EGG_GROUP_", "egg_groups")
+        growth_rates = _family("GROWTH_", "growth_rates")
         if types or evolutions or egg_groups or growth_rates:
             if types:
                 data["types"] = types
@@ -1759,6 +1924,9 @@ class MovesDataExtractor(PokemonDataExtractor):
                 return data
             print("Rebuilding species move caches from headers (missing or invalid species_moves)")
 
+        # What the previous cache held, so the rebuild can carry forward
+        # what only it held (see _carry_over_moves_cache).
+        previous = data if isinstance(data, dict) else None
         moves = {"moves": {}, "move_descriptions": {}, "constants": {}}
         lines = _read_header(self.local_util, self.HEADER_MOVES)
         current = None
@@ -2004,6 +2172,12 @@ class MovesDataExtractor(PokemonDataExtractor):
                             species_moves[sp].append({"move": mv, "method": "EGG", "value": ""})
         except Exception:
             pass
+        _tut = _read_header(self.local_util, "src", "data", "pokemon",
+                            "tutor_learnsets.h")
+        for note in _carry_over_moves_cache(moves, species_moves, previous,
+                                            "\n".join(_tut or [])):
+            print(note)
+            self.messages.append(note)
         if species_moves:
             moves["species_moves"] = {sp: _order_learnset_entries(entries) for sp, entries in species_moves.items()}
 
@@ -2194,6 +2368,43 @@ class PokedexDataExtractor(PokemonDataExtractor):
         data.update(frag)
 
     @staticmethod
+    def _carry_json_only_keys(cached, data: dict) -> None:
+        """Keep what only the cache holds when the engine is re-read.
+
+        The fresh read wins for every key it produces. A top-level key it does
+        not produce (a project's own key, or ``regional_dex`` when the regional
+        read failed) and a per-entry key no fresh entry has are copied from the
+        cache, so re-reading the engine never deletes data PorySuite does not
+        derive."""
+        if not isinstance(cached, dict):
+            return
+        # The regional model is authoritative only when freshly read: a stale
+        # copy must never re-enable regional writes after a failed read.
+        never_carry = {"hoenn_order", "regional_count", "hoenn_count_symbol",
+                       "hoenn_dex_error"}
+        fresh_top = set(data)
+        merged = {}
+        for k, v in cached.items():
+            if k not in fresh_top and k not in never_carry:
+                merged[k] = v
+        data.update(merged)
+        old_entries = cached.get("national_dex")
+        if not isinstance(old_entries, list):
+            return
+        derived = set()
+        for e in data.get("national_dex") or []:
+            derived.update(e)
+        by_const = {e.get("dex_constant"): e for e in old_entries
+                    if isinstance(e, dict) and e.get("dex_constant")}
+        for e in data.get("national_dex") or []:
+            old = by_const.get(e.get("dex_constant"))
+            if not old:
+                continue
+            for k, v in old.items():
+                if k not in derived and k not in e:
+                    e[k] = v
+
+    @staticmethod
     def _is_national_slice(regional: list, natdex: list) -> bool:
         """Is this cached list simply the first N of the national order?
 
@@ -2296,6 +2507,7 @@ class PokedexDataExtractor(PokemonDataExtractor):
         # core/hoenn_dex.py for the authoritative model.
         data = {"national_dex": valid, "cache_format": self.CACHE_FORMAT}
         data.update(self._extract_hoenn_dex())
+        self._carry_json_only_keys(cached, data)
 
         if len(valid) < 1:
             print(

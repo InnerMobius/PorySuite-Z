@@ -32,7 +32,10 @@ import logging
 import os
 import re
 
-from core.form_system_patch import apply_form_system  # Layer B sits after Layer A
+from core.form_system_patch import (  # Layer B sits after Layer A
+    apply_form_system, check_generated_files, form_species_target, is_kept,
+    write_generated_file,
+)
 
 _STRUCT_MARKER = "struct FormChange"
 _FIELD_MARKER = "formChangeTable"
@@ -325,8 +328,32 @@ def _patch_pokemon_h(pokemon_h):
     return False
 
 
+_DEFINE_NAME_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)", re.MULTILINE)
+
+
 def _create_form_change_types_h(path):
-    return _write_if_changed(path, _FORM_CHANGE_TYPES_H)
+    """Create form_change_types.h, or add only the trigger constants it lacks.
+
+    An existing header is the project's to extend: its own FORM_CHANGE_*
+    triggers (which the trigger picker offers), comments and values are kept
+    byte for byte; missing stock lines are inserted before the closing
+    ``#endif``."""
+    if not os.path.isfile(path):
+        return _write_if_changed(path, _FORM_CHANGE_TYPES_H)
+    text = _read(path)
+    have = set(_DEFINE_NAME_RE.findall(text))
+    missing = [line for line in _FORM_CHANGE_TYPES_H.splitlines(keepends=True)
+               if (m := _DEFINE_NAME_RE.match(line))
+               and m.group(1).startswith("FORM_CHANGE_")
+               and m.group(1) not in have]
+    if not missing:
+        return False
+    end = text.rfind("#endif")
+    if end < 0:
+        raise RuntimeError(
+            f"form-change patch: {path} has no closing #endif; it was left "
+            "unchanged rather than guess where the missing triggers go")
+    return _write_if_changed(path, text[:end] + "".join(missing) + text[end:])
 
 
 def _weather_group_funcs(project_root):
@@ -385,10 +412,24 @@ def _weather_group_funcs(project_root):
     )
 
 
-def _create_form_change_c(path, project_root):
-    c = _FORM_CHANGE_C.replace("__WEATHER_GROUP_FUNCS__",
-                               _weather_group_funcs(project_root))
-    return _write_if_changed(path, c)
+def _form_change_c_text(project_root):
+    return _FORM_CHANGE_C.replace("__WEATHER_GROUP_FUNCS__",
+                                  _weather_group_funcs(project_root))
+
+
+def _form_change_c_was_ours(text):
+    """True when *text* is exactly a form_change.c PorySuite wrote for SOME
+    weather.h: the template with any list of rain-family ``case`` lines (a
+    project whose weather.h changed since the last save still holds
+    PorySuite's own file). The template has not changed since it was added."""
+    head, tail = _FORM_CHANGE_C.split("__WEATHER_GROUP_FUNCS__")
+    funcs = _weather_group_funcs("")          # no weather.h: no rain cases
+    marker = "    switch (w)\n    {\n"
+    i = funcs.index(marker) + len(marker)
+    pattern = (re.escape(head + funcs[:i])
+               + r"(?:(?:    case WEATHER_\w+:\n)+        return 1;  // rain family\n)?"
+               + re.escape(funcs[i:] + tail))
+    return re.fullmatch(pattern, text) is not None
 
 
 # ── Layer C: live in-battle reactive form changes (status / HP threshold) ──
@@ -860,12 +901,36 @@ def _form_ability_hooks(have):
     return out
 
 
-def _create_in_battle_forms_c(path, project_root):
-    have = _form_change_abilities(project_root)
-    text = (_IN_BATTLE_FORMS_C
+def _in_battle_forms_c_text(project_root):
+    return _in_battle_forms_c_for(_form_change_abilities(project_root))
+
+
+def _in_battle_forms_c_for(have):
+    return (_IN_BATTLE_FORMS_C
             .replace("/*__REACTIVE_ABILITY_BRANCHES__*/\n", _reactive_ability_branches(have))
             .replace("/*__FORM_ABILITY_HOOKS__*/\n", _form_ability_hooks(have)))
-    return _write_if_changed(path, text)
+
+
+# sha256 of every in_battle_forms.c an earlier PorySuite release wrote whole
+# (no project-dependent parts): v0.1.28b's template, before the ability hooks.
+_EARLIER_IN_BATTLE_FORMS_SHA256 = frozenset({
+    "54ca2fa71c3e9685bec150bf6355f824e62b75a46d7e3b41558092cdad20d8b0",
+})
+
+
+def _in_battle_forms_c_was_ours(text):
+    """True when *text* is exactly an in_battle_forms.c PorySuite wrote: the
+    current template for ANY set of form-change abilities (the project's
+    abilities may have changed since the last save), or an earlier release's
+    template."""
+    import hashlib
+    import itertools
+    digest = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+    if digest in _EARLIER_IN_BATTLE_FORMS_SHA256:
+        return True
+    return any(text == _in_battle_forms_c_for(set(sub))
+               for r in range(len(_FORM_CHANGE_ABILITIES) + 1)
+               for sub in itertools.combinations(_FORM_CHANGE_ABILITIES, r))
 
 
 # DoBattlerEndTurnEffects per-battler state machine: add ENDTURN_FORM_CHANGE just before
@@ -1151,7 +1216,8 @@ def _self_check(pokemon_h, types_h, form_c):
         raise RuntimeError("form-change patch self-check: pokemon.h incomplete")
     if _TYPES_GUARD not in _read(types_h):
         raise RuntimeError("form-change patch self-check: form_change_types.h missing")
-    if not os.path.isfile(form_c) or _PROTO_MARKER not in _read(form_c):
+    if not os.path.isfile(form_c) or (
+            not is_kept(form_c) and _PROTO_MARKER not in _read(form_c)):
         raise RuntimeError("form-change patch self-check: form_change.c missing")
 
 
@@ -1259,20 +1325,31 @@ def apply_form_change_system(project_root):
     changes nothing and returns all-False. Raises on a structurally unexpected
     engine rather than emitting half-patched C.
     """
-    apply_form_system(project_root)
-
     inc = os.path.join(project_root, "include")
     pokemon_h = os.path.join(inc, "pokemon.h")
     types_h = os.path.join(inc, "constants", "form_change_types.h")
     form_c = os.path.join(project_root, "src", "form_change.c")
+    in_battle_c = os.path.join(project_root, "src", "in_battle_forms.c")
 
     if not os.path.isfile(pokemon_h):
         raise FileNotFoundError(f"form-change patch: missing {pokemon_h}")
+    # Generated whole files (Layer A's form_species.c included): refuse up
+    # front, before Layer A or anything else is written, when the project has
+    # edited one (or owns a same-named file) and the user has not chosen to
+    # keep it or back it up (form_system_patch.generated_file_decisions). A
+    # file an earlier PorySuite wrote is upgraded.
+    form_c_target = (form_c, _form_change_c_text(project_root),
+                     _form_change_c_was_ours)
+    in_battle_target = (in_battle_c, _in_battle_forms_c_text(project_root),
+                        _in_battle_forms_c_was_ours)
+    check_generated_files((form_species_target(project_root),
+                           form_c_target, in_battle_target))
+    apply_form_system(project_root)
 
     result = {
         "pokemon_h": _patch_pokemon_h(pokemon_h),
         "form_change_types_h": _create_form_change_types_h(types_h),
-        "form_change_c": _create_form_change_c(form_c, project_root),
+        "form_change_c": write_generated_file(*form_c_target),
         "party_menu_c": _patch_party_menu(
             os.path.join(project_root, "src", "party_menu.c")),
         "battle_main_c": _patch_battle_start(
@@ -1282,8 +1359,7 @@ def apply_form_change_system(project_root):
         "field_weather_util_c": _patch_weather_util(
             os.path.join(project_root, "src", "field_weather_util.c")),
         # Layer C — live in-battle reactive forms (status / HP threshold).
-        "in_battle_forms_c": _create_in_battle_forms_c(
-            os.path.join(project_root, "src", "in_battle_forms.c"), project_root),
+        "in_battle_forms_c": write_generated_file(*in_battle_target),
         "battle_util_c": _patch_battle_endturn(
             os.path.join(project_root, "src", "battle_util.c")),
         "battle_script_commands_c": _patch_battle_moveend(

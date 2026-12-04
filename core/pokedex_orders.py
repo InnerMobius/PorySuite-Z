@@ -20,7 +20,10 @@ Sort semantics (matching the vanilla generator's intent):
 
 * alphabetical: case-insensitive by display name,
 * weight / height: ascending numeric,
-* ties keep relative national-dex order (stable sort).
+* ties keep the relative order they already have in the file, so a
+  hand-made order among entries with equal names / sizes survives; an
+  entry that is new to an array goes among its ties by national-dex
+  order.
 
 Membership rules, derived from the vanilla file:
 
@@ -34,7 +37,8 @@ A fourth vanilla array, ``gPokedexOrder_Type``, is NOT derived from data
 this editor changes and is left untouched, as is everything else in the
 file. An array whose stored order already matches the computed order is
 not rewritten at all, so comments inside a correct array survive and an
-unchanged project never sees a phantom diff.
+unchanged project never sees a phantom diff. The file keeps its own line
+endings.
 """
 
 from __future__ import annotations
@@ -67,9 +71,10 @@ def _strip_comments(text: str) -> str:
     return _LINE_COMMENT_RE.sub("", _BLOCK_COMMENT_RE.sub("", text))
 
 
-def _read_text(path: str) -> str | None:
+def _read_text(path: str, *, keep_newlines: bool = False) -> str | None:
     try:
-        with open(path, "r", encoding="utf-8") as f:
+        with open(path, "r", encoding="utf-8",
+                  newline="" if keep_newlines else None) as f:
             return f.read()
     except OSError:
         return None
@@ -188,6 +193,68 @@ def _display_name(const: str, names: dict[str, str]) -> str:
     return names.get("SPECIES_" + suffix) or suffix
 
 
+def _array_span(text: str, array_name: str) -> tuple[int, int] | None:
+    """``(open_idx, close_idx)`` of the array's ``{`` and ``};``."""
+    decl = re.search(rf"\b{re.escape(array_name)}\s*\[\s*\]\s*=", text)
+    if not decl:
+        return None
+    open_idx = text.find("{", decl.end())
+    if open_idx == -1:
+        return None
+    close_idx = text.find("};", open_idx)
+    if close_idx == -1:
+        return None
+    return open_idx, close_idx
+
+
+def _stored_order(text: str, array_name: str) -> list[str]:
+    """The constants an array currently holds, in file order."""
+    span = _array_span(text, array_name)
+    if span is None:
+        return []
+    return _NAT_DEX_RE.findall(_strip_comments(text[span[0] + 1:span[1]]))
+
+
+def _sort_keeping_ties(members: list[str], sort_key, enum_index: dict,
+                       stored: list[str]) -> list[str]:
+    """Sort *members* by ``sort_key`` without reordering ties.
+
+    Entries with equal sort values that already sit together in *stored*
+    (the array as it is in the file now) keep their relative order, so an
+    order the user chose among ties is never lost. An entry that joins the
+    group (new to the array, or its name / size changed) goes among its
+    ties where national-dex order puts it: before the first tie that has a
+    higher dex number.
+    """
+    position: dict[str, int] = {}
+    for i, const in enumerate(stored):
+        position.setdefault(const, i)
+    groups: dict[object, list[str]] = {}
+    for const in members:
+        groups.setdefault(sort_key(const), []).append(const)
+    result: list[str] = []
+    for value in sorted(groups):
+        group = groups[value]
+        # The longest run of this group's members that are neighbours in
+        # the file is the tie order already there; the rest join it.
+        placed = sorted((c for c in group if c in position),
+                        key=lambda c: position[c])
+        runs: list[list[str]] = []
+        for const in placed:
+            if runs and position[const] == position[runs[-1][-1]] + 1:
+                runs[-1].append(const)
+            else:
+                runs.append([const])
+        tied = max(runs, key=len) if runs else []
+        joining = [c for c in group if c not in tied]
+        for const in sorted(joining, key=lambda c: enum_index[c]):
+            at = next((i for i, c in enumerate(tied)
+                       if enum_index[c] > enum_index[const]), len(tied))
+            tied.insert(at, const)
+        result.extend(tied)
+    return result
+
+
 def _replace_array(text: str, array_name: str,
                    order: list[str]) -> tuple[str, bool, bool]:
     """Rewrite one array's body inside *text* to hold *order*.
@@ -199,15 +266,10 @@ def _replace_array(text: str, array_name: str,
     is returned untouched (``changed`` False) so interior comments and
     formatting survive on already-correct files.
     """
-    decl = re.search(rf"\b{re.escape(array_name)}\s*\[\s*\]\s*=", text)
-    if not decl:
+    span = _array_span(text, array_name)
+    if span is None:
         return text, False, False
-    open_idx = text.find("{", decl.end())
-    if open_idx == -1:
-        return text, False, False
-    close_idx = text.find("};", open_idx)
-    if close_idx == -1:
-        return text, False, False
+    open_idx, close_idx = span
 
     body = text[open_idx + 1:close_idx]
     existing = _NAT_DEX_RE.findall(_strip_comments(body))
@@ -291,22 +353,26 @@ def regenerate_pokedex_orders(project_root: str,
                     return source[key]
             return 0
 
-        orders = {
-            "gPokedexOrder_Alphabetical": sorted(
-                enum_order,
-                key=lambda c: (_display_name(c, names).casefold(),
-                               enum_index[c])),
-            "gPokedexOrder_Weight": sorted(
-                hw_members,
-                key=lambda c: (size_of(c, "weight"), enum_index[c])),
-            "gPokedexOrder_Height": sorted(
-                hw_members,
-                key=lambda c: (size_of(c, "height"), enum_index[c])),
-        }
-
-        text = _read_text(orders_path)
-        if text is None:
+        raw = _read_text(orders_path, keep_newlines=True)
+        if raw is None:
             return -1
+        newline = "\r\n" if "\r\n" in raw else "\n"
+        # Work on LF text; the writer puts the file's own endings back.
+        text = raw.replace("\r\n", "\n")
+
+        orders = {
+            "gPokedexOrder_Alphabetical": _sort_keeping_ties(
+                enum_order,
+                lambda c: _display_name(c, names).casefold(),
+                enum_index,
+                _stored_order(text, "gPokedexOrder_Alphabetical")),
+            "gPokedexOrder_Weight": _sort_keeping_ties(
+                hw_members, lambda c: size_of(c, "weight"), enum_index,
+                _stored_order(text, "gPokedexOrder_Weight")),
+            "gPokedexOrder_Height": _sort_keeping_ties(
+                hw_members, lambda c: size_of(c, "height"), enum_index,
+                _stored_order(text, "gPokedexOrder_Height")),
+        }
 
         found = 0
         changed = False
@@ -322,11 +388,6 @@ def regenerate_pokedex_orders(project_root: str,
             changed = changed or was_changed
 
         if changed:
-            newline = "\r\n" if "\r\n" in text else "\n"
-            if newline == "\r\n":
-                # Normalise before handing to the writer, which applies
-                # the newline substitution itself.
-                text = text.replace("\r\n", "\n")
             write_text_if_changed(orders_path, text, newline=newline)
             _log.info(
                 "pokedex_orders: regenerated %d sort array(s) in %s",

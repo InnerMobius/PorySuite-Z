@@ -1,0 +1,1279 @@
+{
+ "_about": "Protected music functions. Each must keep its PROTECTED MUSIC BEHAVIOR comment. Removing an entry needs the project owner's explicit authorization. See docs/MUSIC_ARCHITECTURE.md.",
+ "functions": [
+  {
+   "file": "core/sound/midi_ownership.py",
+   "qualname": "is_placeholder_mid",
+   "sections": [
+    1,
+    2,
+    6,
+    16,
+    17
+   ],
+   "contracts": "C1, C2, C3, C23, C49, C75"
+  },
+  {
+   "file": "core/sound/midi_ownership.py",
+   "qualname": "s_has_music",
+   "sections": [
+    1,
+    6
+   ],
+   "contracts": "C3"
+  },
+  {
+   "file": "core/sound/midi_ownership.py",
+   "qualname": "is_porysuite_written",
+   "sections": [
+    1,
+    6,
+    7,
+    8
+   ],
+   "contracts": "C3, C36, C37, Make S_AUTHORED classification"
+  },
+  {
+   "file": "core/sound/midi_ownership.py",
+   "qualname": "may_lock_timestamp",
+   "sections": [
+    6,
+    16
+   ],
+   "contracts": "C23, C24"
+  },
+  {
+   "file": "core/sound/midi_ownership.py",
+   "qualname": "record_own_write",
+   "sections": [
+    16,
+    12,
+    13
+   ],
+   "contracts": "C58, C62, C74, C55 (re-export allowance), C49"
+  },
+  {
+   "file": "core/sound/midi_ownership.py",
+   "qualname": "is_external_edit",
+   "sections": [
+    16,
+    2,
+    11,
+    12
+   ],
+   "contracts": "C7, C49, C55, C75, C77"
+  },
+  {
+   "file": "core/sound/midi_ownership.py",
+   "qualname": "_digest",
+   "sections": [
+    16
+   ],
+   "contracts": "C74, C76"
+  },
+  {
+   "file": "core/sound/midi_ownership.py",
+   "qualname": "_committed_digests",
+   "sections": [
+    16,
+    5
+   ],
+   "contracts": "C76"
+  },
+  {
+   "file": "core/sound/midi_ownership.py",
+   "qualname": "seed_ledger",
+   "sections": [
+    16,
+    7,
+    5
+   ],
+   "contracts": "C76, C26"
+  },
+  {
+   "file": "core/sound/midi_ownership.py",
+   "qualname": "_no_window",
+   "sections": [
+    16
+   ],
+   "contracts": "C76"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "is_midi_sourced",
+   "sections": [
+    1,
+    12,
+    13,
+    14
+   ],
+   "contracts": "C2, C55, C60, C62-C65, C70"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "mid_is_render_of",
+   "sections": [
+    1,
+    12
+   ],
+   "contracts": "C4, C56, C60"
+  },
+  {
+   "file": "core/sound/song_integrity.py",
+   "qualname": "run_sweep",
+   "sections": [
+    2,
+    5,
+    6,
+    7,
+    10,
+    17
+   ],
+   "contracts": "C5-C12, C78"
+  },
+  {
+   "file": "core/sound/song_integrity.py",
+   "qualname": "_track_has_no_notes",
+   "sections": [
+    2
+   ],
+   "contracts": "C5, C8"
+  },
+  {
+   "file": "core/sound/song_integrity.py",
+   "qualname": "_mid_has_audible_content",
+   "sections": [
+    2
+   ],
+   "contracts": "C5, C7"
+  },
+  {
+   "file": "core/sound/song_integrity.py",
+   "qualname": "_note_signature",
+   "sections": [
+    2
+   ],
+   "contracts": "C7"
+  },
+  {
+   "file": "core/sound/song_integrity.py",
+   "qualname": "_tempo_signature",
+   "sections": [
+    2
+   ],
+   "contracts": "C7"
+  },
+  {
+   "file": "core/sound/song_integrity.py",
+   "qualname": "_compare_render_to_disk",
+   "sections": [
+    2
+   ],
+   "contracts": "C7"
+  },
+  {
+   "file": "core/sound/midi_exporter.py",
+   "qualname": "song_to_midi",
+   "sections": [
+    3,
+    2,
+    12,
+    17
+   ],
+   "contracts": "C13, C5, C55 (export fallback), C60"
+  },
+  {
+   "file": "core/sound/midi_exporter.py",
+   "qualname": "expand_song",
+   "sections": [
+    3,
+    12
+   ],
+   "contracts": "C13, C54"
+  },
+  {
+   "file": "core/sound/midi_exporter.py",
+   "qualname": "write_midi_file",
+   "sections": [
+    2,
+    3
+   ],
+   "contracts": "C9, C14, C5"
+  },
+  {
+   "file": "core/sound/tie_pairing.py",
+   "qualname": "tie_spans",
+   "sections": [
+    3,
+    12
+   ],
+   "contracts": "C15"
+  },
+  {
+   "file": "core/sound/tie_pairing.py",
+   "qualname": "tie_notes",
+   "sections": [
+    3,
+    12
+   ],
+   "contracts": "C15"
+  },
+  {
+   "file": "core/sound/song_parser.py",
+   "qualname": "parse_song_file",
+   "sections": [
+    1,
+    2,
+    3,
+    12,
+    13
+   ],
+   "contracts": "C13, C53, C54"
+  },
+  {
+   "file": "core/sound/song_parser.py",
+   "qualname": "is_value_command",
+   "sections": [
+    12
+   ],
+   "contracts": "C53"
+  },
+  {
+   "file": "core/sound/song_parser.py",
+   "qualname": "extract_tie_notes",
+   "sections": [
+    3,
+    12
+   ],
+   "contracts": "C15"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "render_s_with_mid2agb",
+   "sections": [
+    4,
+    2,
+    7,
+    11,
+    12,
+    13,
+    14,
+    15
+   ],
+   "contracts": "C16, C27, C36, C49-C50, C54, C62, C64, C70"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "mid2agb_flags",
+   "sections": [
+    4,
+    15
+   ],
+   "contracts": "C16"
+  },
+  {
+   "file": "core/sound/song_compiler.py",
+   "qualname": "find_mid2agb",
+   "sections": [
+    4
+   ],
+   "contracts": "C16"
+  },
+  {
+   "file": "core/sound/song_compiler.py",
+   "qualname": "_flags_for",
+   "sections": [
+    4,
+    15
+   ],
+   "contracts": "C16"
+  },
+  {
+   "file": "core/sound/midi_importer.py",
+   "qualname": "register_song",
+   "sections": [
+    4,
+    15,
+    6
+   ],
+   "contracts": "C17"
+  },
+  {
+   "file": "core/sound/midi_importer.py",
+   "qualname": "apply_import_choices",
+   "sections": [
+    4,
+    12
+   ],
+   "contracts": "C18"
+  },
+  {
+   "file": "porymap_bridge/shared_file_watcher.py",
+   "qualname": "SharedFileWatcher._files_of",
+   "sections": [
+    5
+   ],
+   "contracts": "C19"
+  },
+  {
+   "file": "porymap_bridge/shared_file_watcher.py",
+   "qualname": "SharedFileWatcher._flush_changes",
+   "sections": [
+    5
+   ],
+   "contracts": "C19-C21"
+  },
+  {
+   "file": "ui/unified_mainwindow.py",
+   "qualname": "UnifiedMainWindow._on_midi_cfg_changed",
+   "sections": [
+    5,
+    6,
+    15
+   ],
+   "contracts": "C20"
+  },
+  {
+   "file": "ui/unified_mainwindow.py",
+   "qualname": "UnifiedMainWindow._on_sound_s_changed",
+   "sections": [
+    5,
+    2
+   ],
+   "contracts": "C21, C78"
+  },
+  {
+   "file": "ui/piano_roll_window.py",
+   "qualname": "PianoRollWindow._watch_song_files",
+   "sections": [
+    5,
+    12
+   ],
+   "contracts": "C22"
+  },
+  {
+   "file": "ui/piano_roll_window.py",
+   "qualname": "PianoRollWindow._check_outside_change",
+   "sections": [
+    5,
+    11,
+    12
+   ],
+   "contracts": "C22"
+  },
+  {
+   "file": "core/sound/song_writer.py",
+   "qualname": "lock_song_timestamps",
+   "sections": [
+    6,
+    12,
+    13,
+    16
+   ],
+   "contracts": "C23, C24, C60, C63"
+  },
+  {
+   "file": "core/sound/midi_cfg_freshness.py",
+   "qualname": "settle_midi_cfg",
+   "sections": [
+    6,
+    8,
+    9,
+    15,
+    2,
+    5,
+    7
+   ],
+   "contracts": "C10, C20, C25, C36, C37, C39"
+  },
+  {
+   "file": "core/sound/midi_cfg_freshness.py",
+   "qualname": "_protect_placeholders_only",
+   "sections": [
+    6,
+    15
+   ],
+   "contracts": "C37"
+  },
+  {
+   "file": "core/sound/midi_cfg_freshness.py",
+   "qualname": "settle_for_cfg_path",
+   "sections": [
+    6,
+    15
+   ],
+   "contracts": "C17, C23, C58, C64, C71"
+  },
+  {
+   "file": "core/sound/midi_cfg_freshness.py",
+   "qualname": "song_reflects_cfg",
+   "sections": [
+    6,
+    8,
+    15
+   ],
+   "contracts": "C36"
+  },
+  {
+   "file": "core/sound/midi_cfg_freshness.py",
+   "qualname": "header_for_flags",
+   "sections": [
+    6,
+    15
+   ],
+   "contracts": "C36"
+  },
+  {
+   "file": "core/sound/midi_cfg_freshness.py",
+   "qualname": "cfg_flags",
+   "sections": [
+    15,
+    7
+   ],
+   "contracts": "C27, C36"
+  },
+  {
+   "file": "ui/unified_mainwindow.py",
+   "qualname": "UnifiedMainWindow._on_make",
+   "sections": [
+    7,
+    2,
+    16
+   ],
+   "contracts": "C12, C26"
+  },
+  {
+   "file": "ui/unified_mainwindow.py",
+   "qualname": "UnifiedMainWindow._prepare_song_sync",
+   "sections": [
+    7
+   ],
+   "contracts": "C28, C29, C30, C31"
+  },
+  {
+   "file": "ui/unified_mainwindow.py",
+   "qualname": "UnifiedMainWindow._verify_song_sync",
+   "sections": [
+    7
+   ],
+   "contracts": "C32"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "classify_project",
+   "sections": [
+    7,
+    1,
+    10
+   ],
+   "contracts": "C27, C40, C46"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "_Classifier.working",
+   "sections": [
+    7,
+    10
+   ],
+   "contracts": "C27, C46"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "_Classifier.resolve",
+   "sections": [
+    7
+   ],
+   "contracts": "C27"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "_Classifier.same",
+   "sections": [
+    7
+   ],
+   "contracts": "C27"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "music_key",
+   "sections": [
+    7,
+    4
+   ],
+   "contracts": "C18, C27"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "text_key",
+   "sections": [
+    7
+   ],
+   "contracts": "C27, C32"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "apply_plan",
+   "sections": [
+    7,
+    6,
+    10
+   ],
+   "contracts": "C30, C31"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "expected_rebuilds",
+   "sections": [
+    7
+   ],
+   "contracts": "C32"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "verify_after_build",
+   "sections": [
+    7
+   ],
+   "contracts": "C32"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "backup_song_file",
+   "sections": [
+    7,
+    14
+   ],
+   "contracts": "C68, C70"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "stale_voicegroup_verdict",
+   "sections": [
+    7,
+    14
+   ],
+   "contracts": "C33"
+  },
+  {
+   "file": "ui/mainwindow.py",
+   "qualname": "MainWindow._prune_stale_song_s_files",
+   "sections": [
+    7
+   ],
+   "contracts": "C33"
+  },
+  {
+   "file": "core/sound/midi_cfg_freshness.py",
+   "qualname": "audio_rule_mode",
+   "sections": [
+    8,
+    9,
+    6,
+    7
+   ],
+   "contracts": "C35, C37, C38, C39, C40"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "_per_song_flags_pending",
+   "sections": [
+    9,
+    7
+   ],
+   "contracts": "C40"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "detect",
+   "sections": [
+    10
+   ],
+   "contracts": "C42, C43"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "is_installed",
+   "sections": [
+    10,
+    7,
+    2
+   ],
+   "contracts": "C11, C31"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "plan_install",
+   "sections": [
+    10
+   ],
+   "contracts": "C42"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "plan_uninstall",
+   "sections": [
+    10
+   ],
+   "contracts": "C44"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "apply",
+   "sections": [
+    10
+   ],
+   "contracts": "C43, C44"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "install_with_records",
+   "sections": [
+    10
+   ],
+   "contracts": "C41, C45"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "fingerprint",
+   "sections": [
+    10
+   ],
+   "contracts": "C45"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "canon_flags",
+   "sections": [
+    10
+   ],
+   "contracts": "C45"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "parse_stamp",
+   "sections": [
+    10,
+    7
+   ],
+   "contracts": "C45, C46"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "with_stamp",
+   "sections": [
+    10
+   ],
+   "contracts": "C45, C47"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "git_eol",
+   "sections": [
+    10
+   ],
+   "contracts": "C47"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "record_verdict",
+   "sections": [
+    10,
+    7
+   ],
+   "contracts": "C46"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "stamp_writes",
+   "sections": [
+    10,
+    7
+   ],
+   "contracts": "C31"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "write_stamps",
+   "sections": [
+    10
+   ],
+   "contracts": "C31"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "mark_source",
+   "sections": [
+    10,
+    2
+   ],
+   "contracts": "C6, C11"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "plan_track_s",
+   "sections": [
+    10
+   ],
+   "contracts": "C34"
+  },
+  {
+   "file": "core/sound/song_guard.py",
+   "qualname": "assess_risk",
+   "sections": [
+    10
+   ],
+   "contracts": "C48"
+  },
+  {
+   "file": "ui/dialogs/song_guard_dialog.py",
+   "qualname": "SongGuardDialog._on_install",
+   "sections": [
+    10
+   ],
+   "contracts": "C41"
+  },
+  {
+   "file": "ui/dialogs/song_guard_dialog.py",
+   "qualname": "SongGuardDialog._on_remove",
+   "sections": [
+    10
+   ],
+   "contracts": "C44"
+  },
+  {
+   "file": "core/sound/midi_refresh.py",
+   "qualname": "midi_sync_status",
+   "sections": [
+    11,
+    16,
+    17
+   ],
+   "contracts": "C49"
+  },
+  {
+   "file": "core/sound/midi_refresh.py",
+   "qualname": "refresh_from_midi",
+   "sections": [
+    11,
+    6,
+    17
+   ],
+   "contracts": "C50, C51"
+  },
+  {
+   "file": "ui/sound_editor_tab.py",
+   "qualname": "SoundEditorTab._update_midi_sync",
+   "sections": [
+    11
+   ],
+   "contracts": "C52"
+  },
+  {
+   "file": "ui/sound_editor_tab.py",
+   "qualname": "SoundEditorTab._on_refresh_from_midi",
+   "sections": [
+    11
+   ],
+   "contracts": "C51, C52"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "save_editor_song",
+   "sections": [
+    12,
+    1,
+    4,
+    6,
+    15,
+    16,
+    17
+   ],
+   "contracts": "C53-C61, C18, C80"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "apply_command_edits",
+   "sections": [
+    12
+   ],
+   "contracts": "C53"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "audible_signature",
+   "sections": [
+    12,
+    7,
+    13
+   ],
+   "contracts": "C54, C27"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "signature_differences",
+   "sections": [
+    12
+   ],
+   "contracts": "C54"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "compare_s",
+   "sections": [
+    12,
+    11,
+    13,
+    14
+   ],
+   "contracts": "C49, C56, C62, C64"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "semantic_lines",
+   "sections": [
+    12,
+    7
+   ],
+   "contracts": "C27, C54"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "commit_files",
+   "sections": [
+    12,
+    13,
+    11,
+    10
+   ],
+   "contracts": "C43, C50, C58"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "_replace",
+   "sections": [
+    12
+   ],
+   "contracts": "C58"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "midi_export_would_lose",
+   "sections": [
+    12,
+    16
+   ],
+   "contracts": "C55, C77"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "song_makes_patterns",
+   "sections": [
+    12,
+    15
+   ],
+   "contracts": "C59"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "s_only_lines",
+   "sections": [
+    12,
+    13,
+    14
+   ],
+   "contracts": "C60, C61, C66"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "splice_s_source",
+   "sections": [
+    12
+   ],
+   "contracts": "C60"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "patch_values_in_place",
+   "sections": [
+    12
+   ],
+   "contracts": "C60"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "SongSaveWouldLoseLines",
+   "sections": [
+    12
+   ],
+   "contracts": "C61"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "_backup_s",
+   "sections": [
+    12
+   ],
+   "contracts": "C61"
+  },
+  {
+   "file": "core/sound/midi_patch.py",
+   "qualname": "patch_midi",
+   "sections": [
+    12,
+    16,
+    17
+   ],
+   "contracts": "C55, C80"
+  },
+  {
+   "file": "core/sound/midi_patch.py",
+   "qualname": "agb_velocity",
+   "sections": [
+    12
+   ],
+   "contracts": "C55, C80"
+  },
+  {
+   "file": "core/sound/midi_patch.py",
+   "qualname": "_reorder_chunks",
+   "sections": [
+    12
+   ],
+   "contracts": "C55"
+  },
+  {
+   "file": "ui/piano_roll_window.py",
+   "qualname": "PianoRollWindow.save_to_disk",
+   "sections": [
+    12
+   ],
+   "contracts": "C53-C61"
+  },
+  {
+   "file": "ui/piano_roll_window.py",
+   "qualname": "PianoRollWindow._confirm_rebuild_losing_lines",
+   "sections": [
+    12
+   ],
+   "contracts": "C61"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "save_tempo_change",
+   "sections": [
+    13,
+    6,
+    16
+   ],
+   "contracts": "C62, C66"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "find_tempo_events",
+   "sections": [
+    13
+   ],
+   "contracts": "C62"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "scale_tempos",
+   "sections": [
+    13
+   ],
+   "contracts": "C62"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "midi_differences_except_tempo",
+   "sections": [
+    13
+   ],
+   "contracts": "C62"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "save_song_tempo",
+   "sections": [
+    13
+   ],
+   "contracts": "C62, C63"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "retempo_s_text",
+   "sections": [
+    13
+   ],
+   "contracts": "C63"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "_commit_s_only",
+   "sections": [
+    13,
+    6
+   ],
+   "contracts": "C63, C65"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "save_song_header",
+   "sections": [
+    13,
+    15
+   ],
+   "contracts": "C64, C65, C66"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "set_s_header",
+   "sections": [
+    13
+   ],
+   "contracts": "C65"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "keep_own_lines",
+   "sections": [
+    13
+   ],
+   "contracts": "C66"
+  },
+  {
+   "file": "ui/sound_editor_tab.py",
+   "qualname": "SoundEditorTab._save_song_inline",
+   "sections": [
+    13
+   ],
+   "contracts": "C67"
+  },
+  {
+   "file": "ui/sound_editor_tab.py",
+   "qualname": "SoundEditorTab._flush_inline_save",
+   "sections": [
+    13
+   ],
+   "contracts": "C67"
+  },
+  {
+   "file": "core/sound/voicegroup_writer.py",
+   "qualname": "write_voicegroups_in_place",
+   "sections": [
+    14
+   ],
+   "contracts": "C68, C69"
+  },
+  {
+   "file": "core/sound/voicegroup_writer.py",
+   "qualname": "append_voicegroup_to_inc",
+   "sections": [
+    14
+   ],
+   "contracts": "C68"
+  },
+  {
+   "file": "core/sound/voicegroup_writer.py",
+   "qualname": "patch_voice_groups_text",
+   "sections": [
+    14
+   ],
+   "contracts": "C69"
+  },
+  {
+   "file": "core/sound/voicegroup_sort.py",
+   "qualname": "prepare",
+   "sections": [
+    14,
+    1
+   ],
+   "contracts": "C70"
+  },
+  {
+   "file": "core/sound/voicegroup_sort.py",
+   "qualname": "apply_sort",
+   "sections": [
+    14,
+    10
+   ],
+   "contracts": "C70"
+  },
+  {
+   "file": "core/sound/voicegroup_sort.py",
+   "qualname": "remap_midi",
+   "sections": [
+    14
+   ],
+   "contracts": "C70"
+  },
+  {
+   "file": "core/sound/voicegroup_sort.py",
+   "qualname": "_renumbered_s",
+   "sections": [
+    14
+   ],
+   "contracts": "C70"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "carry_changes",
+   "sections": [
+    14
+   ],
+   "contracts": "C70"
+  },
+  {
+   "file": "core/sound/song_table_manager.py",
+   "qualname": "write_midi_cfg",
+   "sections": [
+    15,
+    6
+   ],
+   "contracts": "C71"
+  },
+  {
+   "file": "core/sound/song_table_manager.py",
+   "qualname": "midi_cfg_with_flags",
+   "sections": [
+    15,
+    12,
+    13
+   ],
+   "contracts": "C72, C59, C64"
+  },
+  {
+   "file": "core/sound/song_table_manager.py",
+   "qualname": "update_midi_cfg_flags",
+   "sections": [
+    15
+   ],
+   "contracts": "C71"
+  },
+  {
+   "file": "core/sound/song_table_manager.py",
+   "qualname": "voicegroup_index_from_name",
+   "sections": [
+    15,
+    12,
+    13
+   ],
+   "contracts": "C59, C64"
+  },
+  {
+   "file": "core/sound/song_table_manager.py",
+   "qualname": "parse_music_players",
+   "sections": [
+    17
+   ],
+   "contracts": "C79"
+  },
+  {
+   "file": "core/sound/song_table_manager.py",
+   "qualname": "_resolve_field",
+   "sections": [
+    17
+   ],
+   "contracts": "C79"
+  },
+  {
+   "file": "core/sound/song_table_manager.py",
+   "qualname": "_parse_song_table",
+   "sections": [
+    17
+   ],
+   "contracts": "C79"
+  },
+  {
+   "file": "core/sound/music_player_constants.py",
+   "qualname": "inspect",
+   "sections": [
+    17
+   ],
+   "contracts": "C79"
+  },
+  {
+   "file": "core/sound/music_player_constants.py",
+   "qualname": "apply",
+   "sections": [
+    17
+   ],
+   "contracts": "C79"
+  },
+  {
+   "file": "core/sound/safe_song_save.py",
+   "qualname": "_sync_s_only_mid",
+   "sections": [
+    12,
+    2,
+    16,
+    17
+   ],
+   "contracts": "C60, C78"
+  },
+  {
+   "file": "core/sound/song_sync.py",
+   "qualname": "classify_song",
+   "sections": [
+    7,
+    14
+   ],
+   "contracts": "C27, C70"
+  },
+  {
+   "file": "ui/sound_editor_tab.py",
+   "qualname": "SoundEditorTab.load_project",
+   "sections": [
+    2,
+    17
+   ],
+   "contracts": "C5, C12, C78"
+  },
+  {
+   "file": "ui/unified_mainwindow.py",
+   "qualname": "UnifiedMainWindow._on_save_all",
+   "sections": [
+    12,
+    13,
+    14,
+    15
+   ],
+   "contracts": "C58, C60, C68, C69, C71"
+  },
+  {
+   "file": "ui/voicegroups_tab.py",
+   "qualname": "VoicegroupsTab._on_sort_slots",
+   "sections": [
+    14
+   ],
+   "contracts": "C70"
+  },
+  {
+   "file": "ui/voicegroups_tab.py",
+   "qualname": "VoicegroupsTab.save_to_disk",
+   "sections": [
+    14
+   ],
+   "contracts": "C68, C69"
+  },
+  {
+   "file": "ui/dialogs/s_file_import_dialog.py",
+   "qualname": "_SImportWorker._create_companion_mid",
+   "sections": [
+    1,
+    2,
+    6
+   ],
+   "contracts": "C5, C78"
+  },
+  {
+   "file": "ui/dialogs/midi_import_dialog.py",
+   "qualname": "_backdate_mid",
+   "sections": [
+    6,
+    15
+   ],
+   "contracts": "C23, C25"
+  }
+ ]
+}

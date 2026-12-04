@@ -59,18 +59,34 @@ _PATCHED_FORMULA_RE = re.compile(
     re.MULTILINE,
 )
 
-# Regex for parsing the macro from config.h.
+# Regex for the macro line in config.h. Group 1 is everything up to the
+# value, group 2 the value token, group 3 whatever follows it on the line
+# (a trailing ``// comment`` the project wrote) — kept verbatim on rewrite.
 _MACRO_DEFINE_RE = re.compile(
-    r"^#define\s+" + re.escape(MACRO_NAME) + r"\s+(\d+)\s*$",
+    r"^([ \t]*#[ \t]*define[ \t]+" + re.escape(MACRO_NAME)
+    + r"[ \t]+)(\S+)([^\n]*)$",
     re.MULTILINE,
 )
 
 
-def _read_text(path: str) -> str:
+def _parse_int(token: str):
+    """The define's value as an int, or None when it is not a plain
+    decimal/hex literal (an expression or another macro)."""
     try:
-        with open(path, encoding="utf-8") as fh:
+        return int(token, 0)
+    except ValueError:
+        return None
+
+
+def _read_text(path: str) -> str:
+    """Read *path* with its newlines untranslated; a missing file reads as
+    "". Any other failure (no permission, bad encoding) propagates —
+    callers must never mistake an unreadable file for an empty one and
+    write over it."""
+    try:
+        with open(path, encoding="utf-8", newline="") as fh:
             return fh.read()
-    except OSError:
+    except FileNotFoundError:
         return ""
 
 
@@ -82,16 +98,15 @@ def read_prize_multiplier(project_root: str) -> int:
     that's still hardcoded in the engine source.
     """
     config_h_path = os.path.join(project_root, _CONFIG_H_REL)
-    text = _read_text(config_h_path)
-    if not text:
+    try:
+        text = _read_text(config_h_path)
+    except (OSError, UnicodeDecodeError):
         return DEFAULT_PRIZE_MULTIPLIER
     m = _MACRO_DEFINE_RE.search(text)
     if not m:
         return DEFAULT_PRIZE_MULTIPLIER
-    try:
-        return int(m.group(1))
-    except ValueError:
-        return DEFAULT_PRIZE_MULTIPLIER
+    value = _parse_int(m.group(2))
+    return DEFAULT_PRIZE_MULTIPLIER if value is None else value
 
 
 def write_prize_multiplier(
@@ -130,22 +145,46 @@ def write_prize_multiplier(
             "engine won't read it.")
 
     # ── 1. Update / insert the macro in include/config.h ──────────────
-    config_text = _read_text(config_h_path)
-    new_define_line = f"#define {MACRO_NAME} {value}"
-    if _MACRO_DEFINE_RE.search(config_text):
-        new_config = _MACRO_DEFINE_RE.sub(new_define_line, config_text)
+    try:
+        config_text = _read_text(config_h_path)
+    except (OSError, UnicodeDecodeError) as exc:
+        return False, (f"Could not read include/config.h, so nothing was "
+                       f"changed: {exc}")
+    nl = "\r\n" if "\r\n" in config_text else "\n"
+    config_text = config_text.replace("\r\n", "\n")
+    m = _MACRO_DEFINE_RE.search(config_text)
+    if m:
+        if _parse_int(m.group(2)) is None:
+            # The project defines the macro as an expression or another
+            # macro. The editor cannot represent that, so the line (and
+            # both files) stay exactly as they are.
+            return True, (
+                f"{MACRO_NAME} in include/config.h is set to "
+                f"'{m.group(2)}', which this editor cannot show; it was "
+                f"left unchanged.")
+        # Replace only the value token; the line's own spacing and any
+        # trailing comment stay.
+        new_config = (config_text[:m.start(2)] + str(value)
+                      + config_text[m.end(2):])
     else:
         # Append at end with a single leading newline so we don't crowd
         # against whatever was the last line of config.h.
-        new_config = config_text.rstrip("\n") + "\n\n" + new_define_line + "\n"
+        new_config = (config_text.rstrip("\n") + "\n\n"
+                      + f"#define {MACRO_NAME} {value}\n")
 
     try:
-        write_text_if_changed(config_h_path, new_config)
+        write_text_if_changed(config_h_path, new_config, newline=nl)
     except Exception as exc:
         return False, f"Failed to write config.h: {exc}"
 
     # ── 2. Patch the engine formula line (idempotent) ─────────────────
-    bs_text = _read_text(bs_path)
+    try:
+        bs_text = _read_text(bs_path)
+    except (OSError, UnicodeDecodeError) as exc:
+        return False, (f"Could not read src/battle_script_commands.c, so "
+                       f"the engine line was not patched: {exc}")
+    bs_nl = "\r\n" if "\r\n" in bs_text else "\n"
+    bs_text = bs_text.replace("\r\n", "\n")
     if _PATCHED_FORMULA_RE.search(bs_text):
         # Already using the macro — nothing to patch.
         return True, (
@@ -181,7 +220,7 @@ def write_prize_multiplier(
                 + new_bs[insert_at:])
 
     try:
-        write_text_if_changed(bs_path, new_bs)
+        write_text_if_changed(bs_path, new_bs, newline=bs_nl)
     except Exception as exc:
         return False, f"Failed to patch engine source: {exc}"
 

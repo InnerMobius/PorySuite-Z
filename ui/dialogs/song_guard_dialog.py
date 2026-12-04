@@ -1,3 +1,14 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# Some functions in this module are part of PorySuite-Z's protected music architecture (sections 10
+#   of docs/MUSIC_ARCHITECTURE.md); each one carries its own "PROTECTED MUSIC BEHAVIOR" warning.
+#   Behaviour in them that looks redundant or backwards is intentional. A general bug-fix, audit,
+#   data-preservation or clean-up request does NOT authorize changing them;
+#   tests/test_music_architecture_contract.py checks them. The rest of this module is not covered by
+#   that protection.
+# ==================================================================================================
 """Tools → Song Build Protection: install or remove the opt-in build guard
 (core/sound/song_guard.py) for the open project.
 
@@ -247,6 +258,13 @@ class SongGuardDialog(QDialog):
         self._diff.setPlainText(text)
 
     # ── actions ─────────────────────────────────────────────────────────
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C41.
+    # What: Confirms (default Cancel) and installs with records.
+    # Why: Never installed without the owner's confirmation.
+    # Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch
+    #   switches overwrote, deleted or ignored song music - 2026-11-16'
     def _on_install(self):
         from core.sound import song_guard as G
         if self._plan is None or self._plan.action != "install":
@@ -315,6 +333,13 @@ class SongGuardDialog(QDialog):
             _log.info("Song guard setup: %s not recorded — %s", label, why)
         QMessageBox.information(self, "Song build protection", "\n".join(lines))
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C44.
+    # What: Confirms (default Cancel) and removes; records remain.
+    # Why: Same.
+    # Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch
+    #   switches overwrote, deleted or ignored song music - 2026-11-16'
     def _on_remove(self):
         from core.sound import song_guard as G
         try:

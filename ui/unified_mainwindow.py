@@ -1,3 +1,14 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# Some functions in this module are part of PorySuite-Z's protected music architecture (sections 2,
+#   5, 6, 7, 15, 16 of docs/MUSIC_ARCHITECTURE.md); each one carries its own "PROTECTED MUSIC
+#   BEHAVIOR" warning. Behaviour in them that looks redundant or backwards is intentional. A general
+#   bug-fix, audit, data-preservation or clean-up request does NOT authorize changing them;
+#   tests/test_music_architecture_contract.py checks them. The rest of this module is not covered by
+#   that protection.
+# ==================================================================================================
 """
 Unified Main Window for PorySuite-Z
 
@@ -39,6 +50,8 @@ from porymap_bridge.porymap_launcher import (
     ensure_bridge_gitignored,
     _send_command,
     is_porymap_patched,
+    porymap_supports,
+    porymap_missing_features,
     get_installed_porymap_info,
     check_porymap_update_available,
     verify_patches_intact,
@@ -103,6 +116,15 @@ class UnifiedMainWindow(QMainWindow):
         self._shared_file_watcher = None  # SharedFileWatcher (created on project load)
         self._porymap_initiated_load = False  # Suppress sync-back when Porymap triggered the load
         self._last_porymap_sync_map = ''      # Last map we sent to Porymap — skip echo
+        # [map, time sent, time Porymap confirmed it or None, kind] for the
+        # last command WE sent ("open" / "select"; _porymap_answering_our_open).
+        self._porymap_open_echo = None
+        # The command for Porymap being put together this moment (an openMap,
+        # plus the event a jump selects right after the load); sent once by
+        # _flush_porymap_command. There is one command file, so two quick
+        # writes would lose the first.
+        self._porymap_out = None
+        self._porymap_select_hint_shown = False
 
         # ── Central layout: splitter with stacked content + log panel ────────
         central = QWidget()
@@ -542,6 +564,9 @@ class UnifiedMainWindow(QMainWindow):
 
         # ── View ─────────────────────────────────────────────────────────────
         view_menu = menubar.addMenu("&View")
+        # Kept so project plugins can add their pages' entries
+        # (ui/project_plugin_host.py).
+        self._view_menu = view_menu
         self._view_actions = {}
 
         def _view_group(pairs):
@@ -663,6 +688,14 @@ class UnifiedMainWindow(QMainWindow):
         repair_action.triggered.connect(self._open_repair_dialog)
         tools_menu.addAction(repair_action)
 
+        project_plugins_action = QAction("Project Plugins…", self)
+        project_plugins_action.setToolTip(
+            "Editor plugins that belong to the open project (its\n"
+            "porysuite_plugins folder): what each one is, whether it runs,\n"
+            "and your approval for it.")
+        project_plugins_action.triggered.connect(self._open_project_plugins)
+        tools_menu.addAction(project_plugins_action)
+
         tools_menu.addSeparator()
 
         open_terminal_action = QAction("Open Terminal", self)
@@ -680,24 +713,7 @@ class UnifiedMainWindow(QMainWindow):
 
         # ── Porymap integration ──────────────────────────────────────────────
         pm_info = get_installed_porymap_info()
-        if pm_info["installed"]:
-            if pm_info["patched"] and not pm_info["patches_intact"]:
-                install_label = "⚠ Re-patch Porymap..."
-                install_tip = ("Porymap was updated outside PorySuite — "
-                               "bridge patches are missing. Click to rebuild.")
-            elif pm_info["built"]:
-                install_label = "Update Porymap..."
-                install_tip = (f"Currently installed: built {pm_info['built']}"
-                               f", commit {pm_info['commit'] or 'unknown'}")
-            else:
-                install_label = "Update Porymap..."
-                install_tip = "Reinstall or update to latest Porymap"
-        else:
-            install_label = "Install Porymap..."
-            install_tip = ("Downloads Porymap source from GitHub, applies "
-                           "PorySuite-Z bridge patches, downloads Qt SDK, "
-                           "and compiles a custom build. Requires internet.")
-
+        install_label, install_tip = self._porymap_install_label(pm_info)
         self._install_porymap_action = QAction(install_label, self)
         self._install_porymap_action.setToolTip(install_tip)
         self._install_porymap_action.triggered.connect(self._install_porymap)
@@ -1143,6 +1159,9 @@ class UnifiedMainWindow(QMainWindow):
         # Event Editor map loaded → auto-sync to Porymap if running
         eventide_main.event_editor_tab.map_loaded.connect(
             self._on_map_loaded_sync_porymap)
+        # ...and when a jump selects an event, Porymap selects it too
+        eventide_main.event_editor_tab.event_shown.connect(
+            self._on_eventide_event_shown)
 
         # ── Sound Editor ↔ EVENTide integration ─────────────────────────────
         # Wire preview / open-in-editor callbacks so playbgm/playse/playfanfare
@@ -1351,6 +1370,12 @@ class UnifiedMainWindow(QMainWindow):
         # Check if Porymap patches are still intact (detects self-update)
         self._check_porymap_patch_integrity()
 
+        # Project plugins (the project's own porysuite_plugins folder). Run
+        # once the event loop is going, so an approval question appears over
+        # the finished window instead of behind the loading dialog.
+        from PyQt6.QtCore import QTimer
+        QTimer.singleShot(0, lambda d=project_dir: self._load_project_plugins(d))
+
         self.setWindowModified(False)
         if self._porysuite_window:
             self._porysuite_window.setWindowModified(False)
@@ -1370,6 +1395,40 @@ class UnifiedMainWindow(QMainWindow):
         QTimer.singleShot(200, _clear_load_dirty)
         self._git_refresh_status_bar()
         self.log_message(f"Loaded project: {project_name}")
+
+    # ═════════════════════════════════════════════════════════════════════════
+    # Project plugins (core/project_plugins, ui/project_plugin_host.py)
+    # ═════════════════════════════════════════════════════════════════════════
+
+    def _load_project_plugins(self, project_dir: str) -> None:
+        """Find, check and (once approved) load the project's own plugins.
+        A project without a porysuite_plugins folder gets nothing here and
+        keeps its normal interface."""
+        try:
+            if getattr(self, "_plugin_host", None) is None:
+                from ui.project_plugin_host import ProjectPluginHost
+                self._plugin_host = ProjectPluginHost(self)
+            self._plugin_host.load_project(project_dir)
+        except Exception as e:
+            self.log_message(f"Project plugins could not be loaded: {e}")
+            import logging as _lg
+            _lg.getLogger(__name__).exception("project plugin load failed")
+
+    def _unload_project_plugins(self) -> None:
+        host = getattr(self, "_plugin_host", None)
+        if host is not None:
+            try:
+                host.unload()
+            except Exception as e:
+                self.log_message(f"Project plugins did not unload cleanly: {e}")
+
+    def _open_project_plugins(self) -> None:
+        if getattr(self, "_plugin_host", None) is None:
+            if not self.project_info:
+                return
+            self._load_project_plugins(self.project_info.get("dir", ""))
+        if getattr(self, "_plugin_host", None) is not None:
+            self._plugin_host.open_manager_dialog()
 
     # ═════════════════════════════════════════════════════════════════════════
     # Action handlers
@@ -1440,6 +1499,17 @@ class UnifiedMainWindow(QMainWindow):
                 "unsaved-changes check failed for %s", label)
             return None
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §12, §13, §14, §15 first. Contracts it carries: C58, C60, C68, C69, C71.
+    # What: ONLY the Sound Editor part of Save All is protected (the block marked 'Save Sound Editor
+    #   data'): it saves the dirty voicegroups (instrument edits included), the open Piano Roll and the
+    #   song table, songs.h and midi.cfg through their own protected save paths. The rest of Save All
+    #   is ordinary code.
+    # Why: Those calls are how music edits reach disk; each one carries its own recorded rules (only
+    #   changed voicegroups / midi.cfg lines are written, a refused save stays pending).
+    # Record: BUGS.md: 'PorySuite: owner-authorized music correction pass — three audit regressions
+    #   and protection gaps — FIXED 2026-12-04'
     def _on_save_all(self) -> bool:
         """Save all dirty editors and emit change signals.
 
@@ -1497,10 +1567,16 @@ class UnifiedMainWindow(QMainWindow):
                 # is no longer reported as a successful save.
                 _item_errs = list(getattr(
                     self._porysuite_window, "_item_save_errors", []) or [])
+                # A header write that failed or was REFUSED (it could not be
+                # done without losing data it does not understand) is
+                # recorded on `_write_failures`; that save is not complete.
+                _item_errs += list(getattr(
+                    self._porysuite_window, "_write_failures", []) or [])
                 if _item_errs:
                     outcome.partial("PorySuite data", "; ".join(_item_errs))
                     self.log_message(
-                        "Some item data did not save: " + "; ".join(_item_errs))
+                        "Some PorySuite data did not save: "
+                        + "; ".join(_item_errs))
                 else:
                     self._porysuite_window.setWindowModified(False)
                     saved_porysuite = True
@@ -1533,10 +1609,10 @@ class UnifiedMainWindow(QMainWindow):
                     outcome.failed("EVENTide maps and scripts", str(e))
                     self.log_message(f"Error saving EVENTide data: {e}")
             else:
-                # Marked dirty but no map loaded — the gfx_combo refresh fires
-                # currentIndexChanged -> _mark_dirty, leaving EVENTide dirty
-                # with nothing actually needing saving. That is genuinely
-                # "nothing to save", which is NOT a failure.
+                # Marked dirty but no map loaded — a stray change signal from a
+                # field refresh can leave EVENTide dirty with nothing actually
+                # needing saving. That is genuinely "nothing to save", which is
+                # NOT a failure.
                 outcome.nothing_to_save("EVENTide maps and scripts")
             # Clearing the window-modified flag is correct for both of the
             # branches above (saved, or nothing outstanding) but NOT after an
@@ -1659,11 +1735,14 @@ class UnifiedMainWindow(QMainWindow):
         saved_sound = False
         if hasattr(self, '_sound_editor'):
             se = self._sound_editor
+            # PROTECTED MUSIC BEHAVIOR (docs/MUSIC_ARCHITECTURE.md §12-§15): this
+            # Sound Editor block, down to the song table save, is protected.
             # Voicegroups — also triggered when instruments-only edits are pending.
-            # Instruments are embedded in voice_groups.inc; saving voicegroups
-            # always writes the current in-memory instrument data, so any
-            # instruments-tab edit is persisted by a voicegroup save regardless
-            # of whether the voicegroup list itself was touched.
+            # Instruments are embedded in voice_groups.inc. A voicegroup save
+            # writes only the voicegroups marked changed (and in them only the
+            # changed slot values); every Instruments-tab edit marks each
+            # voicegroup holding that instrument as changed, so the edit is
+            # written by this save even when no voicegroup was edited directly.
             vg_tab = getattr(se, '_voicegroups_tab', None)
             inst_tab = getattr(se, '_instruments_tab', None)
             inst_dirty = self._editor_dirty(
@@ -1836,6 +1915,15 @@ class UnifiedMainWindow(QMainWindow):
         if outcome.may_clear_dirty("Label Manager"):
             self.set_page_dirty("labels", False)
 
+        # Project plugin editors — held to the same rules as every editor
+        # above (asked first, re-asked after saving, failures kept dirty).
+        if getattr(self, "_plugin_host", None) is not None:
+            try:
+                self._plugin_host.save_all(outcome)
+            except Exception as e:
+                outcome.failed("Project plugins", str(e))
+                self.log_message(f"Error saving project plugin editors: {e}")
+
         # Clear the window-modified flag only when nothing FAILED. It used to
         # be cleared unconditionally, with the comment below as the reason —
         # which is right for "emitted modified() but already persisted", and
@@ -1896,6 +1984,20 @@ class UnifiedMainWindow(QMainWindow):
                 "could not show the save outcome dialog; outcome was: %s",
                 outcome.summary_text())
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §7, §2, §16 first. Contracts it carries: C12, C26.
+    # What: Make / Make Modern: CRLF heal, ROM lock check, spritesheet heal, sweep, song check,
+    #   ledger seed, run make, verify songs.
+    # Why: Song protections run before make; the old step 2 blanket-touch of .s files ate DAW edits
+    #   (2026-11-12) and was replaced by the content check (2026-11-15).
+    # Record: BUGS_ARCHIVE: 'FIXED — the build's own pre-build step was eating every DAW edit —
+    #   2026-11-12'
+    # Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to
+    #   build by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import
+    #   kept its choices only in the .s - 2026-11-15'
+    # Record: BUGS.md: 'PorySuite: preserve-unknown audit CONCLUDED — remaining limitations
+    #   classified; sound architecture frozen — 2026-12-04'
     def _on_make(self, extra_args: list):
         """Delegate make to PorySuite's existing _run_make method.
 
@@ -2048,6 +2150,18 @@ class UnifiedMainWindow(QMainWindow):
             dlg._proc.finished.connect(
                 lambda *_a, d=dlg, r=sync, root=project_dir: self._verify_song_sync(d, root, r))
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §7 first. Contracts it carries: C28, C29, C30, C31.
+    # What: Runs classify_project, stops on CONFLICT/UNKNOWN with Cancel as default, applies the
+    #   plan.
+    # Why: Recorded DO-NOT: CONFLICT / UNKNOWN never resolved without the user's explicit choice;
+    #   Cancel is the default and changes nothing.
+    # Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to
+    #   build by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import
+    #   kept its choices only in the .s - 2026-11-15'
+    # Record: BUGS.md: 'FINDINGS ([project name] integration check, disposable copy) + song
+    #   protection status line - 2026-11-16'
     def _prepare_song_sync(self, project_dir: str, swept):
         """The Make button's song check. Returns the ApplyReport to verify
         after the build, None when nothing needs verifying, or False when the
@@ -2152,6 +2266,14 @@ class UnifiedMainWindow(QMainWindow):
             self.log_message(f"Pre-build song check warning: {label} — {err}")
         return rep if (rep.kept or rep.expected) else None
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §7 first. Contracts it carries: C32.
+    # What: After make, reports kept songs that changed and rebuilds that did not happen.
+    # Why: 'A ROM that links is not proof the music survived' (2026-11-15).
+    # Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to
+    #   build by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import
+    #   kept its choices only in the .s - 2026-11-15'
     def _verify_song_sync(self, dlg, project_dir: str, rep) -> None:
         """After make: check the songs the pre-build check protected or sent to
         the build. A successful ROM build is not proof the music survived."""
@@ -3148,6 +3270,27 @@ class UnifiedMainWindow(QMainWindow):
                 except Exception as e:
                     self.log_message(f"Map Transfer refresh error: {e}")
 
+        # Tile Animations — F5 drops staged (unsaved) palette and property
+        # edits and re-reads frames and palettes from disk. Only once the
+        # editor has been opened on this project.
+        anim_ed = getattr(getattr(self, "_tilemap_editor", None),
+                          "_anim_viewer", None)
+        if project_dir and anim_ed is not None \
+                and getattr(anim_ed, "_project_dir", ""):
+            try:
+                anim_ed.load(project_dir)
+            except Exception as e:
+                self.log_message(f"Tile animation refresh error: {e}")
+
+        # Project plugins — unload and load again: their editors re-read the
+        # disk, and a plugin added, removed or changed since is picked up
+        # (a changed one asks for approval again).
+        if project_dir and getattr(self, "_plugin_host", None) is not None:
+            try:
+                self._plugin_host.reload()
+            except Exception as e:
+                self.log_message(f"Project plugin refresh error: {e}")
+
         # Clear dirty flags on all sub-editors immediately AND after deferred
         # widget loads (QTimer.singleShot(0) in PorySuite's load path).
         if self._porysuite_window:
@@ -3431,11 +3574,15 @@ class UnifiedMainWindow(QMainWindow):
         if hasattr(self, '_shop_editor') and \
                 self._shop_editor.has_unsaved_changes():
             return True
+        if getattr(self, "_plugin_host", None) is not None and \
+                self._plugin_host.has_unsaved_changes():
+            return True
         return False
 
     def closeEvent(self, event):
         """Prompt to save unsaved changes before closing."""
         if not self._has_unsaved_changes():
+            self._unload_project_plugins()
             event.accept()
             self._maybe_relaunch_to_launcher()
             return
@@ -3456,9 +3603,11 @@ class UnifiedMainWindow(QMainWindow):
                 # must not leave the relaunch armed.
                 self._return_to_launcher = False
                 return
+            self._unload_project_plugins()
             event.accept()
             self._maybe_relaunch_to_launcher()
         elif ret == QMessageBox.StandardButton.Discard:
+            self._unload_project_plugins()
             event.accept()
             self._maybe_relaunch_to_launcher()
         else:
@@ -3777,9 +3926,48 @@ class UnifiedMainWindow(QMainWindow):
         # scripting layer but never wired to actual C++ invocation sites, so they
         # never fired. Cleaned up in v0.0.55b.
 
+    def _porymap_answering_our_open(self) -> bool:
+        """True while Porymap is still opening a map PorySuite asked it to.
+
+        Porymap, opening a map, selects that map's first event by itself and
+        reports it BEFORE it announces the new map (porymap_src mainwindow.cpp
+        setMap: refreshMapScene, then cb_MapOpened). The bridge script only
+        learns the map's name from that announcement, so the report even
+        carries the PREVIOUS map's name. Following it sent EVENTide back to the
+        old map and then reloaded the new one on its first event, undoing every
+        jump into EVENTide (a trainer, a shop, a plugin's script line). So:
+        from our openMap until Porymap confirms it (plus a moment), its
+        selection reports are its own, not the user's, and are ignored.
+        """
+        echo = self._porymap_open_echo
+        if echo is None:
+            return False
+        import time as _time
+        now = _time.monotonic()
+        _map, sent, confirmed, _kind = echo
+        if confirmed is None:
+            busy = now - sent < 5.0
+        else:
+            busy = now - confirmed < 1.0
+        if not busy:
+            self._porymap_open_echo = None
+        return busy
+
     def _on_bridge_map_opened(self, map_name: str):
         """Porymap opened a map — navigate Event Editor there."""
         if not map_name:
+            return
+        echo = self._porymap_open_echo
+        if (echo is not None and echo[3] == "open" and echo[0] == map_name
+                and echo[2] is None):
+            # Porymap confirming the map WE asked it to open: EVENTide already
+            # shows it (and the event a jump selected). Nothing to follow.
+            import time as _time
+            echo[2] = _time.monotonic()
+            import logging as _lg
+            _lg.getLogger("EVENTide.EventEditor.Bridge").debug(
+                "map_opened %s: Porymap confirming our open, not followed",
+                map_name)
             return
         # Switch to Event Editor page
         self._switch_to_page("events")
@@ -3800,6 +3988,21 @@ class UnifiedMainWindow(QMainWindow):
                                    event_index: int, script_label: str,
                                    x: int, y: int):
         """Porymap user clicked an event — select it in our Event Editor."""
+        # See _porymap_answering_our_open.
+        ignored = self._porymap_answering_our_open()
+        echo = self._porymap_open_echo
+        if ignored and echo is not None and echo[3] == "select" and echo[2] is None:
+            # Porymap reporting the selection we asked for: done waiting
+            import time as _time
+            echo[2] = _time.monotonic()
+        import logging as _lg
+        _lg.getLogger("EVENTide.EventEditor.Bridge").debug(
+            "event_selected map=%s %s #%s %s — %s", map_name, event_type,
+            event_index, script_label,
+            "Porymap's own selection while opening our map, not followed"
+            if ignored else "followed")
+        if ignored:
+            return
         # Make sure we're on the right map first
         self._switch_to_page("events")
         self._bring_to_front()
@@ -3912,6 +4115,8 @@ class UnifiedMainWindow(QMainWindow):
         sfw.scripts_changed.connect(self._on_shared_scripts_changed)
         sfw.layouts_changed.connect(self._on_shared_layouts_changed)
         sfw.map_groups_changed.connect(self._on_shared_map_groups_changed)
+        sfw.heal_locations_changed.connect(
+            self._on_shared_heal_locations_changed)
         sfw.sound_s_changed.connect(self._on_sound_s_changed)
         sfw.midi_cfg_changed.connect(self._on_midi_cfg_changed)
         sfw.file_changed.connect(
@@ -3919,6 +4124,16 @@ class UnifiedMainWindow(QMainWindow):
 
         sfw.start()
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §5, §6, §15 first. Contracts it carries: C20.
+    # What: On an outside midi.cfg change, settles midi.cfg by content.
+    # Why: A git checkout rewrote midi.cfg and a blind backdate let a terminal make rebuild 371
+    #   songs (2026-11-15).
+    # Record: BUGS.md: 'NOTE - Any change to sound/songs/midi/midi.cfg regenerates EVERY song .s
+    #   from its .mid - 2026-11-15'
+    # Record: BUGS.md: 'FIXED (PorySuite side) / PROPOSED (game side) - A harmless midi.cfg change
+    #   made the build rebuild every song - 2026-11-15'
     def _on_midi_cfg_changed(self):
         """midi.cfg changed on disk (a git pull, another program). Every song's
         build depends on it, so let the next build rebuild only the songs
@@ -3935,6 +4150,16 @@ class UnifiedMainWindow(QMainWindow):
         if report.checked:
             self.log_message(f"midi.cfg changed: {report.summary()}.")
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §5, §2 first. Contracts it carries: C21, C78.
+    # What: On an outside .s change, runs the integrity sweep for that song only.
+    # Why: An outside .s edit beside a placeholder .mid would otherwise be lost to the next rebuild;
+    #   wording narrowed 2026-11-16 to 'only for empty stand-in .mid's'.
+    # Record: BUGS.md: 'NOTE - Any change to sound/songs/midi/midi.cfg regenerates EVERY song .s
+    #   from its .mid - 2026-11-15'
+    # Record: BUGS.md: 'I TESTED MY OWN TOP RECOMMENDATION AND IT NEEDED REFINING — 2026-10-29'
+    #   (finding; no fix record found)
     def _on_sound_s_changed(self, label: str):
         """A sound .s file was edited externally (hand-fix, another tool, etc.).
 
@@ -4024,6 +4249,47 @@ class UnifiedMainWindow(QMainWindow):
         except Exception:
             pass
 
+    def _on_shared_heal_locations_changed(self):
+        """heal_locations.json changed outside PorySuite (Porymap, a text
+        editor, a git pull): re-read the heal-location ids so the Set Respawn
+        picker offers what the file now holds."""
+        try:
+            from eventide.backend.constants_manager import ConstantsManager
+            if ConstantsManager.refresh_heal_locations():
+                self.log_message(
+                    "Reloaded heal locations (heal_locations.json changed "
+                    "externally)")
+        except Exception:
+            import logging
+            logging.exception("heal location refresh failed")
+
+    @staticmethod
+    def _porymap_install_label(pm_info):
+        """Tools-menu text and tooltip for the Porymap install action.
+
+        A build made before this PorySuite-Z's newest bridge abilities says so
+        in the label itself (menus hide tooltips), with no popup.
+        """
+        if not pm_info["installed"]:
+            return ("Install Porymap...",
+                    "Downloads Porymap source from GitHub, applies "
+                    "PorySuite-Z bridge patches, downloads Qt SDK, "
+                    "and compiles a custom build. Requires internet.")
+        if pm_info["patched"] and not pm_info["patches_intact"]:
+            return ("⚠ Re-patch Porymap...",
+                    "Porymap was updated outside PorySuite — "
+                    "bridge patches are missing. Click to rebuild.")
+        built = (f"Currently installed: built {pm_info['built']}"
+                 f", commit {pm_info['commit'] or 'unknown'}"
+                 if pm_info["built"] else
+                 "Reinstall or update to latest Porymap")
+        missing = porymap_missing_features()
+        if missing:
+            return (f"⚠ Update Porymap (adds {', '.join(missing)})...",
+                    built + ". This PorySuite-Z can build in more than the "
+                    "installed Porymap has: " + ", ".join(missing) + ".")
+        return "Update Porymap...", built
+
     def _install_porymap(self):
         """Tools → Install/Update Porymap. Downloads, patches, and builds."""
         pm_info = get_installed_porymap_info()
@@ -4072,12 +4338,8 @@ class UnifiedMainWindow(QMainWindow):
         self._open_porymap_action.setEnabled(installed)
         self._check_porymap_update_action.setEnabled(installed)
         if installed:
-            new_info = get_installed_porymap_info()
-            label = "Update Porymap..."
-            tip = ""
-            if new_info["built"]:
-                tip = (f"Currently installed: built {new_info['built']}"
-                       f", commit {new_info['commit'] or 'unknown'}")
+            label, tip = self._porymap_install_label(
+                get_installed_porymap_info())
             self._install_porymap_action.setText(label)
             self._install_porymap_action.setToolTip(tip)
             self._open_porymap_action.setToolTip("")
@@ -4245,4 +4507,54 @@ class UnifiedMainWindow(QMainWindow):
         if not project_dir:
             return
         self._last_porymap_sync_map = map_name
-        _send_command(project_dir, {"action": "openMap", "map": map_name})
+        self._porymap_out = {"action": "openMap", "map": map_name}
+        self._schedule_porymap_flush()
+
+    def _on_eventide_event_shown(self, map_name: str):
+        """A jump into EVENTide selected an event: ask Porymap to select the
+        same one. Needs a Porymap installed with the selectEvent patch (the
+        install marker says so); an older build keeps just following the map,
+        and the log says once how to update it."""
+        if not map_name or not is_porymap_installed() or not is_porymap_patched():
+            return
+        if not porymap_supports("selectEvent"):
+            if not self._porymap_select_hint_shown:
+                self._porymap_select_hint_shown = True
+                self.log_message(
+                    "Porymap: this Porymap build cannot select events for "
+                    "PorySuite-Z, so it only follows the map. Reinstall it from "
+                    "the Tools menu to have it select the event too.")
+            return
+        ew = self._eventide_window
+        tab = getattr(ew, "event_editor_tab", None) if ew else None
+        ref = tab.porymap_event_ref() if tab is not None else None
+        if not ref:
+            return
+        select = {"group": ref[0], "index": ref[1]}
+        out = self._porymap_out
+        if out and out.get("action") == "openMap" and out.get("map") == map_name:
+            out["select"] = select          # one command: open, then select
+        else:
+            self._porymap_out = {"action": "selectEvent", "map": map_name,
+                                 "select": select}
+        self._schedule_porymap_flush()
+
+    def _schedule_porymap_flush(self):
+        from PyQt6.QtCore import QTimer
+        QTimer.singleShot(0, self._flush_porymap_command)
+
+    def _flush_porymap_command(self):
+        out, self._porymap_out = self._porymap_out, None
+        if not out:
+            return
+        project_dir = (self.project_info or {}).get("dir", "")
+        if not project_dir:
+            return
+        _send_command(project_dir, out)
+        import time as _time
+        kind = "open" if out.get("action") == "openMap" else "select"
+        self._porymap_open_echo = [out.get("map", ""), _time.monotonic(), None,
+                                   kind]
+        import logging as _lg
+        _lg.getLogger("EVENTide.EventEditor.Bridge").debug(
+            "TO PORYMAP %s", out)

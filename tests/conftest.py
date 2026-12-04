@@ -60,6 +60,10 @@ _VOLATILE_NAMES = frozenset({
     'battle_anim_tasks',
     'battle_anim_vm',
     'battle_mon_ref',
+    # Imported bare (`import suppress_dialog`) by the app; a stub-world file
+    # left a copy bound to the fake QSettings, and a real-Qt file then failed
+    # on `QSettings.sync()` (2 full-suite errors, 2026-12-04).
+    'suppress_dialog',
 })
 
 
@@ -190,6 +194,12 @@ _RUN_TMP = _tempfile.mkdtemp(prefix='porysuite-tests-')
 _tempfile.tempdir = _RUN_TMP
 _STATE_DIR = _tempfile.mkdtemp(prefix='app-state-')
 _os.environ['PORYSUITE_STATE_DIR'] = _STATE_DIR
+# A real "Saved <map>." box would wait for a click that never comes. Tests
+# start with it hidden ("Don't show again"), in the throwaway settings only;
+# tests/test_eventide_saved_message.py turns it back on to test it.
+with open(_os.path.join(_STATE_DIR, 'settings.ini'), 'w',
+          encoding='utf-8') as _fh:
+    _fh.write('[suppress]\neventide_map_saved=true\n')
 
 #: Protected-tree differences found at a test-file boundary:
 #: (test file, [differences]).

@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 17 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """Make a song table row that names its music player actually assemble.
 
 PoryDAW is the music editor most pokefirered projects use, and when it
@@ -121,6 +134,13 @@ def player_indices(project_root: str) -> dict[str, int]:
     return out
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §17 first. Contracts it carries: C79.
+# What: Read-only check whether the game defines the music player names a song table uses.
+# Why: Never run apply() unasked; keep the vanilla short-circuit.
+# Record: BUGS.md: 'FIXED — a song added by PoryDAW is dropped silently, and its table row will not
+#   assemble — 2026-11-12'
 def inspect(project_root: str) -> Finding:
     """What is referenced, what is defined, what is missing. Read-only."""
     found = Finding()
@@ -157,6 +177,13 @@ def inspect(project_root: str) -> Finding:
     return found
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §17 first. Contracts it carries: C79.
+# What: Adds the missing player constant definitions, only when the user asks.
+# Why: Same.
+# Record: BUGS.md: 'FIXED — a song added by PoryDAW is dropped silently, and its table row will not
+#   assemble — 2026-11-12'
 def apply(project_root: str, dry_run: bool = False) -> tuple[bool, str]:
     """Define the missing names in ``music_player_table.inc``.
 

@@ -209,7 +209,9 @@ def test_cutscene_talker_template_ends_with_release(tab):
     cmds = obj['_pages'][0]['commands']
     heads = [str(c[0]) for c in cmds]
     assert heads[:2] == ['lockall', 'faceplayer']   # still freezes everyone
-    assert heads[-1] == 'release'
+    # Lets go with release, then ends visibly (the `end` was added 2026-12-03,
+    # tests/test_eventide_builtin_templates.py).
+    assert heads[-2:] == ['release', 'end']
     assert 'releaseall' not in heads
     assert not eet.release_all_leaves_npc_frozen(cmds)
     tab._display_object(idx)

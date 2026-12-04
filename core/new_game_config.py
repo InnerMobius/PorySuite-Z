@@ -53,6 +53,12 @@ def _read(path: str) -> str:
         return f.read()
 
 
+def _read_raw(path: str) -> str:
+    """The file text with its own line endings (CRLF stays CRLF)."""
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read()
+
+
 # ── item constants (for the UI's picker + validation) ──────────────────────
 
 def parse_item_constants(root: str) -> List[str]:
@@ -286,17 +292,62 @@ def get_pc_items(root: str) -> List[ItemQty]:
     return out
 
 
+_PC_LINE_ROW_RE = re.compile(
+    r"^([ \t]*)\{\s*(ITEM_\w+)\s*,\s*(\d+)\s*\}\s*,?[ \t\r]*$")
+
+
 def set_pc_items(root: str, items: List[ItemQty]) -> bool:
+    """Write the editable rows of gNewGamePCItems in place.
+
+    Only the plain ``{ ITEM_X, <number> },`` lines before the ``ITEM_NONE``
+    terminator are the editor's (they are what get_pc_items shows). Every
+    other line - comments, ``#if`` lines, rows with a macro quantity, rows
+    after the terminator, the terminator itself - is kept where it is; an
+    unchanged row keeps its own spelling."""
     path = _player_pc_c(root)
     if not os.path.isfile(path):
         return False
-    text = _read(path)
+    text = _read_raw(path)
+    cr = "\r" if "\r\n" in text else ""
     m = _PC_TABLE_RE.search(text)
     if not m:
         return False
-    rows = "".join(f"    {{ {it}, {max(1, int(q))} }},\n"
-                   for it, q in items if it and it != "ITEM_NONE")
-    body = "\n" + rows + "    { ITEM_NONE,   0 }\n"
+    wanted = [(it, max(1, int(q))) for it, q in items
+              if it and it != "ITEM_NONE"]
+    lines = m.group(2).split("\n")
+    slots = []
+    for i, ln in enumerate(lines):
+        if re.search(r"\bITEM_NONE\b", ln):
+            break
+        if _PC_LINE_ROW_RE.match(ln):
+            slots.append(i)
+    indent = (_PC_LINE_ROW_RE.match(lines[slots[0]]).group(1)
+              if slots else "    ")
+
+    def _row(pos, it, q):
+        if pos is not None:
+            old = _PC_LINE_ROW_RE.match(lines[pos])
+            if old.group(2) == it and int(old.group(3)) == q:
+                return lines[pos]
+        return f"{indent}{{ {it}, {q} }},{cr}"
+
+    new_lines = list(lines)
+    for pos, (it, q) in zip(slots, wanted):
+        new_lines[pos] = _row(pos, it, q)
+    extra = [_row(None, it, q) for it, q in wanted[len(slots):]]
+    drop = set(slots[len(wanted):])
+    if extra:
+        if slots:
+            at = slots[-1] + 1
+        else:
+            at = next((i for i, ln in enumerate(lines)
+                       if re.search(r"\bITEM_NONE\b", ln)), len(lines) - 1)
+        new_lines[at:at] = extra
+        drop = {d + len(extra) if d >= at else d for d in drop}
+    new_lines = [ln for i, ln in enumerate(new_lines) if i not in drop]
+    body = "\n".join(new_lines)
+    if not re.search(r"\bITEM_NONE\b", body):
+        body = body.rstrip() + f"{cr}\n    {{ ITEM_NONE,   0 }}{cr}\n"
     new = text[:m.start()] + m.group(1) + body + m.group(3) + text[m.end():]
     return write_text_if_changed(path, new)
 
@@ -375,12 +426,18 @@ def set_run_indoors(root: str, enabled: bool) -> bool:
     path = _bike_c(root)
     if not os.path.isfile(path):
         return False
-    text = _read(path)
+    text = _read_raw(path)
     m = _RUN_GATE_RE.search(text)
     if not m:
         return False
-    repl = ("if (!gMapHeader.allowRunning && 0) // PorySuite: run indoors"
-            if enabled else "if (!gMapHeader.allowRunning)")
+    # Only the condition and PorySuite's own marker comment change; whatever
+    # else the line holds (an opening brace, the project's own comment) stays.
+    marker = " // PorySuite: run indoors"
+    rest = m.group(3).replace(marker, "")
+    cr = "\r" if rest.endswith("\r") else ""
+    rest = rest[:len(rest) - len(cr)]
+    repl = (m.group(1) + (" && 0" if enabled else "") + rest
+            + (marker if enabled else "") + cr)
     new = text[:m.start()] + repl + text[m.end():]
     return write_text_if_changed(path, new)
 

@@ -37,7 +37,7 @@ from PyQt6.QtWidgets import (
     QDialog, QDialogButtonBox, QFormLayout, QFrame,
     QMessageBox, QInputDialog,
     QListWidget, QListWidgetItem, QAbstractItemView,
-    QMenu, QStackedWidget,
+    QMenu, QStackedWidget, QRadioButton, QButtonGroup,
 )
 
 
@@ -73,6 +73,25 @@ except Exception:
 
 from eventide.backend.constants_manager import ConstantsManager
 from eventide.backend import var_flag_manager
+from eventide.backend.eventide_utils import (
+    _CHOICE_ARMS, _CHOICE_MARKERS, _CHOICE_OPENERS, MENU_CANCEL_VALUE,
+    menu_args as _menu_args, menu_allows_cancel as _menu_allows_cancel)
+
+
+def _log_selection(tab, idx) -> None:
+    """eventide.log: which event became selected, on which map, and the code
+    that selected it (a jump, Porymap's bridge, the user). Diagnoses jumps
+    that land on the wrong event; never raises."""
+    try:
+        import traceback
+        chain = [f for f in traceback.extract_stack()[:-2]
+                 if f.name not in ('_log_selection', '_on_object_changed')]
+        where = ' < '.join(f'{f.name}:{f.lineno}' for f in reversed(chain[-5:]))
+        name = tab.obj_combo.itemText(idx) if idx >= 0 else '(none)'
+        mapname = tab._map_dir.name if tab._map_dir else 'no map'
+        _log.debug('EVENT SELECTED on %s: #%s %s — %s', mapname, idx, name, where)
+    except Exception:
+        pass
 from eventide.ui.widgets import (ConstantPicker, MapPicker, SpritePreview,
                                  ValuePicker)
 from ui.custom_widgets.scroll_guard import install_scroll_guard_recursive
@@ -96,6 +115,55 @@ def _is_no_script(script) -> bool:
     return str(script or '').strip().lower() in _NO_SCRIPT_SENTINELS
 
 
+# The open project's `multichoice` menus: {list constant: [option text, ...]},
+# read from its own source by eventide.backend.multichoice_lists when a map
+# loads. Module-level because command rows are drawn by plain functions.
+_MULTICHOICE_OPTIONS: dict[str, list[str]] = {}
+
+
+def _money_amount(cmd_tuple) -> str:
+    """The amount an If-Money block checks ('20' from '20, 0')."""
+    args = str(cmd_tuple[1]) if len(cmd_tuple) > 1 else ''
+    return args.split(',')[0].strip() or '0'
+
+
+def _money_arm_name(head: str, amount: str) -> str:
+    return (f'has {amount} or more' if head == 'when_yes'
+            else f'has less than {amount}')
+
+
+#: Added to a warp line whose map is not a MAP_ constant (a folder name).
+_BAD_WARP_MAP_NOTE = ('    [! not a map name the game knows, so the build '
+                      'fails: double-click and press OK to fix]')
+
+
+#: Added to a When line whose branch holds nothing yet.
+#: On a Yes/No whose line above is not a message. The box is still put up
+#: (the block always asks), but the player sees it with no words of its own.
+_NO_QUESTION_NOTE = ('    (no question right above it: double-click to '
+                     'type one)')
+_EMPTY_BRANCH_HINT = '    (nothing yet: double-click to add what happens)'
+
+
+def _menu_option_name(cmd_tuple, options=None) -> str:
+    """What a menu block's When line is called: the option's own words.
+
+    *options* is the option list of the menu the block's Show Choices line
+    names; the list is redrawn with it (see ``_reindent_list``). Without it,
+    or for an option the list does not have, the option is numbered from 1,
+    the way the player counts them."""
+    val = str(cmd_tuple[1]).strip() if len(cmd_tuple) > 1 else ''
+    if val == MENU_CANCEL_VALUE:
+        return 'Cancel (B Button)'
+    try:
+        n = int(val, 0)
+    except ValueError:
+        return val or '?'
+    if options and 0 <= n < len(options):
+        return str(options[n])
+    return f'Option {n + 1}'
+
+
 # A leftover script/text block whose LABEL is a no-script sentinel — e.g.
 # `NULL::` or `NULL_Text::`. These are invalid stubs a prior bug wrote (before
 # NULL was recognised as "no script"); `NULL::` is a reserved-symbol hard build
@@ -104,42 +172,114 @@ def _is_no_script(script) -> bool:
 _SENTINEL_BLOCK_LABEL_RE = re.compile(
     r'^\s*(?:NULL|0|0x0|0x00)(?:_Text)?::\s*$', re.IGNORECASE)
 
+# An object local_id the build can `#define` (mapjson writes
+# `#define <local_id> <index>`): any C identifier.
+_C_IDENT_RE = re.compile(r'[A-Za-z_][A-Za-z0-9_]*')
+# Dialogue lines: a repaired local_id is never rewritten inside them.
+_DIALOGUE_LINE_RE = re.compile(r'^\s*\.(?:string|ascii|braille)\b')
+
+
+def _spin_edited(spin, stored, default: int = 0) -> bool:
+    """True when *spin* no longer shows what displaying *stored* put in it
+    (the display does `int(stored or 0)`, clamped to the box's range) — so
+    collecting can tell an edit from a look."""
+    try:
+        shown = int(stored or default)
+    except (TypeError, ValueError):
+        shown = default
+    shown = max(spin.minimum(), min(spin.maximum(), shown))
+    return spin.value() != shown
+
+
+def _local_id_token_re(old: str):
+    """Whole-token matcher for a stored local_id in script text, or None when
+    the id cannot be told apart from other text: a bare number in a script is
+    a position, not this name, so it is never treated as a reference."""
+    old = (old or '').strip()
+    if not old or re.fullmatch(r'(?:0[xX][0-9A-Fa-f]+|\d+)', old):
+        return None
+    return re.compile(r'(?<![A-Za-z0-9_])' + re.escape(old)
+                      + r'(?![A-Za-z0-9_])')
+
+
+def _rewrite_local_id_in_file(path, rx, new: str) -> bool:
+    """Replace every whole-token occurrence matched by *rx* with *new* in one
+    script file, outside dialogue lines. Line endings and bytes that are not
+    UTF-8 are kept exactly. Returns True when the file changed."""
+    with open(path, 'r', encoding='utf-8', errors='surrogateescape',
+              newline='') as fh:
+        text = fh.read()
+    lines = text.split('\n')
+    out = [ln if _DIALOGUE_LINE_RE.match(ln) else rx.sub(lambda _m: new, ln)
+           for ln in lines]
+    new_text = '\n'.join(out)
+    if new_text == text:
+        return False
+    with open(path, 'w', encoding='utf-8', errors='surrogateescape',
+              newline='') as fh:
+        fh.write(new_text)
+    return True
+
 
 def _strip_sentinel_blocks(path) -> bool:
     """Remove any `NULL::` / `NULL_Text::` (or 0/0x0 equivalent) label block from
     an .inc file so a build isn't broken by a reserved-symbol label. A block runs
     from its label line up to the next `label::` (or EOF). Returns True if the
     file changed."""
+    return _cut_label_blocks(
+        path, lambda line: bool(_SENTINEL_BLOCK_LABEL_RE.match(line))) > 0
+
+
+def _cut_label_blocks(path, is_target) -> int:
+    """Remove every label block whose label line satisfies *is_target*.
+
+    A block runs from its label line up to the next ``word::`` label (or
+    EOF), EXCEPT the comment lines sitting directly above that next label:
+    those describe the next block and stay with it. Only the seam where a
+    block was cut is tidied (one blank line); every other byte of the file,
+    its line endings included, is kept. The old strips read the file with
+    newline translation (CRLF came back as LF) and collapsed every run of
+    blank lines in the whole file. Returns the number of blocks removed.
+    """
     try:
-        text = path.read_text(encoding='utf-8')
+        with open(path, encoding='utf-8', newline='') as fh:
+            text = fh.read()
     except OSError:
-        return False
+        return 0
     lines = text.splitlines(keepends=True)
+    eol = '\r\n' if '\r\n' in text else '\n'
+    next_label = re.compile(r'^\w+::')
+    comment = re.compile(r'^\s*(@|//|/\*|\*)')
     out: list[str] = []
     i = 0
-    changed = False
-    _next_label = re.compile(r'^\w+::')
+    removed = 0
     while i < len(lines):
-        if _SENTINEL_BLOCK_LABEL_RE.match(lines[i]):
-            changed = True
-            i += 1
-            # Skip the block body (and trailing blanks) up to the next label.
-            while i < len(lines) and not _next_label.match(lines[i]):
-                i += 1
-        else:
+        if not is_target(lines[i]):
             out.append(lines[i])
             i += 1
-    if changed:
-        result = re.sub(r'\n{3,}', '\n\n', ''.join(out))
+            continue
+        removed += 1
+        j = i + 1
+        while j < len(lines) and not next_label.match(lines[j]):
+            j += 1
+        keep = j
+        while keep > i + 1 and comment.match(lines[keep - 1]):
+            keep -= 1
+        while out and not out[-1].strip():
+            out.pop()
+        if out and j < len(lines):
+            out.append(eol)
+        out.extend(lines[keep:j])
+        i = j
+    if removed:
         try:
             from eventide.backend.eventide_utils import write_file_atomically
-            # newline='' keeps the file's own line endings (the old plain
-            # write_text translated every line to CRLF on Windows) and the
-            # atomic swap means a failure can't leave a half-written file.
-            write_file_atomically(path, result, newline='')
+            # newline='' writes the kept lines exactly as read; the atomic
+            # swap means a failure can't leave a half-written file.
+            write_file_atomically(path, ''.join(out), newline='')
         except OSError:
-            return False
-    return changed
+            return 0
+    return removed
 
 
 def _find_sentinel_blocks(path) -> list[str]:
@@ -164,37 +304,13 @@ def _strip_label_blocks(path, labels) -> int:
     labels = {l for l in (labels or ()) if l}
     if not labels:
         return 0
-    try:
-        text = path.read_text(encoding='utf-8')
-    except OSError:
-        return 0
-    lines = text.splitlines(keepends=True)
-    out: list[str] = []
-    i = 0
-    removed = 0
     label_re = re.compile(r'^(\w+)::')
-    while i < len(lines):
-        m = label_re.match(lines[i])
-        if m and m.group(1) in labels:
-            removed += 1
-            i += 1
-            while i < len(lines) and not label_re.match(lines[i]):
-                i += 1
-        else:
-            out.append(lines[i])
-            i += 1
-    if removed:
-        result = re.sub(r'\n{3,}', '\n\n', ''.join(out))
-        try:
-            from eventide.backend.eventide_utils import write_file_atomically
-            # newline='' keeps the file's own line endings (the old plain
-            # write_text CRLF'd every line of scripts.inc after a delete)
-            # and the atomic swap means a mid-write failure can't leave a
-            # half-stripped file behind a swallowed exception.
-            write_file_atomically(path, result, newline='')
-        except OSError:
-            return 0
-    return removed
+
+    def _is_target(line):
+        m = label_re.match(line)
+        return bool(m and m.group(1) in labels)
+
+    return _cut_label_blocks(path, _is_target)
 
 
 def _labels_referenced_in_project(root, labels) -> set:
@@ -704,8 +820,8 @@ def _apply_cmd_color(item: QListWidgetItem, cmd_tuple: tuple):
         item.setForeground(QColor('#f39c12'))
         return
 
-    # Yes/No branch structure — a calm blue so the block reads at a glance
-    if cmd in ('choice_yesno', 'when_yes', 'when_no', 'branch_end'):
+    # Choice branch structure — a calm blue so the block reads at a glance
+    if cmd in _CHOICE_MARKERS:
         item.setForeground(QColor('#4aa3df'))
         return
 
@@ -849,7 +965,7 @@ def _category_for_cmd(cmd: str) -> str:
 
 # Friendly names for commands (used by stringizer and display)
 _FRIENDLY_NAMES: dict[str, str] = {
-    'message': 'Text', 'yesnobox': 'Show Choices: Yes/No',
+    'message': 'Text', 'yesnobox': 'Yes/No Box',
     'multichoice': 'Multi-Choice', 'waitmessage': 'Wait for Message',
     'closemessage': 'Close Message', 'waitbuttonpress': 'Wait for Button',
     'setflag': 'Set Flag', 'clearflag': 'Clear Flag', 'checkflag': 'Check Flag',
@@ -933,7 +1049,7 @@ _COMMAND_HELP: dict[str, str] = {
     'yesnobox': 'Advanced: puts a bare Yes/No box on screen at the given '
                 'corner and remembers the answer. It shows no question of '
                 'its own — for the normal “ask something, then Yes or No”, '
-                'use Show Choices: Yes/No.',
+                'use Show Choices.',
     'multichoice': 'Shows a list of options and remembers which one the player picked.',
     'waitmessage': 'Pauses until the text on screen has finished printing.',
     'closemessage': 'Closes the text box that is open.',
@@ -1116,6 +1232,11 @@ _COMMAND_HELP: dict[str, str] = {
     # Editor-only helpers (not real script commands)
     'choice_yesno': 'Asks the player a yes-or-no question and gives you a '
                     'branch to fill in for each answer.',
+    'if_money': 'Does one thing if the player has at least an amount of '
+                'money and another if they do not, each in its own branch.',
+    'choice_menu': 'Asks the player a question. You type the answers (Yes and '
+                   'No, or your own words) and each one gets its own branch '
+                   'to fill in.',
     'movecamera': 'Slides the camera away from the player and back again.',
 
     # Misc
@@ -1225,6 +1346,16 @@ def _stringize(cmd_tuple: tuple) -> str:
         return ': When [No]'
     if cmd == 'branch_end':
         return ': Branch End'
+    if cmd == 'choice_menu':
+        args = cmd_tuple[1] if len(cmd_tuple) > 1 else ''
+        _x, _y, lst, _c = _menu_args(args)
+        opts = _MULTICHOICE_OPTIONS.get(lst)
+        shown = ', '.join(opts) if opts else _resolve_name(lst)
+        return f'@>Show Choices: {shown}'
+    if cmd == 'when_option':
+        return f': When [{_menu_option_name(cmd_tuple)}]'
+    if cmd == 'if_money':
+        return f'@>If the player has {_money_amount(cmd_tuple)} money'
 
     friendly = _FRIENDLY_NAMES.get(cmd, cmd)
 
@@ -1369,15 +1500,20 @@ def _stringize(cmd_tuple: tuple) -> str:
     # ── Warps ───────────────────────────────────────────────────────────
     if cmd in ('warp', 'warpsilent', 'warpdoor', 'warphole', 'warpteleport'):
         dest = cmd_tuple[1] if len(cmd_tuple) > 1 else ''
-        # 5 elements carry an explicit warp ID before the coordinates.
-        if len(cmd_tuple) >= 5:
-            return (f'@>{friendly}: {dest} '
-                    f'(warp {cmd_tuple[2]} — {cmd_tuple[3]}, {cmd_tuple[4]})')
+        # A script names the map by its MAP_ constant; a folder name (which
+        # an older warp box wrote) stops the build. Say so on the line, and
+        # how to fix it: the warp box converts it.
+        warn = (_BAD_WARP_MAP_NOTE
+                if dest and not str(dest).startswith('MAP_') else '')
+        # map, warp  |  map, x, y  |  map, warp, x, y. With a warp number the
+        # game puts the player on that warp and never looks at x/y, so only
+        # the warp is shown (see _WarpWidget).
+        if len(cmd_tuple) in (3, 5):
+            return f'@>{friendly}: {dest}, at warp {cmd_tuple[2]}{warn}'
         if len(cmd_tuple) == 4:
-            return f'@>{friendly}: {dest} ({cmd_tuple[2]}, {cmd_tuple[3]})'
-        if len(cmd_tuple) == 3:
-            return f'@>{friendly}: {dest} (warp {cmd_tuple[2]})'
-        return f'@>{friendly}: {dest}'
+            return (f'@>{friendly}: {dest}, at tile '
+                    f'{cmd_tuple[2]}, {cmd_tuple[3]}{warn}')
+        return f'@>{friendly}: {dest}{warn}'
 
     # ── Movement ────────────────────────────────────────────────────────
     if cmd == 'applymovement':
@@ -1979,16 +2115,34 @@ class _MessageWidget(_CommandWidget):
         self._btn_raw.clicked.connect(self._edit_raw_text)
         top.addWidget(self._btn_raw)
 
+    #: Shown when the raw text holds a `$`. In the game's text `$` is the
+    #: end-of-message mark, with no letter to draw: one anywhere but the end
+    #: cuts the message off there (a `$` before the first word shows an
+    #: empty box). The window adds the real end mark itself.
+    _STRAY_END_MARK = ('This text contains a "$". In game text "$" '
+                       'means "end of message": the game stops there and '
+                       'shows nothing after it. The end of the message is '
+                       'marked for you, so remove the "$".')
+
     def _edit_raw_text(self):
-        """Popup to edit the raw .string content (control codes visible)."""
+        """Popup to edit the raw .string content (control codes visible).
+
+        The end-of-message `$` is not shown and is put back on Save. It used
+        to be shown: emptying the message left the box holding just `$`, and
+        text pasted after it ended up behind the end mark, so the game showed
+        an empty box. Save refuses a `$` anywhere in the box.
+        """
         from PyQt6.QtWidgets import QVBoxLayout, QLabel
         raw = self.text_edit.get_eventide_text()
+        if raw.endswith('$'):
+            raw = raw[:-1]
         dlg = QDialog(self)
         dlg.setWindowTitle('Raw Message Text')
         dlg.resize(520, 260)
         v = QVBoxLayout(dlg)
         lbl = QLabel('Edit the literal text. {COLOR X}/{SHADOW X} tokens are '
-                     'shown as-is — delete them to remove colour formatting.')
+                     'shown as-is — delete them to remove colour formatting. '
+                     'The end of the message is marked for you.')
         lbl.setWordWrap(True)
         lbl.setStyleSheet('color:#aaa;font-size:11px;')
         v.addWidget(lbl)
@@ -1998,11 +2152,26 @@ class _MessageWidget(_CommandWidget):
         bb = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Save |
             QDialogButtonBox.StandardButton.Cancel)
-        bb.accepted.connect(dlg.accept)
+
+        def _accept():
+            if '$' in box.toPlainText():
+                QMessageBox.warning(dlg, 'Raw Message Text',
+                                    self._STRAY_END_MARK)
+                return
+            dlg.accept()
+
+        bb.accepted.connect(_accept)
         bb.rejected.connect(dlg.reject)
         v.addWidget(bb)
         if dlg.exec() == QDialog.DialogCode.Accepted:
-            self.text_edit.set_eventide_text(box.toPlainText())
+            self.text_edit.set_eventide_text(box.toPlainText() + '$')
+
+    def validation_error(self):
+        from eventide.backend.scene_checks import (
+            has_stray_end_mark, END_MARK_TEXT)
+        if has_stray_end_mark(self.text_edit.get_eventide_text()):
+            return END_MARK_TEXT
+        return None
 
     def to_tuple(self):
         label = self.label_combo.currentText().strip() or None
@@ -2050,26 +2219,39 @@ class _YesNoWidget(_CommandWidget):
 
 
 class _MultiChoiceWidget(_CommandWidget):
-    """Multi-choice box — multichoice x, y, list_id, allow_cancel."""
+    """Multi-choice box — multichoice x, y, list_id, allow_cancel.
+
+    Only met on a script that already has a bare `multichoice` the editor
+    could not fold into a Show Choices block; new choices are made with Show
+    Choices, which asks for the answers instead of a menu and a position."""
     def __init__(self, x=0, y=0, list_id='0', cancel='0', parent=None):
         super().__init__(parent)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.addWidget(QLabel('X:'))
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 2, 4, 2)
+        note = QLabel(
+            'This is the game\'s bare menu command: it shows a menu and '
+            'stores which answer was picked, and the commands after it decide '
+            'what each answer does. For a question where each answer gets its '
+            'own branch, use Show Choices instead.')
+        note.setWordWrap(True)
+        outer.addWidget(note)
+        layout = QHBoxLayout()
+        outer.addLayout(layout)
+        layout.addWidget(QLabel('Tiles from the left:'))
         self.x_spin = QSpinBox(); self.x_spin.setRange(0, 29); self.x_spin.setValue(x)
         self.x_spin.setToolTip(_tt('Horizontal position of the choice box (0–29 tiles)'))
         layout.addWidget(self.x_spin)
-        layout.addWidget(QLabel('Y:'))
+        layout.addWidget(QLabel('from the top:'))
         self.y_spin = QSpinBox(); self.y_spin.setRange(0, 19); self.y_spin.setValue(y)
         self.y_spin.setToolTip(_tt('Vertical position of the choice box (0–19 tiles)'))
         layout.addWidget(self.y_spin)
-        layout.addWidget(QLabel('Choices:'))
+        layout.addWidget(QLabel('Menu:'))
         self.list_edit = _make_constant_combo(
             'MULTICHOICE_', list_id,
             tip='Which set of options to show. These are the option lists the '
                 'project defines.')
         layout.addWidget(self.list_edit, 1)
-        self.cancel_check = QCheckBox('Allow Cancel')
+        self.cancel_check = QCheckBox('B button closes it')
         self.cancel_check.setToolTip(_tt('If checked, pressing B closes the menu and returns a cancel value'))
         self.cancel_check.setChecked(str(cancel) != '0')
         layout.addWidget(self.cancel_check)
@@ -2082,6 +2264,313 @@ class _MultiChoiceWidget(_CommandWidget):
 
     def friendly_name(self):
         return 'Multi-Choice Box'
+
+
+class _ShowChoicesDialog(QDialog):
+    """Show Choices: the player is asked a question and picks an answer.
+
+    The user types the question and the answers. Nothing else is required:
+    answers that are exactly Yes and No become the game's Yes/No box, any other
+    answers become a menu. The editor uses the project's own menu that already
+    says those words, or adds a new one to the game's source once OK is pressed,
+    after asking. Where the menu appears is worked out, and only shown under
+    "Where the menu appears" for anyone who wants to move it.
+
+    Everything a user needs to know is written in the dialog itself, not in
+    tooltips, which a user may have switched off.
+    """
+
+    _NOTE_SS = 'color: #9e9e9e;'
+    _BAD_SS = 'color: #e57373;'
+
+    def __init__(self, parent=None, *, question: str = '',
+                 answers=None, args: str = '', allow_b: bool = False):
+        from ui.dex_description_edit import DexDescriptionEdit
+        from eventide.backend.multichoice_lists import (
+            MENU_MAX_OPTIONS, MENU_OPTION_MAX_PX)
+        super().__init__(parent)
+        self.setWindowTitle('Show Choices')
+        self.setMinimumWidth(520)
+        self._root = getattr(parent, '_root_dir', None)
+        try:
+            from core.gba_text_metrics import load_text_metrics
+            self._metrics = (load_text_metrics(str(self._root))
+                             if self._root else None)
+        except Exception:
+            _log.exception('loading the project\'s font metrics failed')
+            self._metrics = None
+        _x, _y, self._old_menu, self._cancel_token = (
+            _menu_args(args) if args else ('', '', '', 'FALSE'))
+        self.menu_const = ''
+
+        v = QVBoxLayout(self)
+        intro = QLabel(
+            'Someone asks the player a question and the player picks an '
+            'answer. Each answer gets its own branch in the command list, '
+            'where you add what happens when it is picked.')
+        intro.setWordWrap(True)
+        v.addWidget(intro)
+
+        v.addWidget(QLabel('<b>Question</b>'))
+        # A plain box, not the message editor: its formatting bar is wider
+        # than this whole dialog, and a question needs none of it. The text
+        # is the message's own (an empty line starts a new page, any {...}
+        # codes show as they are), without the end-of-message mark.
+        self._question_in = question or ''
+        self._question_shown = (self._question_in[:-1]
+                                if self._question_in.endswith('$')
+                                else self._question_in)
+        self.question_edit = DexDescriptionEdit(36, 6)
+        self.question_edit.setPlaceholderText('What would you like to do?')
+        self.question_edit.setFixedHeight(64)
+        self.question_edit.setPlainText(self._question_shown)
+        q_counter = QLabel()
+        q_counter.setStyleSheet(self._NOTE_SS)
+        self.question_edit.set_counter_label(q_counter)
+        v.addWidget(self.question_edit)
+        v.addWidget(q_counter)
+        q_note = QLabel('Stays on screen while the player chooses. Leave it '
+                        'empty to ask nothing. An empty line starts a new '
+                        'page.')
+        q_note.setStyleSheet(self._NOTE_SS)
+        q_note.setWordWrap(True)
+        v.addWidget(q_note)
+
+        v.addWidget(QLabel(f'<b>Answers</b> — one per line, up to '
+                           f'{MENU_MAX_OPTIONS}'))
+        cpl = (self._metrics.approx_chars(MENU_OPTION_MAX_PX)
+               if self._metrics is not None else 30)
+        self.answers_edit = DexDescriptionEdit(cpl, MENU_MAX_OPTIONS)
+        self.answers_edit.setPlaceholderText('Buy\nSell')
+        self.answers_edit.setFixedHeight(130)
+        self.answers_edit.setPlainText('\n'.join(answers or []))
+        counter = QLabel()
+        counter.setStyleSheet(self._NOTE_SS)
+        self.answers_edit.set_counter_label(counter)
+        v.addWidget(self.answers_edit)
+        v.addWidget(counter)
+        a_note = QLabel('Type Yes and No (on two lines) for a yes-or-no '
+                        'question.')
+        a_note.setStyleSheet(self._NOTE_SS)
+        a_note.setWordWrap(True)
+        v.addWidget(a_note)
+
+        v.addWidget(QLabel('<b>If the player presses B</b>'))
+        self.b_combo = QComboBox()
+        self.b_combo.addItem('Nothing happens: they have to pick an answer')
+        self.b_combo.addItem('The menu closes, and a "Cancel (B Button)" '
+                             'branch runs')
+        self.b_combo.setCurrentIndex(1 if allow_b else 0)
+        v.addWidget(self.b_combo)
+        self.b_note = QLabel('On a Yes/No question, B always answers No.')
+        self.b_note.setStyleSheet(self._NOTE_SS)
+        self.b_note.setWordWrap(True)
+        v.addWidget(self.b_note)
+
+        # Where the menu appears: worked out unless the user opens this.
+        self.pos_toggle = QCheckBox('Choose where the menu appears on screen')
+        v.addWidget(self.pos_toggle)
+        self.pos_box = QWidget()
+        pos = QFormLayout(self.pos_box)
+        pos.setContentsMargins(20, 0, 0, 0)
+        pos_note = QLabel(
+            'Counted in tiles (8 pixels) from the top-left corner of the '
+            'screen. The screen is 30 tiles across and 20 down; the message '
+            'box takes the bottom 6 rows. A menu too wide for where it '
+            'starts is pushed left by the game.')
+        pos_note.setWordWrap(True)
+        pos_note.setStyleSheet(self._NOTE_SS)
+        pos.addRow(pos_note)
+        self.x_spin = QSpinBox(); self.x_spin.setRange(0, 29)
+        self.y_spin = QSpinBox(); self.y_spin.setRange(0, 19)
+        pos.addRow('Tiles from the left:', self.x_spin)
+        pos.addRow('Tiles from the top:', self.y_spin)
+        v.addWidget(self.pos_box)
+        self._custom_pos = False
+        if args:
+            dx, dy = self._default_pos()
+            x, y = _safe_int(_x), _safe_int(_y)
+            self.x_spin.setValue(x)
+            self.y_spin.setValue(y)
+            self._custom_pos = (x, y) != (dx, dy)
+        self.pos_toggle.setChecked(self._custom_pos)
+        self.pos_box.setVisible(self._custom_pos)
+
+        self.status = QLabel()
+        self.status.setWordWrap(True)
+        v.addWidget(self.status)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Cancel)
+        buttons.accepted.connect(self._on_ok)
+        buttons.rejected.connect(self.reject)
+        self._ok = buttons.button(QDialogButtonBox.StandardButton.Ok)
+        v.addWidget(buttons)
+
+        self.answers_edit.textChanged.connect(self._update)
+        self.b_combo.currentIndexChanged.connect(self._update)
+        self.pos_toggle.toggled.connect(self._on_pos_toggled)
+        install_scroll_guard_recursive(self)
+        self._update()
+
+    # ── what the user typed ──────────────────────────────────────────
+    def question(self) -> str:
+        """The question as message text ('' when there is none)."""
+        text = self.question_edit.toPlainText()
+        if text == self._question_shown:
+            text = self._question_in
+        elif text.strip():
+            text = text.rstrip('\n') + '$'
+        return text if text.rstrip('$').strip() else ''
+
+    def answers(self) -> list[str]:
+        return [ln.strip() for ln in self.answers_edit.toPlainText()
+                .split('\n') if ln.strip()]
+
+    def is_yes_no(self) -> bool:
+        return [a.lower() for a in self.answers()] == ['yes', 'no']
+
+    def allows_b(self) -> bool:
+        return not self.is_yes_no() and self.b_combo.currentIndex() == 1
+
+    def branch_values(self) -> list[str]:
+        """The When lines a menu block should have, in order."""
+        vals = [str(k) for k in range(len(self.answers()))]
+        if self.allows_b():
+            vals.append(MENU_CANCEL_VALUE)
+        return vals
+
+    def args(self) -> str:
+        """The menu line's arguments (after OK, once the menu is known)."""
+        x, y = ((self.x_spin.value(), self.y_spin.value())
+                if self._custom_pos else self._default_pos())
+        if self.allows_b():
+            tok = '1' if self._cancel_token in ('0', '1') else 'TRUE'
+        else:
+            tok = '0' if self._cancel_token in ('0', '1') else 'FALSE'
+        return f'{x}, {y}, {self.menu_const}, {tok}'
+
+    # ── live feedback ────────────────────────────────────────────────
+    def _default_pos(self) -> tuple[int, int]:
+        from eventide.backend.multichoice_lists import default_menu_position
+        return default_menu_position(self.answers() or ['?', '?'],
+                                     self._metrics)
+
+    def _on_pos_toggled(self, on: bool):
+        if on and not self._custom_pos:
+            x, y = self._default_pos()
+            self.x_spin.setValue(x)
+            self.y_spin.setValue(y)
+        self._custom_pos = on
+        self.pos_box.setVisible(on)
+        self.adjustSize()
+
+    def _existing_menu(self) -> str:
+        from eventide.backend.multichoice_lists import find_menu_with_options
+        if self._old_menu and _MULTICHOICE_OPTIONS.get(self._old_menu) \
+                and [str(o).strip() for o in
+                     _MULTICHOICE_OPTIONS[self._old_menu]] == self.answers():
+            return self._old_menu
+        return find_menu_with_options(_MULTICHOICE_OPTIONS, self.answers())
+
+    def _problems(self) -> list[str]:
+        from eventide.backend.multichoice_lists import option_problems
+        from eventide.backend.scene_checks import (
+            has_stray_end_mark, END_MARK_TEXT)
+        if has_stray_end_mark(self.question()):
+            return [END_MARK_TEXT]
+        answers = self.answers()
+        if len(answers) < 2:
+            return ['Type at least two answers, one per line.']
+        if self.is_yes_no() or self._existing_menu():
+            return []
+        return option_problems(answers, self._metrics)
+
+    def _update(self, *_):
+        yes_no = self.is_yes_no()
+        self.b_combo.setEnabled(not yes_no)
+        self.b_note.setVisible(yes_no)
+        self.pos_toggle.setVisible(not yes_no)
+        self.pos_box.setVisible(not yes_no and self._custom_pos)
+        if not self._custom_pos:
+            x, y = self._default_pos()
+            self.x_spin.setValue(x)
+            self.y_spin.setValue(y)
+        probs = self._problems()
+        if probs:
+            self.status.setStyleSheet(self._BAD_SS)
+            self.status.setText('\n'.join(probs))
+        elif yes_no:
+            self.status.setStyleSheet('')
+            self.status.setText('The game\'s Yes/No box will be used.')
+        elif self._existing_menu():
+            self.status.setStyleSheet('')
+            self.status.setText('Your game already has a menu with these '
+                                'answers, so it will be used.')
+        elif not self._root:
+            probs = ['No project is open, so a new menu cannot be added.']
+            self.status.setStyleSheet(self._BAD_SS)
+            self.status.setText(probs[0])
+        else:
+            self.status.setStyleSheet('')
+            self.status.setText(
+                'These answers are new to your game. When you press OK they '
+                'are added to it as a new menu (you will be asked first).')
+        self._ok.setEnabled(not probs)
+
+    # ── OK ───────────────────────────────────────────────────────────
+    def _on_ok(self):
+        if self._problems():
+            return
+        if self.is_yes_no():
+            self.accept()
+            return
+        found = self._existing_menu()
+        if found:
+            self.menu_const = found
+            self.accept()
+            return
+        self._add_menu()
+
+    def _add_menu(self):
+        """Add the answers to the game as a new menu, after asking."""
+        from eventide.backend.multichoice_lists import (
+            MenuCreateError, add_multichoice_menu, auto_menu_constant,
+            read_multichoice_lists)
+        if not self._root:
+            return
+        answers = self.answers()
+        const = auto_menu_constant(answers, _MULTICHOICE_OPTIONS)
+        ret = QMessageBox.question(
+            self, 'Add these answers to your game?',
+            f'Menus are part of the game\'s code, so these answers '
+            f'({" / ".join(answers)}) need adding to it once:\n\n'
+            f'  include/constants/menu.h\n'
+            f'  src/script_menu.c\n\n'
+            f'This is written now, not when you save the map. Rebuild the '
+            f'game to see the menu. Add them?',
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.Yes)
+        if ret != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.menu_const = add_multichoice_menu(
+                self._root, const, answers, self._metrics)
+        except MenuCreateError as e:
+            self.status.setStyleSheet(self._BAD_SS)
+            self.status.setText(str(e))
+            return
+        except OSError as e:
+            _log.exception('adding a menu failed')
+            self.status.setStyleSheet(self._BAD_SS)
+            self.status.setText(f'The menu could not be written: {e}. '
+                                f'Nothing was changed.')
+            return
+        _log.info('added menu %s to %s', self.menu_const, self._root)
+        _MULTICHOICE_OPTIONS.clear()
+        _MULTICHOICE_OPTIONS.update(read_multichoice_lists(self._root))
+        self.accept()
 
 
 class _SetFlagWidget(_CommandWidget):
@@ -2934,54 +3423,179 @@ class _WaitbuttonWidget(_CommandWidget):
 # Page 2 commands — World & Characters
 # ═════════════════════════════════════════════════════════════════════════════
 
-class _WarpWidget(_CommandWidget):
-    """Warp Player — map picker + optional warp ID + coordinates.
+#: {project root: {MAP_ constant: map folder}}. Maps are rarely added, so this
+#: is built once and rebuilt when a name is not in it; each map's warps are
+#: read fresh, so a warp added in Porymap shows up straight away.
+_MAP_FOLDER_BY_ID: dict[str, dict[str, str]] = {}
 
-    The engine's warp macro takes the destination map plus up to three more
-    arguments: an optional warp ID and an optional x/y pair. Warp ID -1 in
-    the spinner means "not given", which reproduces the shorter
-    ``warp MAP, x, y`` form exactly.
+
+def _map_folder_ids(root: str, refresh: bool = False) -> dict[str, str]:
+    """{MAP_ constant: map folder} for the project, from each map.json's id."""
+    ids = None if refresh else _MAP_FOLDER_BY_ID.get(root)
+    if ids is None:
+        ids = {}
+        for p in (Path(root) / 'data' / 'maps').glob('*/map.json'):
+            try:
+                mid = json.loads(p.read_text(encoding='utf-8')).get('id')
+            except (OSError, ValueError):
+                continue
+            if mid:
+                ids[str(mid)] = p.parent.name
+        _MAP_FOLDER_BY_ID[root] = ids
+    return ids
+
+
+def _map_constant(map_name: str) -> str:
+    """The MAP_ constant a script must use for *map_name*, which may be the
+    map's folder name ('PalletTown' -> 'MAP_PALLET_TOWN', read from its
+    map.json). Anything that is not a map folder comes back as it was."""
+    name = str(map_name or '').strip()
+    root = _PROJECT_ROOT
+    if not name or name.startswith('MAP_') or not root:
+        return name
+    mj = Path(root) / 'data' / 'maps' / name / 'map.json'
+    try:
+        mid = json.loads(mj.read_text(encoding='utf-8')).get('id')
+    except (OSError, ValueError):
+        return name
+    return str(mid) if mid else name
+
+
+def _map_warps(map_name: str):
+    """The warps of the map called *map_name* (its folder name or its MAP_
+    constant), read from its map.json: [(x, y, leads to), ...] in warp-number
+    order, or None when the map cannot be found."""
+    root = _PROJECT_ROOT
+    name = str(map_name or '').strip()
+    if not root or not name:
+        return None
+    maps = Path(root) / 'data' / 'maps'
+    mj = maps / name / 'map.json'
+    if not mj.is_file():
+        folder = (_map_folder_ids(root).get(name)
+                  or _map_folder_ids(root, refresh=True).get(name))
+        if not folder:
+            return None
+        mj = maps / folder / 'map.json'
+    try:
+        data = json.loads(mj.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    return [(w.get('x', 0), w.get('y', 0), str(w.get('dest_map', '') or ''))
+            for w in (data.get('warp_events') or []) if isinstance(w, dict)]
+
+
+class _WarpWidget(_CommandWidget):
+    """Warp Player: which map, and where on it the player appears.
+
+    The game's warp takes the destination map and EITHER the number of one of
+    that map's warps (a door, stairs: the player appears standing on it) OR a
+    tile. Given both, the game uses the warp and never looks at the tile, and
+    every map with a warp has a warp 0, so "both" always meant "the warp" while
+    showing coordinates that did nothing. The editor asks for one or the other
+    and writes only that one: `warp MAP, N` or `warp MAP, X, Y`.
     """
+
+    _NOTE_SS = 'color: #9e9e9e;'
+
     def __init__(self, warp_cmd='warp', dest_map='', x=0, y=0, parent=None,
                  warp_id=None):
         super().__init__(parent)
         self._cmd = warp_cmd
         layout = QVBoxLayout(self)
         layout.setContentsMargins(4, 2, 4, 2)
+
+        layout.addWidget(QLabel('Send the player to this map:'))
+        # The game's own map names (MAP_PALLET_TOWN), never the map's folder
+        # name: `warp PalletTown, ...` does not build (the assembler has no
+        # such symbol). A line written that way opens converted.
         self.map_picker = MapPicker(
-            [p.name if hasattr(p, 'name') else str(p)
-             for p in ConstantsManager.MAP_NAMES])
-        self.map_picker.setToolTip(_tt(
-            'Choose the destination map and landing coordinates\n'
-            'warp = standard, warpsilent = no transition,\n'
-            'warpdoor = door animation, warphole = fall animation'))
-        self.map_picker.set_values(dest_map, x, y)
+            [m for m in ConstantsManager.MAP_CONSTANTS
+             if m != 'MAP_GROUPS_COUNT'])
+        self.map_picker.set_values(_map_constant(dest_map), x, y)
         layout.addWidget(self.map_picker)
 
-        id_row = QHBoxLayout()
-        id_row.setContentsMargins(0, 0, 0, 0)
-        id_row.addWidget(QLabel('Warp ID:'))
-        self.warp_id_spin = QSpinBox()
-        self.warp_id_spin.setRange(-1, 255)
-        self.warp_id_spin.setSpecialValueText('(none)')
-        self.warp_id_spin.setValue(
-            int(warp_id) if warp_id is not None and str(warp_id).lstrip('-').isdigit()
-            else -1)
-        self.warp_id_spin.setToolTip(_tt(
-            'Which numbered warp on the destination map to arrive at.\n'
-            'Leave it on "(none)" to land on the X/Y tile above instead —\n'
-            'that writes the shorter warp form with no ID.'))
-        id_row.addWidget(self.warp_id_spin)
-        id_row.addStretch()
-        layout.addLayout(id_row)
+        layout.addWidget(QLabel('Where on that map do they appear?'))
+        self.at_warp = QRadioButton(
+            'On one of its warps (a door, stairs, a mat...)')
+        self.at_tile = QRadioButton('On a tile I choose (X and Y above)')
+        group = QButtonGroup(self)
+        group.addButton(self.at_warp)
+        group.addButton(self.at_tile)
+        layout.addWidget(self.at_warp)
+        row = QHBoxLayout()
+        row.setContentsMargins(22, 0, 0, 0)
+        self.warp_combo = QComboBox()
+        self.warp_combo.setToolTip(_tt(
+            'The warps on the destination map, by number, with the tile each '
+            'one is on and where it leads.'))
+        row.addWidget(self.warp_combo, 1)
+        layout.addLayout(row)
+        layout.addWidget(self.at_tile)
+        self.note = QLabel()
+        self.note.setWordWrap(True)
+        self.note.setStyleSheet(self._NOTE_SS)
+        layout.addWidget(self.note)
+
+        wid = str(warp_id).strip() if warp_id is not None else ''
+        self._wanted_id = int(wid) if wid.isdigit() else 0
+        # A command that names a warp opens on it; one that names only a
+        # tile opens on the tile; a new one starts on the map's warps.
+        if wid.isdigit() or not dest_map:
+            self.at_warp.setChecked(True)
+        else:
+            self.at_tile.setChecked(True)
+
+        self._fill_warps()
+        self.map_picker.map_combo.currentTextChanged.connect(self._fill_warps)
+        self.at_warp.toggled.connect(self._update_mode)
+        install_scroll_guard_recursive(self)
+
+    def _fill_warps(self, *_):
+        keep = (self.warp_combo.currentData() if self.warp_combo.count()
+                else self._wanted_id)
+        keep = keep if isinstance(keep, int) else 0
+        self.warp_combo.clear()
+        self._warps = _map_warps(self.map_picker.map_name())
+        if self._warps:
+            for i, (wx, wy, to) in enumerate(self._warps):
+                lead = f', leads to {to}' if to else ''
+                self.warp_combo.addItem(f'Warp {i}: at tile {wx}, {wy}{lead}',
+                                        i)
+        else:
+            for i in range(16):
+                self.warp_combo.addItem(f'Warp {i}', i)
+        if self.warp_combo.findData(keep) < 0:
+            self.warp_combo.addItem(
+                f'Warp {keep} (this map has no warp {keep})', keep)
+        self.warp_combo.setCurrentIndex(self.warp_combo.findData(keep))
+        self._update_mode()
+
+    def _update_mode(self, *_):
+        on_warp = self.at_warp.isChecked()
+        self.warp_combo.setEnabled(on_warp)
+        self.map_picker.set_coords_visible(not on_warp)
+        if not on_warp:
+            self.note.setText(
+                'X and Y count tiles from the top-left corner of the map, the '
+                'same numbers Porymap shows.')
+        elif self._warps is None:
+            self.note.setText(
+                'The player appears standing on that warp. This map\'s warps '
+                'could not be read, so they are listed by number only.')
+        elif not self._warps:
+            self.note.setText(
+                'This map has no warps. Choose a tile instead, or add a warp '
+                'to the map in Porymap.')
+        else:
+            self.note.setText('The player appears standing on that warp.')
 
     def to_tuple(self):
-        wid = self.warp_id_spin.value()
-        if wid >= 0:
-            return (self._cmd, self.map_picker.map_name(), wid,
-                    self.map_picker.x(), self.map_picker.y())
-        return (self._cmd, self.map_picker.map_name(),
-                self.map_picker.x(), self.map_picker.y())
+        dest = _map_constant(self.map_picker.map_name())
+        if self.at_warp.isChecked():
+            wid = self.warp_combo.currentData()
+            return (self._cmd, dest, wid if isinstance(wid, int) else 0)
+        return (self._cmd, dest, self.map_picker.x(), self.map_picker.y())
 
     def friendly_name(self):
         names = {
@@ -5534,8 +6148,10 @@ class _CheckMoneyWidget(_CommandWidget):
     """Check Money — amount spinner."""
     def __init__(self, amount=100, parent=None):
         super().__init__(parent)
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 2, 4, 2)
+        layout = QHBoxLayout()
+        outer.addLayout(layout)
         layout.addWidget(QLabel('Check Money — Amount:'))
         self.amount_spin = QSpinBox()
         self.amount_spin.setRange(1, 999999)
@@ -5543,6 +6159,11 @@ class _CheckMoneyWidget(_CommandWidget):
         self.amount_spin.setToolTip(_tt('Check if the player has at least this much money'))
         layout.addWidget(self.amount_spin)
         layout.addStretch()
+        note = QLabel('This only stores the answer for later commands. To do '
+                      'one thing when the player can pay and another when '
+                      'they cannot, use "If Player Has Enough Money" instead.')
+        note.setWordWrap(True)
+        outer.addWidget(note)
 
     def to_tuple(self):
         return ('checkmoney', f'{self.amount_spin.value()}, 0')
@@ -6794,19 +7415,17 @@ def _widget_for_tuple(cmd_tuple: tuple) -> _CommandWidget:
 
     # ── World & Characters (Page 2) ──────────────────────────────────────
     if cmd in ('warp', 'warpsilent', 'warpdoor', 'warphole', 'warpteleport'):
-        # 5 elements = map, warpId, x, y.  4 = map, x, y.  Fewer = partial.
-        if len(cmd_tuple) >= 5:
-            return _WarpWidget(cmd, cmd_tuple[1], _safe_int(cmd_tuple[3]),
-                               _safe_int(cmd_tuple[4]), warp_id=cmd_tuple[2])
-        if len(cmd_tuple) == 4:
-            return _WarpWidget(cmd, cmd_tuple[1], _safe_int(cmd_tuple[2]),
-                               _safe_int(cmd_tuple[3]))
-        if len(cmd_tuple) == 3:
-            return _WarpWidget(cmd, cmd_tuple[1], 0, 0, warp_id=cmd_tuple[2])
-        parts = _split_args(args)
-        return _WarpWidget(cmd, parts[0] if parts else '',
-                           _safe_int(parts[1]) if len(parts) > 1 else 0,
-                           _safe_int(parts[2]) if len(parts) > 2 else 0)
+        # 5 elements = map, warpId, x, y.  4 = map, x, y.  3 = map, warpId.
+        # Fewer = one argument string, split the same way.
+        vals = (list(cmd_tuple[1:]) if len(cmd_tuple) >= 3
+                else _split_args(args))
+        dest = vals[0] if vals else ''
+        if len(vals) in (2, 4):
+            return _WarpWidget(cmd, dest, warp_id=vals[1])
+        if len(vals) == 3:
+            return _WarpWidget(cmd, dest, _safe_int(vals[1]),
+                               _safe_int(vals[2]))
+        return _WarpWidget(cmd, dest)
 
     if cmd == 'applymovement':
         if len(cmd_tuple) >= 3:
@@ -7122,6 +7741,7 @@ _PAGE_1_COMMANDS = [
     # is fine — they are the same command, and search matches both.
     ('Everyday', [
         ('Show Message', 'message'),
+        ('Show Choices', 'choice_menu'),
         ('Give Item', 'giveitem'),
         ('Set Flag', 'setflag'),
         ('If Flag \u2192 Goto', 'goto_if_set'),
@@ -7132,11 +7752,9 @@ _PAGE_1_COMMANDS = [
     ]),
     ('Dialogue', [
         ('Show Message', 'message'),
-        ('Show Choices: Yes/No', 'choice_yesno'),
-        ('Multi-Choice Box', 'multichoice'),
+        ('Show Choices', 'choice_menu'),
         ('Wait for Message', 'waitmessage'),
         ('Close Message', 'closemessage'),
-        ('Yes/No Box (advanced)', 'yesnobox'),
     ]),
     ('Movement', [
         ('Set Move Route', 'applymovement'),
@@ -7275,6 +7893,7 @@ _PAGE_3_COMMANDS = [
     ('Money & Coins', [
         ('Give Money', 'addmoney'),
         ('Take Money', 'removemoney'),
+        ('If Player Has Enough Money', 'if_money'),
         ('Check Money', 'checkmoney'),
         ('Give Coins', 'addcoins'),
         ('Take Coins', 'removecoins'),
@@ -8086,6 +8705,9 @@ class _HiddenItemPanel(QWidget):
         self.underfoot_check.setChecked(bool(obj.get('underfoot', False)))
         self._loaded = {k: obj[k] for k in self._KEPT_FIELDS if k in obj}
         self._shown = self._spin_values()
+        # What collect() returns before any edit: the editor writes back only
+        # the fields that differ from this, so viewing adds no keys.
+        self._collected_at_load = self.collect()
         self.blockSignals(False)
 
     def _spin_values(self) -> dict:
@@ -8351,6 +8973,10 @@ class EventEditorTab(QWidget):
     jump_to_label = pyqtSignal(str)     # flag/var constant e.g. "FLAG_GOT_STARTER"
     # Phase 7: Porymap sync — emitted when a map is loaded so Porymap can follow
     map_loaded = pyqtSignal(str)         # map folder name e.g. "PalletTown"
+    # A jump (open_script_location / open_map_and_select) selected an event
+    # for the user: Porymap can be asked to select the same one
+    # (porymap_event_ref says which).
+    event_shown = pyqtSignal(str)        # map folder name
 
     def __init__(self, main_window, parent=None):
         super().__init__(parent)
@@ -8435,6 +9061,14 @@ class EventEditorTab(QWidget):
             for sub in page.get('_sub_labels', []) or []:
                 if sub and not _is_no_script(str(sub)):
                     self._touched_labels.add(str(sub))
+            # Every label the page SHOWS, too. `_sub_labels` is not complete
+            # (a plain script's page lists only its entry), and a branch
+            # label left out of it was taken for unedited at Save and kept as
+            # it was on disk: the edit inside it was silently dropped.
+            for ct in page.get('commands', []) or []:
+                if (ct and ct[0] == '_label_marker' and len(ct) > 1
+                        and not _is_no_script(str(ct[1]))):
+                    self._touched_labels.add(str(ct[1]))
         # The first modification of an event is the moment to say whether
         # its script is shared with other maps — once per event per load,
         # cached, never on mere browsing.
@@ -8541,7 +9175,9 @@ class EventEditorTab(QWidget):
             from eventide.backend.eventide_utils import desugar_choices
             page = pages[self._current_page_idx]
             base = page.get('_label') or obj.get('script') or 'EventScript'
-            page['commands'] = desugar_choices(list(self._cmd_tuples), base)
+            page['commands'] = desugar_choices(
+                list(self._cmd_tuples), base,
+                taken=getattr(self, '_script_baseline', None))
         # (2) Mirror every page's commands into _all_scripts[label].
         default_label = obj.get('script', '')
         for page in pages:
@@ -8578,6 +9214,20 @@ class EventEditorTab(QWidget):
         for p in paths:
             if p is not None:
                 self._disk_state[Path(p)] = file_fingerprint(Path(p))
+
+    def _note_own_write(self, *paths) -> None:
+        """A file this tab's save just wrote, and now holds in memory.
+
+        Snapshots it (so a retry after a later failure is not mistaken for an
+        external change) AND records it for the shared file watcher
+        (``core/own_writes``), so the watcher does not report it back as an
+        outside change and reload the map that was just saved. Only for
+        writes whose content the tab already holds; a tool that rewrites a
+        file this tab shows must not call this.
+        """
+        from core import own_writes
+        self._remember_disk_state(*paths)
+        own_writes.note_written(*paths)
 
     def _changed_on_disk(self) -> list[Path]:
         """Files this tab read that something else has changed since.
@@ -9424,7 +10074,11 @@ class EventEditorTab(QWidget):
         self.x_spin.valueChanged.connect(lambda: self._mark_dirty())
         self.y_spin.valueChanged.connect(lambda: self._mark_dirty())
         self.script_edit.textEdited.connect(lambda: self._mark_dirty())
-        self.gfx_combo.currentIndexChanged.connect(lambda: self._mark_dirty())
+        # The Graphic box is EDITABLE: Browse... (setCurrentText) and typing change its TEXT without moving its
+        # index, so marking on currentIndexChanged missed them -- the preview showed the new sprite, the map never
+        # became "changed", and Save All (which only saves EVENTide when it reports changes) skipped it. Watch the
+        # text instead; _on_gfx_text_changed only counts a value that differs from the event's own graphic.
+        self.gfx_combo.currentTextChanged.connect(self._on_gfx_text_changed)
         ll.addWidget(props)
 
         # Cross-reference: scripts that modify this object's position
@@ -9789,9 +10443,9 @@ class EventEditorTab(QWidget):
         so the event editor immediately sees new OBJ_EVENT_GFX_ constants.
         """
         prev = self.gfx_combo.currentText()
-        # Block signals during repopulation — changing the combo index
-        # fires currentIndexChanged → _mark_dirty, which falsely marks
-        # EVENTide as having unsaved changes.
+        # Block signals during repopulation — rebuilding the list changes the
+        # combo's text, which fires currentTextChanged → _on_gfx_text_changed
+        # and could falsely mark EVENTide as having unsaved changes.
         self.gfx_combo.blockSignals(True)
         self.gfx_combo.clear()
         for gfx_const in sorted(ConstantsManager.OBJECT_GFX):
@@ -9891,9 +10545,42 @@ class EventEditorTab(QWidget):
             return
         self._load_map(map_dir)
 
+    def porymap_event_ref(self):
+        """(map.json list, row) of the event on screen, e.g.
+        ("coord_events", 3), or None. For a trigger shown as one event with
+        stages it is the row of the stage whose page is on screen. This is
+        how Porymap names events too (its Event::groupToJsonKey + row)."""
+        try:
+            if not (0 <= self._current_obj_idx < len(self._objects)):
+                return None
+            obj = self._objects[self._current_obj_idx]
+            stages = obj.get('_stage_rows')
+            if stages:
+                pages = obj.get('_pages', [])
+                pi = self.page_tabs.currentIndex()
+                if 0 <= pi < len(pages):
+                    si = pages[pi].get('_stage', 0)
+                    if 0 <= si < len(stages):
+                        obj = stages[si]
+            for key in ('object_events', 'warp_events', 'coord_events',
+                        'bg_events'):
+                for row, ev in enumerate(self._map_data.get(key, []) or []):
+                    if ev is obj:
+                        return key, row
+        except Exception:
+            pass
+        return None
+
     def open_map_and_select(self, map_name: str, local_id: str = '',
                             trainer_const: str = '',
                             text_label: str = '', mart_label: str = ''):
+        if self._open_map_and_select(map_name, local_id, trainer_const,
+                                     text_label, mart_label):
+            self.event_shown.emit(self._current_map or '')
+
+    def _open_map_and_select(self, map_name: str, local_id: str = '',
+                             trainer_const: str = '',
+                             text_label: str = '', mart_label: str = ''):
         """Public API: load a map and optionally select an NPC or find a trainer.
 
         Called by the unified window for cross-editor navigation.
@@ -9919,7 +10606,7 @@ class EventEditorTab(QWidget):
             for i, obj in enumerate(self._objects):
                 if obj.get('local_id') == local_id:
                     self.obj_combo.setCurrentIndex(i)
-                    return
+                    return True
 
         # Try to find NPC whose script tree contains a msgbox with this text
         if text_label:
@@ -9933,7 +10620,7 @@ class EventEditorTab(QWidget):
                             args = ' '.join(str(a) for a in cmd[1:])
                             if text_label in args:
                                 self.obj_combo.setCurrentIndex(i)
-                                return
+                                return True
 
         # Try to find NPC with trainerbattle referencing this trainer constant
         if trainer_const:
@@ -9944,7 +10631,7 @@ class EventEditorTab(QWidget):
                             'trainerbattle' in cmd[0] and
                             trainer_const in cmd[1]):
                             self.obj_combo.setCurrentIndex(i)
-                            return
+                            return True
 
         # Try to find the NPC whose script opens this shop (pokemart <label>)
         if mart_label:
@@ -9956,7 +10643,7 @@ class EventEditorTab(QWidget):
                         arg = str(cmd[1]).strip().split()
                         if arg and arg[0] == mart_label:
                             self.obj_combo.setCurrentIndex(i)
-                            return
+                            return True
 
     def _resolve_external_texts(self):
         """Load dialogue this map SHOWS but does not OWN, and remember where.
@@ -10198,6 +10885,17 @@ class EventEditorTab(QWidget):
         prev_page = self._current_page_idx if same_map else 0
 
         self._current_obj_idx = -1
+        # The project's own multichoice menus, for Show Choices menu
+        # blocks. Cached by the reader and re-read only when its source
+        # files change, so this is free on every map after the first.
+        try:
+            from eventide.backend.multichoice_lists import (
+                read_multichoice_lists)
+            _MULTICHOICE_OPTIONS.clear()
+            _MULTICHOICE_OPTIONS.update(read_multichoice_lists(
+                getattr(self, '_root_dir', None)))
+        except Exception:
+            _log.exception('reading the project\'s multichoice menus failed')
         # Every external-script record is per-map — clear all four together or
         # a shared script resolved for the PREVIOUS map stays eligible for
         # write-back while editing this one.
@@ -11104,6 +11802,7 @@ class EventEditorTab(QWidget):
                 if target and target not in visited and target not in exclude:
                     queue.append(target)
 
+        ordered = self._in_file_order(ordered, scripts)
         merged: list[tuple] = []
         for i, label in enumerate(ordered):
             if i > 0:
@@ -11111,6 +11810,23 @@ class EventEditorTab(QWidget):
             merged.extend(scripts.get(label, []))
 
         return merged
+
+    @staticmethod
+    def _in_file_order(labels: list, scripts: dict) -> list:
+        """*labels* with everything after the first put in the order the
+        file holds them (*scripts* is read top to bottom, and a label made
+        since is added at its end).
+
+        The labels are found by following jumps, which gives the order they
+        are first MENTIONED. A block nested in a branch is mentioned after
+        the branch beside it but written before it, so three blocks deep
+        (a menu inside a money check inside a Yes/No) the branches stopped
+        lining up and the scene opened as loose gotos instead of the blocks
+        that were saved.
+        """
+        where = {lbl: n for n, lbl in enumerate(scripts)}
+        return list(labels[:1]) + sorted(
+            labels[1:], key=lambda lbl: where.get(lbl, len(where)))
 
     @staticmethod
     def _page_conditions(page: dict) -> list:
@@ -11249,6 +11965,60 @@ class EventEditorTab(QWidget):
                    if p.get('_stage', 0 if si == 0 else -1) == si]
             units.append((str(row.get('script', '') or ''), sub))
         return units
+
+    def _adopt_new_script_name(self, obj: dict, script: str) -> None:
+        """An event that had no script gets one at Save: carry its work over.
+
+        Two things go wrong otherwise (BUGS.md "a choice menu saves
+        differently from what was built"):
+
+        * Labels inside its pages were minted while it was still ``NULL`` —
+          a choice block's branches become ``NULL_YesNo1_No`` and friends —
+          and nothing else renames labels inside a page. They are renamed
+          here to ``<script>_...``, everywhere the event's pages use them.
+        * Its edits were never recorded, because an edit to an event with no
+          script has no label to record. The save then took the event for
+          untouched and deleted every NEW label it produced as leftover
+          scaffolding, keeping only the entry. An event without a script
+          has nothing on disk, so whatever it holds is the user's new work:
+          it is marked edited.
+        """
+        if not hasattr(self, '_touched_labels'):
+            self._touched_labels = set()
+        self._touched_labels.add(script)
+        pages = obj.get('_pages') or []
+        taken = set(getattr(self, '_all_scripts', {}) or {})
+        taken.update(getattr(self, '_script_baseline', {}) or {})
+        rename: dict[str, str] = {}
+        for page in pages:
+            for ct in page.get('commands') or []:
+                if not (ct and ct[0] == '_label_marker' and len(ct) > 1):
+                    continue
+                old = str(ct[1])
+                if not old.upper().startswith('NULL_') or old in rename:
+                    continue
+                new = f'{script}_{old[5:]}'
+                n = 2
+                while new in taken or new in rename.values():
+                    new = f'{script}_{old[5:]}_{n}'
+                    n += 1
+                rename[old] = new
+        if not rename:
+            return
+        pat = re.compile(r'(?<![A-Za-z0-9_])('
+                         + '|'.join(re.escape(k) for k in rename)
+                         + r')(?![A-Za-z0-9_])')
+
+        def _fix(v):
+            return pat.sub(lambda m: rename[m.group(1)], v) \
+                if isinstance(v, str) else v
+        for page in pages:
+            page['commands'] = [
+                tuple(_fix(v) for v in ct) if ct else ct
+                for ct in (page.get('commands') or [])]
+        self._mw.log_message(
+            f'Event Editor: named {len(rename)} branch label(s) of the new '
+            f'script {script}')
 
     def _normalize_page_labels(self, obj: dict, entry_label: str,
                                pages: list | None = None) -> None:
@@ -12281,12 +13051,14 @@ class EventEditorTab(QWidget):
             if not sub_cmds and label not in scripts:
                 continue
             default_sublabels.append(label)
-            default_merged.append(('_label_marker', label))
-            default_merged.extend(sub_cmds)
             for ct in sub_cmds:
                 target = self._extract_goto_target(ct) if ct else None
                 if target and target not in visited_default:
                     queue.append(target)
+        default_sublabels = self._in_file_order(default_sublabels, scripts)
+        for label in default_sublabels[1:]:
+            default_merged.append(('_label_marker', label))
+            default_merged.extend(scripts.get(label, []))
 
         # If the default (fall-through) page has no meaningful body — only a
         # bare terminator like `end` — AND there are condition pages, the event
@@ -12434,6 +13206,7 @@ class EventEditorTab(QWidget):
     def _on_object_changed(self, idx):
         # The user picked a different event in the dropdown — save the CURRENT
         # UI back into its object first, then display the newly-selected one.
+        _log_selection(self, idx)
         self._collect_current()
         self._display_object(idx)
 
@@ -12722,6 +13495,21 @@ class EventEditorTab(QWidget):
             self._register_labels([name])
         self._update_obj_combo_label(idx)
         self._mark_dirty()
+
+    def _on_gfx_text_changed(self, text: str) -> None:
+        """Mark the map changed when the user gives the event a different Graphic.
+
+        Fires for every way the text changes -- picking from the list, Browse...,
+        typing. Showing an event (``_loading``) and re-selecting the graphic the
+        event already has are not changes: looking is not editing.
+        """
+        if self._loading:
+            return
+        if not (0 <= getattr(self, '_current_obj_idx', -1) < len(self._objects or [])):
+            return
+        obj = self._objects[self._current_obj_idx]
+        if str(text) != str(obj.get('graphics_id', '') or ''):
+            self._mark_dirty()
 
     def _on_gfx_changed(self, text):
         self._update_sprite(text)
@@ -13580,19 +14368,36 @@ class EventEditorTab(QWidget):
             # dict, cross-tab mirrors, save and navigation all see real
             # pokefirered commands (msgbox YESNO + compare/goto + sub-labels).
             base = page.get('_label') or (obj.get('script') or 'EventScript')
-            page['commands'] = desugar_choices(list(self._cmd_tuples), base)
+            page['commands'] = desugar_choices(
+                list(self._cmd_tuples), base,
+                taken=getattr(self, '_script_baseline', None))
         # Also capture any per-page State Appearance edits for this page.
         self._collect_page_appearance()
 
     def _normalize_local_id(self, raw: str) -> str:
-        """Turn whatever the user typed in the ID field into a VALID
-        LOCALID_<MAP>_<NAME> C constant (or '' if blank).
+        """The local_id the build can use for a STORED id (or '' if blank).
 
         The build turns an object's local_id into `#define <local_id> <index>`,
-        so a macro name that starts with a digit or has punctuation (e.g. the
-        user typing `001`) breaks the compile. This lets the user type a plain
-        word — `Jim` → `LOCALID_PEWTERCITY_JIM`, `001` → `LOCALID_PEWTERCITY_001` —
-        and keeps an already-valid `LOCALID_*` unchanged."""
+        so any valid C identifier works and is KEPT EXACTLY AS WRITTEN — the
+        project's scripts address the object by that name, and renaming it
+        (this used to turn every id not starting with LOCALID_ into
+        LOCALID_<MAP>_<NAME> on every save) broke them. Only an id the build
+        cannot use at all (`001`, `npc one`) is repaired, into
+        LOCALID_<MAP>_<NAME>; '' when nothing usable is left."""
+        raw = '' if raw is None else str(raw)
+        if not raw.strip():
+            return ''
+        if _C_IDENT_RE.fullmatch(raw):
+            return raw
+        return self._local_id_from_name(raw)
+
+    def _local_id_from_name(self, raw: str) -> str:
+        """Turn a plain word the user TYPED in the ID field (or a name derived
+        from a script label) into a LOCALID_<MAP>_<NAME> constant, or '' if
+        blank: `Jim` → `LOCALID_PEWTERCITY_JIM`, `001` →
+        `LOCALID_PEWTERCITY_001`. An already-valid `LOCALID_*` is unchanged.
+        Only for minting a NEW id — a stored id goes through
+        `_normalize_local_id`, which keeps it."""
         raw = (raw or '').strip()
         if not raw:
             return ''
@@ -14179,12 +14984,30 @@ class EventEditorTab(QWidget):
 
         Returns dicts of {severity, event, event_idx, cmd_idx, text}.
         """
+        from eventide.backend.eventide_utils import resugar_choices
+        from eventide.backend.scene_checks import scene_problems
         problems: list[dict] = []
         for idx, obj in enumerate(getattr(self, '_objects', None) or []):
             etype = obj.get('_event_type', 'object')
             name = self.obj_combo.itemText(idx) if idx < self.obj_combo.count() \
                 else (obj.get('script') or f'event {idx}')
             commands = self._commands_of(idx, obj)
+
+            # Mistakes the game never complains about. The open event is
+            # checked as it is shown, so a row can be pointed at; the others
+            # page by page, folded the same way.
+            if idx == self._current_obj_idx and self._cmd_tuples is not None:
+                scenes = [(list(self._cmd_tuples), True)]
+            else:
+                scenes = [(resugar_choices(p.get('commands', []) or []), False)
+                          for p in obj.get('_pages', []) or []]
+            for scene, exact in scenes:
+                for found in scene_problems(scene):
+                    problems.append({
+                        'severity': found['severity'], 'event': name,
+                        'event_idx': idx,
+                        'cmd_idx': found['cmd_idx'] if exact else None,
+                        'text': found['text']})
 
             if etype == 'coord' and obj.get('_stage_rows'):
                 # A staged trigger: the single-trigger checks mislead here
@@ -14271,8 +15094,10 @@ class EventEditorTab(QWidget):
         if not problems:
             lay.addWidget(QLabel(
                 'Nothing to report — every trigger fires and stops when '
-                'it should, every command has the values the build needs, and '
-                'no scene is sharing another’s steps.'))
+                'it should, every command has the values the build needs, '
+                'no scene is sharing another’s steps, no message is cut '
+                'short, nothing is left waiting after a warp, and every '
+                'locked scene lets go.'))
         else:
             counts = {}
             for p in problems:
@@ -14481,14 +15306,21 @@ class EventEditorTab(QWidget):
             f'⚠ {problem[1]}' if problem else '')
 
     def _update_resolved_local_id(self):
-        """Show the LOCALID_* constant the typed name will become."""
+        """Show the constant the ID box will be saved as: the stored id is
+        kept as it is (repaired only if the build cannot use it); a newly
+        typed name becomes LOCALID_<MAP>_<NAME>."""
         if not hasattr(self, 'obj_id_resolved_lbl'):
             return
         raw = self.obj_id_edit.text().strip()
         if not raw:
             self.obj_id_resolved_lbl.setText('')
             return
-        resolved = self._normalize_local_id(raw)
+        objs = getattr(self, '_objects', None) or []
+        idx = getattr(self, '_current_obj_idx', -1)
+        stored = (str(objs[idx].get('local_id', '') or '').strip()
+                  if 0 <= idx < len(objs) else '')
+        resolved = (self._normalize_local_id(raw) if raw == stored
+                    else self._local_id_from_name(raw))
         if resolved == raw:
             self.obj_id_resolved_lbl.setText(f'internal name: {resolved}')
         else:
@@ -14500,22 +15332,45 @@ class EventEditorTab(QWidget):
             return
         obj = self._objects[self._current_obj_idx]
         etype = obj.get('_event_type', 'object')
+
+        def _as_typed(picker) -> str:
+            # The box's value exactly as it stands — the display name mapped
+            # back to its constant, custom text untouched — i.e. WITHOUT the
+            # flag/variable rewrite selected_constant() applies. Compared with
+            # what was loaded into the box to tell a real edit from a look:
+            # that rewrite turns a stored "123" into FLAG_0x123 (a different
+            # flag) and "0x40FF" into VAR_0x40FF.
+            text = picker.currentText()
+            return (getattr(picker, '_display_to_raw', {}).get(text)
+                    or text).strip()
+
         if etype == 'coord':
             rows = self._current_coord_rows(obj)
             # Blank variable is left alone rather than written as an empty
             # string, which the build rejects. One counter drives every
             # stage of a stack, so the variable applies to all rows; the
             # value belongs to the stage the user is looking at.
-            var = self.trigger_var_picker.selected_constant().strip()
+            #
+            # A box still showing exactly what was loaded into it is not an
+            # edit, and writes nothing: canonicalising it on the way back
+            # turned a stored "0x40FF" into VAR_0x40FF and an int var_value
+            # into a string on a save where nobody touched the trigger.
+            var_shown = str(obj.get('var', '') or '').strip()
+            var_raw = _as_typed(self.trigger_var_picker)
+            var = (var_shown if var_raw == var_shown
+                   else self.trigger_var_picker.selected_constant().strip())
             if var:
-                for row in rows:
-                    row['var'] = var
+                if var != var_shown:
+                    for row in rows:
+                        row['var'] = var
                 pages = obj.get('_pages') or []
                 cur_row = (self._stage_page_row(
                     obj, pages[self._current_page_idx])
                     if 0 <= self._current_page_idx < len(pages) else obj)
-                cur_row['var_value'] = str(
-                    self.trigger_val_combo.selected_value()).strip() or '0'
+                val = str(self.trigger_val_combo.selected_value()).strip()
+                if (val != str(cur_row.get('var_value', '0')).strip()
+                        or ('var_value' not in cur_row and var != var_shown)):
+                    cur_row['var_value'] = val or '0'
             # Position and height layer are editable for triggers (Phase 1)
             # — the spinboxes show the real values, so writing them back is
             # a no-op until the user actually moves the trigger. A stack
@@ -14523,14 +15378,19 @@ class EventEditorTab(QWidget):
             # height layer stays per stage (vanilla legally mixes a 0
             # wildcard into a stack, and flattening that would change rows
             # nobody edited).
-            for row in rows:
-                row['x'] = self.x_spin.value()
-                row['y'] = self.y_spin.value()
+            # Written only when the box no longer shows what was loaded:
+            # looking at a trigger must not add an x/y/elevation key it never
+            # had, nor turn a stored "5" into 5.
+            for key, spin in (('x', self.x_spin), ('y', self.y_spin)):
+                if _spin_edited(spin, obj.get(key)):
+                    for row in rows:
+                        row[key] = spin.value()
             pages = obj.get('_pages') or []
             elev_row = (self._stage_page_row(
                 obj, pages[self._current_page_idx])
                 if 0 <= self._current_page_idx < len(pages) else obj)
-            elev_row['elevation'] = self.elev_spin.value()
+            if _spin_edited(self.elev_spin, elev_row.get('elevation', 3)):
+                elev_row['elevation'] = self.elev_spin.value()
         # Only write back editable properties for NPC object events
         if etype == 'object':
             # A clone mirrors an object that lives on ANOTHER map: it has no
@@ -14546,10 +15406,15 @@ class EventEditorTab(QWidget):
             # Only write local_id if non-empty.  An empty string causes
             # the build to fail with "local_id cannot be empty".  Objects
             # that never had a local_id should not get one added.
-            lid = self._normalize_local_id(self.obj_id_edit.text())
+            # The box still showing the stored id is not an edit: rewriting
+            # an existing custom id into LOCALID_<MAP>_<NAME> renamed the
+            # constant every script uses to address this object.
+            typed = self.obj_id_edit.text().strip()
+            lid = ('' if typed == str(obj.get('local_id', '') or '').strip()
+                   else self._local_id_from_name(typed))
             if lid:
                 obj['local_id'] = lid
-            elif 'local_id' in obj and not self.obj_id_edit.text().strip():
+            elif 'local_id' in obj and not typed:
                 # Field cleared — drop the id rather than write an empty one
                 # (an empty local_id fails the build).
                 obj.pop('local_id', None)
@@ -14561,29 +15426,43 @@ class EventEditorTab(QWidget):
                 self._save_position_to_script(
                     obj, self.x_spin.value(), self.y_spin.value())
             else:
-                obj['x'] = self.x_spin.value()
-                obj['y'] = self.y_spin.value()
+                for key, spin in (('x', self.x_spin), ('y', self.y_spin)):
+                    if _spin_edited(spin, obj.get(key)):
+                        obj[key] = spin.value()
 
-            obj['script'] = self.script_edit.text()
-            obj['graphics_id'] = self.gfx_combo.currentText()
+            # Each field below is written only when its box no longer shows
+            # what was loaded into it. Writing every box back added script /
+            # graphics_id / elevation keys to an object that was only LOOKED
+            # at, and retyped stored values.
+            if self.script_edit.text() != str(obj.get('script', '') or ''):
+                obj['script'] = self.script_edit.text()
+            if self.gfx_combo.currentText() != str(
+                    obj.get('graphics_id', '') or ''):
+                obj['graphics_id'] = self.gfx_combo.currentText()
             mv = self.movement_combo.currentText().strip()
-            if mv:
+            if mv and mv != str(obj.get('movement_type', '') or ''):
                 obj['movement_type'] = mv
 
             # Visibility flag. "0" is how map.json spells "no flag" — write
             # that rather than an empty string, which the build rejects.
-            flag = self.obj_flag_combo.selected_constant().strip()
-            obj['flag'] = flag if flag else '0'
-            obj['elevation'] = self.elev_spin.value()
+            # Untouched box (still showing what was loaded) writes nothing:
+            # the hex rewrite turned a stored decimal "123" into FLAG_0x123,
+            # a DIFFERENT flag, just by viewing the object.
+            raw_flag = str(obj.get('flag', '') or '')
+            flag_shown = '' if raw_flag in ('', '0', '0x0') else raw_flag
+            if _as_typed(self.obj_flag_combo) != flag_shown:
+                flag = self.obj_flag_combo.selected_constant().strip()
+                obj['flag'] = flag if flag else '0'
+            if _spin_edited(self.elev_spin, obj.get('elevation', 3)):
+                obj['elevation'] = self.elev_spin.value()
         elif etype == 'bg' and obj.get('type') == 'hidden_item':
-            data = self._hidden_item_panel.collect()
-            obj['item'] = data['item']
-            obj['flag'] = data['flag']
-            obj['quantity'] = data['quantity']
-            obj['x'] = data['x']
-            obj['y'] = data['y']
-            obj['elevation'] = data['elevation']
-            obj['underfoot'] = data['underfoot']
+            # Only the fields the user changed since the panel was filled.
+            panel = self._hidden_item_panel
+            data = panel.collect()
+            at_load = getattr(panel, '_collected_at_load', None) or {}
+            for key, value in data.items():
+                if key not in at_load or value != at_load[key]:
+                    obj[key] = value
 
     # ─────────────────────────────────────────────────────────────────────
     # Command editing (double-click to open dialog)
@@ -14672,7 +15551,24 @@ class EventEditorTab(QWidget):
             act_open_sound = menu.addAction(
                 f'Open in Sound Editor ({sound_const})')
 
+        # Entries a project plugin added for this kind of command
+        # (eventide/backend/command_actions.py). None are registered when the
+        # project has no plugins, so the menu is then exactly the above.
+        plugin_actions = []
+        if has_cmd:
+            from eventide.backend import command_actions
+            extra = command_actions.actions_for(self._cmd_tuples[idx],
+                                                self._current_map)
+            if extra:
+                menu.addSeparator()
+                for text, run in extra:
+                    plugin_actions.append((menu.addAction(text), run))
+
         action = menu.exec(self._cmd_list.mapToGlobal(pos))
+        for act, run in plugin_actions:
+            if action is act:
+                run()
+                return
         if action == act_undo:
             self._on_undo()
         elif action == act_redo:
@@ -14789,6 +15685,23 @@ class EventEditorTab(QWidget):
         # Label markers are not editable — they're structural dividers
         if cmd_tuple and cmd_tuple[0] == '_label_marker':
             return
+        # A choice block's first line opens the Show Choices dialog. A When
+        # line adds a command into its branch: what a user double-clicking
+        # an answer wants is to say what it does. The other choice lines are
+        # structure, not commands: a generic edit box would rewrite them
+        # into something the block cannot read back.
+        if cmd_tuple and cmd_tuple[0] == 'if_money':
+            self._edit_money_branch(idx)
+            return
+        if cmd_tuple and cmd_tuple[0] in _CHOICE_OPENERS:
+            self._edit_choices(idx)
+            return
+        if cmd_tuple and cmd_tuple[0] in _CHOICE_ARMS:
+            self._cmd_list.setCurrentRow(idx)
+            self._on_add_command()
+            return
+        if cmd_tuple and cmd_tuple[0] in _CHOICE_MARKERS:
+            return
         # Header-only commands (Lock, Face Player, Release All, End, …) have
         # nothing to edit — don't pop a useless "This command has no parameters"
         # dialog on double-click; just do nothing.
@@ -14896,9 +15809,13 @@ class EventEditorTab(QWidget):
             self._on_add_camera_sequence()
             return
 
-        # Show Choices: Yes/No inserts a four-marker branch block
-        if cmd == 'choice_yesno':
-            self._on_add_yesno_choice()
+        if cmd == 'if_money':
+            self._on_add_money_branch()
+            return
+        # Show Choices asks for the question and the answers, then inserts
+        # one branch per answer
+        if cmd in _CHOICE_OPENERS:
+            self._on_add_choices()
             return
 
         # For trainer battle variants, auto-scaffold text labels
@@ -14946,47 +15863,236 @@ class EventEditorTab(QWidget):
             f'Event Editor: added camera sequence ({len(commands)} commands, '
             f'{len(movements)} movement labels)')
 
-    def _on_add_yesno_choice(self):
-        """Insert an RPG-Maker-style Yes/No branch: Show Choices + When[Yes] +
-        When[No] + Branch End. The user fills each branch by selecting the
-        line inside it and adding commands. The question comes from a Text
-        command placed ABOVE the Show Choices line."""
-        block = [
-            ('choice_yesno',),
-            ('when_yes',),
-            ('when_no',),
-            ('branch_end',),
-        ]
+    # ── Show Choices ─────────────────────────────────────────────────
+    # The question is the message right above the block (plus the Wait for
+    # Message a menu needs to keep it on screen); the dialog shows and edits
+    # it with the answers, so the user never has to know which kind of
+    # message a choice needs.
+
+    def _question_above(self, at: int):
+        """(first row, message) of the question just above row *at*, or
+        (at, None) when there is none."""
+        cmds = self._cmd_tuples
+        k = at - 1
+        if 0 <= k < len(cmds) and cmds[k] and cmds[k][0] == 'waitmessage':
+            k -= 1
+        if 0 <= k < len(cmds) and cmds[k] and cmds[k][0] == 'message' \
+                and (len(cmds[k]) < 5 or cmds[k][4] in ('normal', 'raw')):
+            return k, cmds[k]
+        return at, None
+
+    @staticmethod
+    def _question_rows(old_rows: list, msg, text: str, yes_no: bool) -> list:
+        """The rows that ask *text*: a Yes/No message for a Yes/No box, a
+        message that stays open plus Wait for Message for a menu. Rows that
+        already say it the right way are kept exactly as they are."""
+        if not text:
+            return []
+        label = msg[1] if msg is not None and len(msg) > 1 else None
+        if yes_no:
+            want = [('message', label, text, 'MSGBOX_YESNO')]
+            if (msg is not None and len(old_rows) == 1 and msg[2] == text
+                    and len(msg) > 3 and msg[3] == 'MSGBOX_YESNO'
+                    and (len(msg) < 5 or msg[4] == 'normal')):
+                return list(old_rows)
+            return want
+        want = [('message', label, text, '', 'raw'), ('waitmessage',)]
+        if (msg is not None and len(old_rows) == 2 and msg[2] == text
+                and len(msg) > 4 and msg[4] == 'raw'):
+            return list(old_rows)
+        return want
+
+    def _on_add_choices(self):
+        """Ask for the question and answers, then insert the block with one
+        branch per answer. A message selected when this is used becomes the
+        question."""
+        idx = self._selected_cmd_idx()
+        at = idx + 1 if idx >= 0 else len(self._cmd_tuples)
+        q_start, msg = self._question_above(at)
+        dlg = _ShowChoicesDialog(self, question=msg[2] if msg else '')
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        if self._apply_choices(dlg, q_start, at, -1, msg, push_undo=False):
+            self._mw.log_message('Event Editor: added Show Choices')
+
+    # ── If the player has enough money ───────────────────────────────
+    # A two-branch block (has the money / has less). It is saved as the
+    # usual `checkmoney` + `goto_if_eq VAR_RESULT, FALSE` and reads back as
+    # the same block. Nothing is taken: charging is a Take Money command in
+    # the first branch, which the question says.
+
+    def _ask_money_amount(self, amount: int):
+        val, ok = QInputDialog.getInt(
+            self, 'If Player Has Enough Money',
+            'How much money does the player need?\n\n'
+            'If they have at least this much, the first branch runs.\n'
+            'If they have less, the second branch runs.\n\n'
+            'This does not take any money. To charge them, add a\n'
+            '"Take Money" command inside the first branch.',
+            amount, 0, 999999)
+        return val if ok else None
+
+    def _on_add_money_branch(self):
+        amount = self._ask_money_amount(100)
+        if amount is None:
+            return
+        block = [('if_money', str(amount)), ('when_yes',), ('when_no',),
+                 ('branch_end',)]
         idx = self._selected_cmd_idx()
         insert_at = idx + 1 if idx >= 0 else len(self._cmd_tuples)
         for i, ct in enumerate(block):
             self._add_list_item(ct, insert_at + i)
-        # select the When[Yes] line so the next command drops into the Yes branch
+        # the first branch is selected: the next command added goes there
         self._cmd_list.setCurrentRow(insert_at + 1)
         self._reindent_list()
         self._mark_dirty()
-        self._mw.log_message('Event Editor: added Yes/No choice block')
-        # nudge: if there's no message directly above, hint the user
-        above = self._cmd_tuples[insert_at - 1] if insert_at > 0 else None
-        if not (above and above[0] == 'message'):
+        self._mw.log_message('Event Editor: added If Player Has Enough Money')
+
+    def _edit_money_branch(self, idx: int) -> None:
+        """Change the amount. The rest of the check (how the file wrote it)
+        and both branches stay as they are."""
+        ct = self._cmd_tuples[idx]
+        amount = self._ask_money_amount(_safe_int(_money_amount(ct), 0))
+        if amount is None:
+            return
+        parts = [p.strip() for p in str(ct[1] if len(ct) > 1 else '0')
+                 .split(',')]
+        parts[0] = str(amount)
+        new = ('if_money', ', '.join(parts)) + tuple(ct[2:])
+        if new == tuple(ct):
+            return
+        self._push_undo()
+        self._cmd_tuples[idx] = new
+        self._refresh_item(idx)
+        self._reindent_list()
+        self._mark_dirty()
+
+    def _edit_choices(self, idx: int) -> None:
+        """Change a choice block's question, answers or B button.
+
+        A branch keeps its commands as long as its answer is still there
+        (answers are matched by position). An answer whose branch holds
+        commands cannot be removed here: the user is told to move or delete
+        those commands first, since deleting someone's commands is not this
+        dialog's call."""
+        end = self._choice_block_end(idx)
+        if end < 0:
             self._mw.log_message(
-                'Tip: add a "Show Message" command just above the Yes/No block '
-                '— its text becomes the question shown with the choice.')
+                'This "Show Choices" line has no "Branch End" to match it.')
+            return
+        header = self._cmd_tuples[idx]
+        q_start, msg = self._question_above(idx)
+        if header[0] == 'choice_yesno' and len(header) > 1:
+            # This one puts its Yes/No box up by itself, so the message
+            # above is not part of it and is left as it is.
+            q_start, msg = idx, None
+        if header[0] == 'choice_yesno':
+            dlg = _ShowChoicesDialog(self, question=msg[2] if msg else '',
+                                     answers=['Yes', 'No'])
+        else:
+            args = header[1] if len(header) > 1 else ''
+            dlg = _ShowChoicesDialog(
+                self, question=msg[2] if msg else '',
+                answers=_MULTICHOICE_OPTIONS.get(_menu_args(args)[2], []),
+                args=args, allow_b=_menu_allows_cancel(args))
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._apply_choices(dlg, q_start, idx, end, msg, push_undo=True)
+
+    def _apply_choices(self, dlg, q_start: int, head: int, end: int, msg,
+                       push_undo: bool) -> bool:
+        """Replace rows q_start..end (or insert at *head* when end is -1)
+        with the question and the block the dialog describes."""
+        from eventide.backend.eventide_utils import choice_block_arms
+        cmds = list(self._cmd_tuples)
+        yes_no = dlg.is_yes_no()
+        new_kind = 'choice_yesno' if yes_no else 'choice_menu'
+        q_rows = self._question_rows(cmds[q_start:head], msg, dlg.question(),
+                                     yes_no)
+
+        def _key(m):
+            if m[0] == 'when_yes':
+                return '0'
+            if m[0] == 'when_no':
+                return '1'
+            return str(m[1]) if len(m) > 1 else ''
+
+        if end >= 0:
+            arms, _e = choice_block_arms(cmds, head)
+            old_kind, end_marker = cmds[head][0], cmds[end]
+            old_names = {}
+            menu = (_MULTICHOICE_OPTIONS.get(_menu_args(cmds[head][1])[2])
+                    if old_kind == 'choice_menu' and len(cmds[head]) > 1
+                    else None)
+            for m, _b in arms:
+                old_names[_key(m)] = (
+                    _menu_option_name(m, menu) if m[0] == 'when_option'
+                    else ('Yes' if m[0] == 'when_yes' else 'No'))
+        else:
+            arms, old_kind, end_marker, old_names = [], None, None, {}
+        by_key = {_key(m): (m, b) for m, b in arms}
+        wanted = ['0', '1'] if yes_no else dlg.branch_values()
+        lost = [k for k, (_m, b) in by_key.items() if k not in wanted and b]
+        if lost:
+            names = ', '.join(f'"{old_names.get(k, k)}"' for k in lost)
+            QMessageBox.warning(
+                self, 'Show Choices',
+                f'The answer {names} would go away, but its branch still has '
+                f'commands in it.\n\nMove those commands somewhere else or '
+                f'delete them first, then change the answers again. Nothing '
+                f'was changed.')
+            return False
+        same = old_kind == new_kind
+        if yes_no and same and q_rows == cmds[q_start:head]:
+            block = [cmds[head]]        # as it was, its box place included
+        else:
+            block = [('choice_yesno',)] if yes_no else [('choice_menu',
+                                                         dlg.args())]
+        for k in wanted:
+            m, b = by_key.get(k, (None, []))
+            if m is None or not same:
+                m = ((('when_yes',) if k == '0' else ('when_no',)) if yes_no
+                     else ('when_option', k))
+            block.append(m)
+            block.extend(b)
+        block.append(end_marker if (end_marker is not None and same)
+                     else ('branch_end',))
+        if push_undo:
+            self._push_undo()
+        stop = end + 1 if end >= 0 else head
+        self._rebuild_cmd_list(cmds[:q_start] + q_rows + block + cmds[stop:])
+        # select the first answer's line: the next command added goes there
+        self._cmd_list.setCurrentRow(q_start + len(q_rows) + 1)
+        self._mark_dirty()
+        return True
 
     def _reindent_list(self):
         """Re-apply RMXP-style nesting indentation to every command row based
-        on choice/when/branch_end depth. Called after any structural change."""
+        on choice/when/branch_end depth. Called after any structural change.
+
+        A menu block's When lines are named here, from the menu its Show
+        Choices line picks — a single row cannot see its header."""
         depth = 0
+        menus: list = []            # option lists of the open blocks
         for i, ct in enumerate(self._cmd_tuples):
             head = ct[0] if ct else None
-            if head == 'choice_yesno':
+            if head in _CHOICE_OPENERS:
                 ind = depth
                 depth += 1
-            elif head in ('when_yes', 'when_no'):
+                if head == 'choice_menu':
+                    menus.append(_MULTICHOICE_OPTIONS.get(_menu_args(
+                        ct[1] if len(ct) > 1 else '')[2]))
+                elif head == 'if_money':
+                    menus.append(('money', _money_amount(ct)))
+                else:
+                    menus.append(None)
+            elif head in _CHOICE_ARMS:
                 ind = max(0, depth - 1)
             elif head == 'branch_end':
                 depth = max(0, depth - 1)
                 ind = depth
+                if menus:
+                    menus.pop()
             else:
                 ind = depth
             item = self._cmd_list.item(i)
@@ -14998,7 +16104,23 @@ class EventEditorTab(QWidget):
                 # deleting that copy would take a real command with it.
                 continue
             pad = '      ' * ind
-            base = _stringize(ct)
+            top = menus[-1] if menus else None
+            money = top if isinstance(top, tuple) else None
+            if head == 'when_option':
+                base = (': When ['
+                        + _menu_option_name(ct, top if not money else None)
+                        + ']')
+            elif head in ('when_yes', 'when_no') and money:
+                base = f': When [{_money_arm_name(head, money[1])}]'
+            else:
+                base = _stringize(ct)
+            if head == 'choice_yesno' and self._question_above(i)[1] is None:
+                base += _NO_QUESTION_NOTE
+            if head in _CHOICE_ARMS:
+                nxt = (self._cmd_tuples[i + 1]
+                       if i + 1 < len(self._cmd_tuples) else None)
+                if not nxt or nxt[0] in _CHOICE_ARMS or nxt[0] == 'branch_end':
+                    base += _EMPTY_BRANCH_HINT
             item.setText('\n'.join(pad + ln for ln in base.split('\n')))
         self._update_release_warning()
 
@@ -15181,7 +16303,8 @@ class EventEditorTab(QWidget):
         * A Label row goes on its own. The commands under it stay, and now
           belong to the label above.
         * A Show Choices line, or any of its When Yes / When No / Branch End
-          lines, removes the WHOLE Yes/No block — a block missing one of those
+          lines (or a menu's When lines), removes the WHOLE block — a block
+          missing one of those
           lines cannot be saved. These used to refuse; a row that cannot be
           deleted is not allowed in this editor.
         * A Yes/No line whose block is already broken (no matching partner)
@@ -15191,8 +16314,9 @@ class EventEditorTab(QWidget):
         if idx < 0 or idx >= len(self._cmd_tuples):
             return []
         head = self._cmd_tuples[idx][0] if self._cmd_tuples[idx] else None
-        if head in ('choice_yesno', 'when_yes', 'when_no', 'branch_end'):
-            start = idx if head == 'choice_yesno' else self._choice_block_start(idx)
+        if head in _CHOICE_MARKERS:
+            start = (idx if head in _CHOICE_OPENERS
+                     else self._choice_block_start(idx))
             end = self._choice_block_end(start) if start >= 0 else -1
             if start >= 0 and end >= idx:
                 return list(range(start, end + 1))
@@ -15206,7 +16330,7 @@ class EventEditorTab(QWidget):
             h = self._cmd_tuples[j][0] if self._cmd_tuples[j] else None
             if h == 'branch_end':
                 depth += 1
-            elif h == 'choice_yesno':
+            elif h in _CHOICE_OPENERS:
                 if depth == 0:
                     return j
                 depth -= 1
@@ -15246,7 +16370,7 @@ class EventEditorTab(QWidget):
         depth = 0
         for j in range(start + 1, len(self._cmd_tuples)):
             h = self._cmd_tuples[j][0] if self._cmd_tuples[j] else None
-            if h == 'choice_yesno':
+            if h in _CHOICE_OPENERS:
                 depth += 1
             elif h == 'branch_end':
                 if depth == 0:
@@ -15272,10 +16396,10 @@ class EventEditorTab(QWidget):
             head = self._cmd_tuples[r][0] if self._cmd_tuples[r] else None
             if head == '_label_marker':
                 continue
-            if head in ('when_yes', 'when_no', 'branch_end'):
+            if head in _CHOICE_ARMS or head == 'branch_end':
                 refused = True
                 continue
-            if head == 'choice_yesno':
+            if head in _CHOICE_OPENERS:
                 end = self._choice_block_end(r)
                 if end < 0:
                     refused = True
@@ -15285,7 +16409,7 @@ class EventEditorTab(QWidget):
             out.add(r)
         if refused and not out:
             self._mw.log_message(
-                'Drag the "Show Choices" line to move the whole Yes/No block.')
+                'Drag the "Show Choices" line to move the whole choice block.')
         return sorted(out)
 
     def _on_rows_move_requested(self, rows, dest: int):
@@ -15349,20 +16473,23 @@ class EventEditorTab(QWidget):
         # block the editor can no longer make sense of, so the same structural
         # rules apply here as to deleting and dragging: the whole block, or
         # nothing.
-        if head in ('when_yes', 'when_no', 'branch_end'):
+        if head in _CHOICE_ARMS or head == 'branch_end':
             self._mw.log_message(
-                'Duplicate the "Show Choices" line to copy the whole Yes/No '
+                'Duplicate the "Show Choices" line to copy the whole choice '
                 'block.')
             return
         block = [self._cmd_tuples[idx]]
-        if head == 'choice_yesno':
+        if head in _CHOICE_OPENERS:
             end = self._choice_block_end(idx)
             if end < 0:
                 self._mw.log_message(
                     'This "Show Choices" line has no "Branch End" to match it, '
                     'so the editor cannot tell what to copy.')
                 return
-            block = [self._cmd_tuples[j] for j in range(idx, end + 1)]
+            # the copy gets its own branch labels on save
+            from eventide.backend.eventide_utils import forget_choice_labels
+            block = forget_choice_labels(
+                [self._cmd_tuples[j] for j in range(idx, end + 1)])
         self._push_undo()
         insert_at = idx + len(block)
         for i, ct in enumerate(block):
@@ -15385,6 +16512,14 @@ class EventEditorTab(QWidget):
         # Direct goto/call — target is arg[1]
         if cmd in ('goto', 'call') and len(cmd_tuple) > 1:
             return str(cmd_tuple[1]).strip()
+
+        # `case VALUE, LABEL` (after `switch`) is a jump like goto_if_eq. Not
+        # following it left every option of a menu outside the page, so a
+        # Show Choices menu block could not be read back after a save.
+        if cmd == 'case' and len(cmd_tuple) > 1:
+            parts = [p.strip() for p in
+                     ','.join(str(a) for a in cmd_tuple[1:]).split(',')]
+            return parts[-1] if len(parts) > 1 and parts[-1] else None
 
         # Conditional variants — target is the LAST argument. Two parsed
         # shapes exist: dedicated regexes split some variants into
@@ -15752,6 +16887,9 @@ class EventEditorTab(QWidget):
         if not pasted:
             return
         pasted, copied_moves = self._privatise_pasted_movements(pasted)
+        # A pasted choice block gets its own branch labels on save.
+        from eventide.backend.eventide_utils import forget_choice_labels
+        pasted = forget_choice_labels(pasted)
 
         self._push_undo()
         idx = self._selected_cmd_idx()
@@ -17582,27 +18720,41 @@ class EventEditorTab(QWidget):
 
         self._load_map(map_dir)
 
-        # Find the event that owns this label
+        # Find the event that owns this label (steps 1-3)
+        where = self._select_label_owner(label)
+        if where is not None:
+            self._mw.log_message(
+                f'Find Script: navigated to {label}{where[1]} in {map_name}')
+            return
+
+        # 4. Label is in this map's scripts.inc but not attached to an event
+        #    (orphaned or map-level script). Still loaded the right map.
+        self._mw.log_message(
+            f'Find Script: loaded {map_name} — label "{label}" '
+            f'found in scripts.inc but not attached to a visible event.')
+
+    def _select_label_owner(self, label: str):
+        """Select the event (and page) of the loaded map that runs *label*.
+
+        Returns (first command index of the label on that page, how it was
+        found: '' / ' (page N)' / ' (inline in page N)'), or None.
+        1. an event's script is the label; 2. a page's label is; 3. an
+        inline sub-label marker inside a page's commands.
+        """
         # 1. Direct match: event's script field == label
         for i, obj in enumerate(self._objects):
             if obj.get('script') == label:
                 self.obj_combo.setCurrentIndex(i)
-                self._mw.log_message(
-                    f'Find Script: navigated to {label} in {map_name}')
-                return
+                return 0, ''
 
         # 2. Check page labels on each event
         for i, obj in enumerate(self._objects):
             for pi, page in enumerate(obj.get('_pages', [])):
-                page_label = page.get('_label', '')
-                if page_label == label:
+                if page.get('_label', '') == label:
                     self.obj_combo.setCurrentIndex(i)
                     if pi > 0:
                         self.page_tabs.setCurrentIndex(pi)
-                    self._mw.log_message(
-                        f'Find Script: navigated to {label} '
-                        f'(page {pi + 1}) in {map_name}')
-                    return
+                    return 0, f' (page {pi + 1})'
 
         # 3. Check inline sub-labels inside page commands
         for i, obj in enumerate(self._objects):
@@ -17613,16 +18765,117 @@ class EventEditorTab(QWidget):
                         self.obj_combo.setCurrentIndex(i)
                         if pi > 0:
                             self.page_tabs.setCurrentIndex(pi)
-                        self._mw.log_message(
-                            f'Find Script: navigated to {label} '
-                            f'(inline in page {pi + 1}) in {map_name}')
-                        return
+                        start = next(
+                            (ci + 1 for ci, c in enumerate(self._cmd_tuples)
+                             if c and c[0] == '_label_marker'
+                             and len(c) > 1 and c[1] == label), 0)
+                        return start, f' (inline in page {pi + 1})'
+        return None
 
-        # 4. Label is in this map's scripts.inc but not attached to an event
-        #    (orphaned or map-level script). Still loaded the right map.
+    def open_script_location(self, path, line: int) -> bool:
+        """Public API: show the command written on *line* of a script file.
+
+        Opens the map that owns the line (a shared script opens the first map
+        that uses it), selects the event and page that run the line's label,
+        and selects the command. The map already open is never reloaded, so
+        its unsaved edits stay; changing map asks the usual unsaved-changes
+        question first. Says why and returns False when it cannot.
+        """
+        from pathlib import Path
+        if not self._root_dir:
+            return False
+        path = Path(path)
+        title = 'Open Script Line'
+        try:
+            lines = path.read_text(encoding='utf-8',
+                                   errors='replace').splitlines()
+        except OSError:
+            QMessageBox.information(self, title, f'{path.name} could not be read.')
+            return False
+        if not 1 <= line <= len(lines):
+            QMessageBox.information(
+                self, title, f'{path.name} has no line {line} any more.')
+            return False
+
+        def key(text):
+            code = text.split('@')[0].strip()
+            if not code or code.endswith(':') or code.startswith('.'):
+                return None
+            parts = code.split(None, 1)
+            args = re.sub(r'\s*,\s*', ', ', parts[1].strip()) if len(parts) > 1 else ''
+            return parts[0], args
+
+        want = key(lines[line - 1])
+        label, label_line = '', 0
+        for n in range(line - 1, -1, -1):
+            m = re.match(r'^\s*([A-Za-z_]\w*)::?\s*(?:@.*)?$', lines[n])
+            if m:
+                label, label_line = m.group(1), n
+                break
+        if want is None or not label:
+            QMessageBox.information(
+                self, title, f'Line {line} of {path.name} is not a command '
+                             f'inside a script.')
+            return False
+        nth = sum(1 for n in range(label_line + 1, line - 1)
+                  if key(lines[n]) == want)
+
+        parts = path.resolve().parts
+        map_name = ''
+        for i, part in enumerate(parts[:-1]):
+            if part == 'maps' and i > 0 and parts[i - 1] == 'data':
+                map_name = parts[i + 1]
+                break
+        if not map_name:
+            map_name = self._find_map_referencing_label(label) or ''
+        if not map_name:
+            QMessageBox.information(
+                self, title, f'{label} is not run by any map event, so '
+                             f'EVENTide has nowhere to show it.')
+            return False
+
+        if map_name != self._current_map:
+            map_dir = self._root_dir / 'data' / 'maps' / map_name
+            if not (map_dir / 'map.json').is_file():
+                QMessageBox.information(self, title,
+                                        f'Map {map_name} has no map.json.')
+                return False
+            if not self._check_unsaved_before_map_switch():
+                return False
+            self._load_map(map_dir)
+
+        where = self._select_label_owner(label)
+        if where is None:
+            QMessageBox.information(
+                self, title, f'{map_name} is open, but no event on it runs '
+                             f'{label}.')
+            return False
+        seen = 0
+        for ci in range(where[0], len(self._cmd_tuples)):
+            cmd = self._cmd_tuples[ci]
+            if not cmd or cmd[0] == '_label_marker':
+                if ci > where[0] and cmd and cmd[0] == '_label_marker':
+                    break
+                continue
+            text = ' '.join(str(p) for p in cmd[1:] if p is not None)
+            if (str(cmd[0]), re.sub(r'\s*,\s*', ', ', text.strip())) == want:
+                if seen == nth:
+                    self._cmd_list.setCurrentRow(ci)
+                    self._cmd_list.scrollToItem(self._cmd_list.item(ci))
+                    self._cmd_list.setFocus()
+                    self._mw.log_message(
+                        f'Opened {path.name}:{line} ({label}) in {map_name}.')
+                    _log.debug('JUMP %s:%s -> %s event #%s page %s row %s',
+                               path.name, line, map_name,
+                               self.obj_combo.currentIndex(),
+                               self.page_tabs.currentIndex(), ci)
+                    self.event_shown.emit(map_name)
+                    return True
+                seen += 1
         self._mw.log_message(
-            f'Find Script: loaded {map_name} — label "{label}" '
-            f'found in scripts.inc but not attached to a visible event.')
+            f'Opened {label} in {map_name}; line {line} of {path.name} is not '
+            f'one of its commands as shown (it may be inside a branch).')
+        return True
 
     def _find_map_referencing_label(self, label: str) -> str | None:
         """Search map.json files for an event that references this label."""
@@ -18151,7 +19404,7 @@ class EventEditorTab(QWidget):
         sign_menu = menu.addMenu('Signs && BG Events')
         sign_menu.addAction('Simple Sign — displays a message',
                             lambda: self._create_sign_simple(obj, script))
-        sign_menu.addAction('Hidden Item Script — finditem with custom script',
+        sign_menu.addAction('Hidden Item Script — gives an item once (flag-gated)',
                             lambda: self._create_sign_hidden_item(obj, script))
 
         # ── Map/Warp Templates ───────────────────────────────────────
@@ -18381,11 +19634,19 @@ class EventEditorTab(QWidget):
         if not p or not p.is_file():
             return {}
         try:
-            data = json.loads(p.read_text(encoding='utf-8'))
-        except Exception:
+            # utf-8-sig: Notepad saves with a byte-order mark, and plain
+            # utf-8 then failed to parse the whole store.
+            data = json.loads(p.read_text(encoding='utf-8-sig'))
+        except Exception as e:
+            # Shown as empty here; _save_page_templates refuses to write
+            # over a store it cannot read, so nothing is ever lost by this.
+            self._mw.log_message(
+                f'Event Editor: could not read {p.name}: {e}')
+            return {}
+        if not isinstance(data, dict):
             return {}
         out = {}
-        for name, entry in (data or {}).items():
+        for name, entry in data.items():
             if isinstance(entry, dict):
                 rows = [c for c in (entry.get('commands') or [])
                         if isinstance(c, list)]
@@ -18399,28 +19660,82 @@ class EventEditorTab(QWidget):
         return out
 
     def _save_page_templates(self, templates: dict) -> bool:
-        """Write the store back, keeping the bare-list shape where possible.
+        """Write *templates* into the store, MERGED with what is on disk.
 
-        A template with no properties is written exactly as it always was, so
-        saving one template never reformats the others.
+        The store is a USER DOCUMENT. *templates* comes from
+        ``_load_page_templates``, which normalises (drops keys it does not
+        know, rows that are not lists, properties outside the whitelist), so
+        writing it out directly rewrote every entry. Instead the file is
+        re-read and only what the caller actually changed is touched:
+
+        * an entry equal to what was loaded is kept exactly as stored;
+        * a changed or new entry is written (keeping any extra keys an
+          existing entry had); a name missing from *templates* is removed;
+        * order is kept, new names go at the end.
+
+        If the file exists but cannot be read (a syntax slip in a hand edit),
+        NOTHING is written: the old code read it as empty and the next save
+        replaced the whole store with the one new template.
         """
         p = self._page_templates_path()
         if not p:
             return False
+        raw: dict = {}
+        bom = False
+        if p.is_file():
+            try:
+                text = p.read_bytes().decode('utf-8')
+                bom = text.startswith('﻿')
+                raw = json.loads(text.lstrip('﻿'))
+                if not isinstance(raw, dict):
+                    raise ValueError('the file does not hold a list of '
+                                     'named templates')
+            except Exception as e:
+                QMessageBox.warning(
+                    self, 'Templates',
+                    f'Your templates file could not be read, so nothing was '
+                    f'saved — saving now would overwrite the templates already '
+                    f'in it.\n\n{p}\n\n{e}\n\nFix the file (or move it '
+                    f'somewhere else) and try again.')
+                return False
+        def _store_entry(entry, old):
+            # Bare-list shape when there are no properties and the stored
+            # entry had no other keys; otherwise a dict keeping every key of
+            # the stored entry it replaces.
+            if isinstance(entry, dict):
+                cmds = entry.get('commands') or []
+                props = entry.get('properties') or {}
+            else:
+                cmds, props = entry, {}
+            rows = [list(c) for c in cmds]
+            extra = ({k: v for k, v in old.items()
+                      if k not in ('commands', 'properties')}
+                     if isinstance(old, dict) else {})
+            if not props and not extra:
+                return rows
+            new = dict(extra)
+            new['commands'] = rows
+            if props:
+                new['properties'] = props
+            return new
+
+        loaded = self._load_page_templates()
         try:
             serializable = {}
+            for n, old in raw.items():
+                if n not in templates:
+                    continue                    # deleted by the caller
+                entry = templates[n]
+                if (n in loaded and self._template_parts(entry)
+                        == self._template_parts(loaded[n])):
+                    serializable[n] = old       # untouched: kept verbatim
+                    continue
+                serializable[n] = _store_entry(entry, old)
             for n, entry in templates.items():
-                if isinstance(entry, dict):
-                    cmds = entry.get('commands') or []
-                    props = entry.get('properties') or {}
-                else:
-                    cmds, props = entry, {}
-                rows = [list(c) for c in cmds]
-                if props:
-                    serializable[n] = {'commands': rows, 'properties': props}
-                else:
-                    serializable[n] = rows
-            p.write_text(json.dumps(serializable, indent=2, ensure_ascii=False),
+                if n not in raw:
+                    serializable[n] = _store_entry(entry, None)
+            out = json.dumps(serializable, indent=2, ensure_ascii=False)
+            p.write_text(('﻿' if bom else '') + out,
                          encoding='utf-8', newline='\n')
             return True
         except Exception as e:
@@ -18718,7 +20033,8 @@ class EventEditorTab(QWidget):
             return
         # Templates are stored as the page's raw primitives; the list shows
         # the display form (Show Choices blocks), exactly like _display_page.
-        cmds = resugar_choices(cmds)
+        from eventide.backend.eventide_utils import forget_choice_labels
+        cmds = forget_choice_labels(resugar_choices(cmds))
 
         idx = self._selected_cmd_idx()
         insert_at = idx + 1 if idx >= 0 else len(self._cmd_tuples)
@@ -18909,12 +20225,23 @@ class EventEditorTab(QWidget):
         dlg.exec()
 
     def _create_npc_talker(self, obj, script):
-        """Simple NPC that says one message."""
+        """Simple NPC that says one message.
+
+        lock / faceplayer / msgbox / release / end, every step visible — the
+        long form of vanilla's ``msgbox X, MSGBOX_NPC`` (Std_MsgboxNPC does
+        the same lock, face, release internally). It used to be a lone
+        MSGBOX_NPC line with no ``end``, which read as a broken script.
+        Guard: tests/test_eventide_builtin_templates.py.
+        """
         text_label = f'{script}_Text'
         placeholder = 'Hello there!$'
 
         cmds = [
-            ('message', text_label, placeholder, 'MSGBOX_NPC'),
+            ('lock',),
+            ('faceplayer',),
+            ('message', text_label, placeholder, 'MSGBOX_DEFAULT'),
+            ('release',),
+            ('end',),
         ]
         obj['_pages'] = [{'commands': cmds, '_label': script,
                           '_short_label': script.split('_')[-1]}]
@@ -18946,6 +20273,7 @@ class EventEditorTab(QWidget):
             ('faceplayer',),
             ('message', text_label, placeholder, 'MSGBOX_DEFAULT'),
             ('release',),
+            ('end',),
         ]
         obj['_pages'] = [{'commands': cmds, '_label': script,
                           '_short_label': script.split('_')[-1]}]
@@ -19070,7 +20398,16 @@ class EventEditorTab(QWidget):
             f'  Post-battle: {post_label}')
 
     def _create_npc_item_giver(self, obj, script):
-        """NPC that gives an item once, using a flag to track it."""
+        """NPC that gives an item once, using a flag to track it.
+
+        Vanilla shape (OneIsland_KindleRoad_EmberSpa RockSmashMan, and
+        CeladonCity_Condominiums_1F for the bag-full check): lock, faceplayer,
+        goto_if_set <flag> to the already-got page, msgbox, ``giveitem``
+        (shows "obtained" and the fanfare), bail to EventScript_BagIsFull on
+        a full bag BEFORE the flag is set, setflag, release, end. It used to
+        have no lock/faceplayer/release and gave the item silently with
+        ``additem``, setting the flag even when the bag was full.
+        """
         flags = self._find_unused_flags(1)
         if not flags:
             QMessageBox.warning(self, 'New NPC Script',
@@ -19088,15 +20425,21 @@ class EventEditorTab(QWidget):
                             'I hope that item is useful to you!$')
 
         main_cmds = [
+            ('lock',),
+            ('faceplayer',),
             ('goto_if_set', flag, label_done),
             ('message', text_give, 'Here, take this!$', 'MSGBOX_DEFAULT'),
-            ('additem', 'ITEM_POTION, 1'),
+            ('giveitem', 'ITEM_POTION'),
+            ('goto_if_eq', 'VAR_RESULT', 'FALSE', 'EventScript_BagIsFull'),
             ('setflag', flag),
+            ('release',),
             ('end',),
         ]
         done_cmds = [
             ('message', text_done,
-             'I hope that item is useful to you!$', 'MSGBOX_NPC'),
+             'I hope that item is useful to you!$', 'MSGBOX_DEFAULT'),
+            ('release',),
+            ('end',),
         ]
 
         obj['_pages'] = [
@@ -19138,14 +20481,23 @@ class EventEditorTab(QWidget):
         self._register_text(text_after,
                             "Things are different now!$")
 
+        # Same lock / faceplayer / goto_if_set / release / end shape as the
+        # item giver; the old version ended both pages on a bare MSGBOX_NPC
+        # line with no visible end.
         main_cmds = [
+            ('lock',),
+            ('faceplayer',),
             ('goto_if_set', flag, label_after),
             ('message', text_before,
-             "I'm waiting for something to happen...$", 'MSGBOX_NPC'),
+             "I'm waiting for something to happen...$", 'MSGBOX_DEFAULT'),
+            ('release',),
+            ('end',),
         ]
         after_cmds = [
             ('message', text_after,
-             "Things are different now!$", 'MSGBOX_NPC'),
+             "Things are different now!$", 'MSGBOX_DEFAULT'),
+            ('release',),
+            ('end',),
         ]
 
         obj['_pages'] = [
@@ -19190,7 +20542,16 @@ class EventEditorTab(QWidget):
         self._mw.log_message(f'Event Editor: created sign script for {script}')
 
     def _create_sign_hidden_item(self, obj, script):
-        """Hidden item pickup — invisible item on a BG event tile."""
+        """Hidden item pickup — invisible item on a BG event tile, given once.
+
+        NOT ``finditem``: Std_FindItem ends in ``removeobject VAR_LAST_TALKED``,
+        and a BG event never sets VAR_LAST_TALKED, so it removed (and
+        permanently hid) whichever NPC the player last spoke to. The old
+        version also claimed a flag and never used it, so the item could be
+        collected forever. Now: sign-style lockall / releaseall (as
+        Std_MsgboxSign), goto_if_set to an empty page once found, ``giveitem``
+        with the vanilla bag-full check, setflag.
+        """
         items = sorted(ConstantsManager.ITEMS)
         if not items:
             QMessageBox.warning(self, 'Hidden Item',
@@ -19215,34 +20576,54 @@ class EventEditorTab(QWidget):
                                 'No unused flags available (FLAG_UNUSED_*).')
             return
         flag = flags[0]
+        label_empty = f'{script}_Empty'
 
         cmds = [
-            ('finditem', item_const),
+            ('lockall',),
+            ('goto_if_set', flag, label_empty),
+            ('giveitem', item_const),
+            ('goto_if_eq', 'VAR_RESULT', 'FALSE', 'EventScript_BagIsFull'),
+            ('setflag', flag),
+            ('releaseall',),
             ('end',),
         ]
-        obj['_pages'] = [{'commands': cmds, '_label': script,
-                          '_short_label': script.split('_')[-1]}]
-        self._register_labels([script])
+        empty_cmds = [
+            ('releaseall',),
+            ('end',),
+        ]
+        obj['_pages'] = [
+            {'commands': cmds, '_label': script,
+             '_short_label': script.split('_')[-1]},
+            {'commands': empty_cmds, '_label': label_empty,
+             '_short_label': 'Empty'},
+        ]
+        self._register_labels([script, label_empty])
         self._refresh_current_object()
         self._mark_dirty()
         item_name = _resolve_name(item_const)
         self._mw.log_message(
             f'Event Editor: created hidden item script for {script} '
-            f'(item: {item_name})')
+            f'(item: {item_name}, flag: {flag})')
 
     # ─────────────────────────────────────────────────────────────────────
     # Map / Warp templates
     # ─────────────────────────────────────────────────────────────────────
 
     def _create_door_warp(self, obj, script):
-        """Door warp — plays door open/close, then warps the player."""
+        """Door warp — door animation, step in, then warp.
+
+        ``warpdoor`` is the engine's own door warp (ScrCmd_warpdoor ->
+        DoDoorWarp: door opens, player steps up into it). The old version
+        called ``special DoFallWarp`` — the fall-through-a-hole warp — with
+        a destination of 0/0 and a movement label vanilla does not have.
+        Ends like vanilla's scripted warps (OneIsland: warp, waitstate,
+        releaseall, end).
+        """
         cmds = [
             ('lockall',),
-            ('applymovement', 'OBJ_EVENT_ID_PLAYER, Common_Movement_WalkInPlace'),
-            ('waitmovement', '0'),
-            ('setvar', 'VAR_0x8004, 0'),
-            ('setvar', 'VAR_0x8005, 0'),
-            ('special', 'DoFallWarp'),
+            ('warpdoor', 'MAP_PALLET_TOWN', '0'),
+            ('waitstate',),
+            ('releaseall',),
             ('end',),
         ]
         obj['_pages'] = [{'commands': cmds, '_label': script,
@@ -19254,16 +20635,21 @@ class EventEditorTab(QWidget):
         QMessageBox.information(
             self, 'Door Warp Created',
             f'Created door warp script:\n\n'
-            f'Edit the warp destination by changing the\n'
-            f'VAR_0x8004 (map) and VAR_0x8005 (warp ID)\n'
-            f'values, or replace with a direct warp command.')
+            f'Double-click the door warp command to change the\n'
+            f'destination map and warp ID (or X/Y coordinates).')
 
     def _create_cave_warp(self, obj, script):
-        """Simple warp with no door animation."""
+        """Simple warp with no door animation.
+
+        FiveIsland_LostCave_Room10 shape: warp, waitstate, releaseall, end.
+        The old ``warp MAP, 0, 5, 5`` gave a warp ID AND coordinates; the
+        engine uses the warp ID and ignores the X/Y, so the 5, 5 did nothing.
+        """
         cmds = [
             ('lockall',),
-            ('warp', 'MAP_PALLET_TOWN, 0, 5, 5'),
+            ('warp', 'MAP_PALLET_TOWN', '0'),
             ('waitstate',),
+            ('releaseall',),
             ('end',),
         ]
         obj['_pages'] = [{'commands': cmds, '_label': script,
@@ -19285,11 +20671,19 @@ class EventEditorTab(QWidget):
     def _create_nurse_wrapper(self, obj, script):
         """Nurse NPC — heals the party. pokefirered has no
         STD_POKEMON_CENTER_NURSE (pokeemerald constant); it uses the shared
-        EventScript_PkmnCenterNurse, which handles lock / heal / goodbye."""
+        EventScript_PkmnCenterNurse.
+
+        That script ends every path in ``return``, so it must be CALLED and
+        followed by release / end, exactly as
+        ViridianCity_PokemonCenter_1F_EventScript_Nurse does. The old
+        ``goto`` reached a return with nothing to return to, so the script
+        stopped without ``release``."""
         cmds = [
             ('lock',),
             ('faceplayer',),
-            ('goto', 'EventScript_PkmnCenterNurse'),
+            ('call', 'EventScript_PkmnCenterNurse'),
+            ('release',),
+            ('end',),
         ]
         obj['_pages'] = [{'commands': cmds, '_label': script,
                           '_short_label': script.split('_')[-1]}]
@@ -19313,43 +20707,77 @@ class EventEditorTab(QWidget):
         self._mw.log_message(f'Event Editor: created PC script for {script}')
 
     def _create_mart_wrapper(self, obj, script):
-        """Mart NPC — opens a shop with an editable item list."""
+        """Mart NPC — opens a shop, with its item list written alongside.
+
+        ViridianCity_Mart_EventScript_Clerk + ViridianCity_Mart_Items:
+        lock, faceplayer, ``message`` + ``waitmessage`` (the greeting stays
+        up while the shop opens), pokemart, a goodbye msgbox, release, end,
+        then ``.align 2`` and the ``.2byte`` list closed by ITEM_NONE.
+
+        The old version never wrote the item list, so the build failed on an
+        undefined label until the user hand-wrote one; and its greeting was
+        a msgbox, which waits for a button press before the shop opens.
+        """
         text_label = f'{script}_Text'
+        bye_label = f'{script}_Text_Bye'
         mart_label = f'{script}_Mart'
-        self._register_text(text_label, 'Welcome! How may I help you?$')
+        greeting = 'Hi, there!\\nMay I help you?$'
+        goodbye = 'Please come again!$'
+        self._register_text(text_label, greeting)
+        self._register_text(bye_label, goodbye)
 
         cmds = [
             ('lock',),
             ('faceplayer',),
-            ('message', text_label, 'Welcome! How may I help you?$',
-             'MSGBOX_DEFAULT'),
+            ('message', text_label, greeting, '', 'raw'),
+            ('waitmessage',),
             ('pokemart', mart_label),
+            ('message', bye_label, goodbye, 'MSGBOX_DEFAULT'),
             ('release',),
             ('end',),
+            # The list that follows is read as halfwords: it must start on
+            # an even address, so the align sits at the end of this block,
+            # right before the list's label (as vanilla writes it).
+            ('.align', '2'),
         ]
-        obj['_pages'] = [{'commands': cmds, '_label': script,
-                          '_short_label': script.split('_')[-1]}]
-        self._register_labels([script])
+        item_cmds = [
+            ('.2byte', 'ITEM_POKE_BALL'),
+            ('.2byte', 'ITEM_POTION'),
+            ('.2byte', 'ITEM_NONE'),
+        ]
+        obj['_pages'] = [
+            {'commands': cmds, '_label': script,
+             '_short_label': script.split('_')[-1]},
+            {'commands': item_cmds, '_label': mart_label,
+             '_short_label': 'Mart'},
+        ]
+        self._register_labels([script, mart_label])
         self._refresh_current_object()
         self._mark_dirty()
         self._mw.log_message(f'Event Editor: created mart script for {script}')
         QMessageBox.information(
             self, 'Mart Created',
             f'Created mart script:\n\n'
-            f'The mart item list label is: {mart_label}\n'
-            f'You will need to define the item list in your\n'
-            f'scripts.inc file as a .align 2 / .2byte block.')
+            f'The items for sale are on the "{mart_label}" page,\n'
+            f'one Data line per item. Keep ITEM_NONE as the\n'
+            f'last line: it marks the end of the list.')
 
     # ─────────────────────────────────────────────────────────────────────
     # Field object templates (Cut/Rock Smash/Strength)
     # ─────────────────────────────────────────────────────────────────────
 
     def _create_field_cut(self, obj, script):
-        """Cut tree — standard cuttable tree script."""
+        """Cut tree — hands over to the shared EventScript_CutTree.
+
+        Vanilla points a cut tree's script straight at EventScript_CutTree
+        (e.g. CeladonCity map.json); that script does its own lockall, badge
+        and party checks, and ends itself, so a ``goto`` is all the wrapper
+        needs. The old version ran ``special EventScript_CutTree``: ``special``
+        only calls engine functions listed in data/specials.inc, so the
+        project failed to build (no SPECIAL_EventScript_CutTree).
+        """
         cmds = [
-            ('lockall',),
-            ('special', 'EventScript_CutTree'),
-            ('end',),
+            ('goto', 'EventScript_CutTree'),
         ]
         obj['_pages'] = [{'commands': cmds, '_label': script,
                           '_short_label': script.split('_')[-1]}]
@@ -19364,11 +20792,13 @@ class EventEditorTab(QWidget):
             f'cuttable tree sprite for your project.')
 
     def _create_field_rocksmash(self, obj, script):
-        """Rock Smash — standard smashable rock script."""
+        """Rock Smash — hands over to the shared EventScript_RockSmash.
+
+        Same fix as the cut tree. The old version also named
+        ``EventScript_SmashRock``, which does not exist in pokefirered.
+        """
         cmds = [
-            ('lockall',),
-            ('special', 'EventScript_SmashRock'),
-            ('end',),
+            ('goto', 'EventScript_RockSmash'),
         ]
         obj['_pages'] = [{'commands': cmds, '_label': script,
                           '_short_label': script.split('_')[-1]}]
@@ -19379,11 +20809,12 @@ class EventEditorTab(QWidget):
             f'Event Editor: created rock smash script for {script}')
 
     def _create_field_strength(self, obj, script):
-        """Strength boulder — pushable boulder script."""
+        """Strength boulder — hands over to EventScript_StrengthBoulder.
+
+        Same fix as the cut tree (``special`` cannot run a script).
+        """
         cmds = [
-            ('lockall',),
-            ('special', 'EventScript_StrengthBoulder'),
-            ('end',),
+            ('goto', 'EventScript_StrengthBoulder'),
         ]
         obj['_pages'] = [{'commands': cmds, '_label': script,
                           '_short_label': script.split('_')[-1]}]
@@ -19549,11 +20980,13 @@ class EventEditorTab(QWidget):
         So this serialises DETACHED COPIES. A failed save must cost the user
         the write, not the editor state as well.
 
-        Returns ``(object_events, coord_events, bg_events, normalised_ids)``.
-        `normalised_ids` pairs each live object with its repaired local_id so
-        the caller can apply them AFTER a successful write — applying them
-        before would leave the editor carrying changes that never reached
-        disk, which is this same defect in miniature.
+        Returns ``(object_events, coord_events, bg_events, normalised_ids,
+        id_refusals)``. `normalised_ids` pairs each live object with its
+        repaired local_id so the caller can apply them AFTER a successful
+        write — applying them before would leave the editor carrying changes
+        that never reached disk, which is this same defect in miniature.
+        `id_refusals` holds a plain-English reason for every unusable id that
+        was KEPT because its references could not all be updated.
 
         Split into its own method so the no-mutation guarantee can be
         exercised directly rather than inferred from reading the save path.
@@ -19565,24 +20998,34 @@ class EventEditorTab(QWidget):
         coord_records: list = []    # (original file order, record)
         bg_events: list = []
         normalised_ids: list = []
+        id_refusals: list = []
+        renamed: dict = {}          # old local_id -> repaired local_id
         _new_order = 1_000_000      # new rows go after every original one
         for obj in self._objects:
             etype = obj.get('_event_type', 'object')
             record = {k: v for k, v in obj.items() if k not in _PRIVATE}
             if etype == 'object':
-                # Guarantee a valid local_id: the build emits
-                # `#define <local_id> <index>`, so a stray number/word
-                # (e.g. a hand-typed "001") would compile-break. Normalize
-                # every object, not just the edited one, so an existing bad
-                # id is repaired on the next save.
+                # A local_id that is a valid C identifier is kept exactly as
+                # written — scripts address the object by it. Only an id the
+                # build cannot `#define` at all (`001`, `npc one`) is
+                # repaired, and only when every reference to it can be
+                # updated in the same save (this map's scripts.inc);
+                # otherwise it is kept and the user is told why.
                 lid = record.get('local_id')
                 if lid:
                     norm = self._normalize_local_id(str(lid))
-                    if norm:
-                        record['local_id'] = norm
-                    else:
-                        record.pop('local_id', None)
-                    normalised_ids.append((obj, norm))
+                    if norm != lid:
+                        problem = self._local_id_repair_problem(str(lid), norm)
+                        if problem:
+                            id_refusals.append(problem)
+                        else:
+                            if norm:
+                                record['local_id'] = norm
+                            else:
+                                record.pop('local_id', None)
+                            normalised_ids.append((obj, norm))
+                            if norm:
+                                renamed[str(lid)] = norm
                 obj_events.append(record)
             elif etype == 'coord':
                 # A stage group is one editor entry but SEVERAL map.json
@@ -19604,7 +21047,90 @@ class EventEditorTab(QWidget):
             # map_script entries are synthetic — don't write to map.json
         coord_records.sort(key=lambda t: t[0])
         coord_events = [rec for _, rec in coord_records]
-        return obj_events, coord_events, bg_events, normalised_ids
+        if renamed:
+            # A clone on THIS map that mirrors a repaired object follows it.
+            this_map = (getattr(self, '_map_data', None) or {}).get('id')
+            for rec in obj_events:
+                if (rec.get('type') == 'clone' and this_map
+                        and rec.get('target_map') == this_map
+                        and str(rec.get('target_local_id')) in renamed):
+                    rec['target_local_id'] = renamed[
+                        str(rec['target_local_id'])]
+        return (obj_events, coord_events, bg_events, normalised_ids,
+                id_refusals)
+
+    def _local_id_files(self) -> tuple:
+        """(this map's scripts.inc, other project files that can name a
+        local_id) — what a local_id repair has to look at."""
+        own = None
+        map_dir = getattr(self, '_map_dir', None)
+        if map_dir is not None:
+            own = Path(map_dir) / 'scripts.inc'
+        others: list = []
+        root = getattr(self, '_root_dir', None)
+        if root and Path(root).is_dir():
+            root = Path(root)
+            skip = {Path(map_dir).resolve()} if map_dir is not None else set()
+            for sub, patterns in (('data', ('*.inc', '*.s', 'map.json')),
+                                  ('src', ('*.c', '*.h')),
+                                  ('include', ('*.h',))):
+                base = root / sub
+                if not base.is_dir():
+                    continue
+                for pat in patterns:
+                    for p in base.rglob(pat):
+                        if p.name == 'map_event_ids.h':
+                            continue      # generated from map.json
+                        try:
+                            if p.parent.resolve() in skip:
+                                continue  # this map's own files
+                        except OSError:
+                            pass
+                        others.append(p)
+        return own, others
+
+    def _local_id_repair_problem(self, old: str, new: str) -> str:
+        """'' when the unusable local_id *old* can be repaired to *new*
+        safely, else a plain-English reason it is being kept.
+
+        Safe means: no file EVENTide cannot update names *old*. This map's
+        scripts.inc is updated by the save itself (whole word, dialogue
+        untouched); a reference anywhere else — another map's scripts, a
+        shared script, C code, another map's clone of this object — would be
+        left naming an id that no longer exists."""
+        rx = _local_id_token_re(old)
+        if rx is None:
+            return ''                 # nothing can refer to it by name
+        own, others = self._local_id_files()
+        hits: list = []
+        for p in others:
+            try:
+                text = p.read_text(encoding='utf-8', errors='surrogateescape')
+            except OSError:
+                continue
+            if p.name == 'map.json':
+                found = (f'"target_local_id": "{old.strip()}"' in text
+                         or f'"target_local_id": {old.strip()}' in text)
+            else:
+                found = any(rx.search(ln) for ln in text.split('\n')
+                            if not _DIALOGUE_LINE_RE.match(ln))
+            if found:
+                root = getattr(self, '_root_dir', None)
+                try:
+                    hits.append(str(p.relative_to(root)).replace('\\', '/'))
+                except (ValueError, TypeError):
+                    hits.append(str(p))
+                if len(hits) >= 5:
+                    break
+        if not hits:
+            return ''
+        return (f'The object ID "{old}" was kept as it is. The game build '
+                f'cannot use it (an ID must be letters, digits and '
+                f'underscores, not starting with a digit), and EVENTide would '
+                f'rename it to {new or "nothing"} — but {", ".join(hits)} '
+                f'also refer(s) to "{old}", and EVENTide cannot safely update '
+                f'those. Type a valid ID in the ID box and update those files '
+                f'to match, then save again.')
 
     def _movements_for_current_map(self) -> dict:
         """Staged movement edits that belong to the map now open.
@@ -19851,12 +21377,24 @@ class EventEditorTab(QWidget):
             if not appr_pages:
                 continue
             # This NPC needs a local_id to be targeted by the map script.
-            local_id = self._normalize_local_id(str(obj.get('local_id', '')))
-            if not local_id:
+            # A stored id is used exactly as written: the map's scripts already
+            # address the NPC by it. One the build cannot use is repaired by
+            # the map.json save (with its references), not here — targeting
+            # it now would bake the broken name into the scene script.
+            local_id = str(obj.get('local_id', '') or '')
+            if local_id.strip() and not _C_IDENT_RE.fullmatch(local_id):
+                self._mw.log_message(
+                    f'Event Editor: skipped the State Appearance of the NPC '
+                    f'with ID "{local_id}" — that ID is not a valid name for '
+                    f'the game build. Give it a valid ID (letters, digits '
+                    f'and underscores) and save again.')
+                continue
+            if not local_id.strip():
                 # Derive one from the script name (same rule as elsewhere).
                 base = obj.get('script') or f'{map_name}_EventScript_Npc'
                 nm = base.split('_EventScript_')[-1] if '_EventScript_' in base else base
-                local_id = self._normalize_local_id(nm) or self._normalize_local_id('Npc')
+                local_id = (self._local_id_from_name(nm)
+                            or self._local_id_from_name('Npc'))
             obj['local_id'] = local_id
             managed.add(local_id)
             for i, page in appr_pages:
@@ -20040,6 +21578,7 @@ class EventEditorTab(QWidget):
         # the currently-selected event's copy has the latest edits — it must
         # be saved last so it overwrites stale copies from other events.
         save_pages = OrderedDict()
+        place_after: dict[str, str] = {}
         # Which object contributed each label, and whether that object was
         # touched this session — the verbatim-unless-edited filter below
         # needs it: an untouched object's labels are preserved as written on
@@ -20067,6 +21606,7 @@ class EventEditorTab(QWidget):
                 script = self._suggest_script_name(obj)
                 obj['script'] = script
                 self._register_labels([script])
+                self._adopt_new_script_name(obj, script)
                 self._mw.log_message(
                     f'Event Editor: auto-created script {script} for an event '
                     f'that had commands but no script label')
@@ -20177,6 +21717,10 @@ class EventEditorTab(QWidget):
                         if current_label not in self._external_script_labels:
                             save_pages[current_label] = current_cmds
                             _save_label_touched[current_label] = _obj_touched
+                        if len(cmd) > 1:
+                            # A new sub-label is written under the label
+                            # it follows here, not at the end of the file.
+                            place_after.setdefault(cmd[1], current_label)
                         current_label = cmd[1] if len(cmd) > 1 else current_label
                         current_cmds = []
                     else:
@@ -20328,7 +21872,7 @@ class EventEditorTab(QWidget):
                 # LATER step of this save fails, the retry doesn't mistake
                 # our own write for an external change and raise the
                 # overwrite dialog over nothing.
-                self._remember_disk_state(text_path)
+                self._note_own_write(text_path)
                 # Self-heal: a map's text.inc is only assembled if
                 # event_scripts.s .include's it (a separate list from
                 # scripts.inc). A map imported without that line — or a map
@@ -20342,8 +21886,20 @@ class EventEditorTab(QWidget):
             # exactly what verbatim-unless-edited forbids. Deleted-label
             # stripping below edits the file surgically and still runs.
             if save_pages:
+                # Blank lines and comments follow the commands they sat next
+                # to, so an added or removed command does not shift them into
+                # the wrong place (the separator blank line used to end up in
+                # the middle of an edited script).
+                from eventide.backend.eventide_utils import remap_hidden_lines
+                _hidden_now = dict(self._hidden_lines)
+                for _lbl, _cmds in save_pages.items():
+                    if (_lbl in _hidden_now and _lbl in baseline
+                            and isinstance(_cmds, list)):
+                        _hidden_now[_lbl] = remap_hidden_lines(
+                            baseline[_lbl], _cmds, _hidden_now[_lbl])
                 write_scripts_inc(
-                    save_pages, self._hidden_lines, self._texts, scripts_path)
+                    save_pages, _hidden_now, self._texts, scripts_path,
+                    place_after=place_after)
                 # text.inc owns this map's dialogue, so the same label defined
                 # in scripts.inc too is a duplicate symbol and the build
                 # stops. Only duplicates THIS save introduced (the paste flow)
@@ -20369,7 +21925,7 @@ class EventEditorTab(QWidget):
                 # Our own write (and the duplicate strip's, when it ran):
                 # snapshot it, or a failure in a LATER step makes the
                 # retry mistake it for an external change.
-                self._remember_disk_state(scripts_path)
+                self._note_own_write(scripts_path)
                 # scripts.inc is hand-listed in event_scripts.s — make sure
                 # the map we just wrote is actually assembled. Only when
                 # something WAS written: an untouched save must not modify
@@ -20388,8 +21944,8 @@ class EventEditorTab(QWidget):
             # emit them, so a save cannot introduce new ones.
 
             # Split objects back into their original map.json arrays
-            (obj_events, coord_events, bg_events,
-             normalised_ids) = self._serialise_events_for_map_json()
+            (obj_events, coord_events, bg_events, normalised_ids,
+             id_refusals) = self._serialise_events_for_map_json()
             # A key the file never had is not invented just to hold an empty
             # list — an untouched save must not add "coord_events": [] to a
             # map.json that managed without it. (Stock maps always carry all
@@ -20408,6 +21964,7 @@ class EventEditorTab(QWidget):
                 json.dump(self._map_data, fh, indent=2)
                 fh.write('\n')
             os.replace(map_json_tmp, map_json)
+            self._note_own_write(map_json)
 
             # Remove the script blocks of any events the user DELETED this
             # session (write_scripts_inc preserves unmanaged blocks, so they'd
@@ -20446,6 +22003,7 @@ class EventEditorTab(QWidget):
                     _strip_label_blocks(
                         text_path,
                         {f'{l}_Text' for l in strippable} | set(strippable))
+                    self._note_own_write(scripts_path, text_path)
                     if n:
                         self._mw.log_message(
                             f'Event Editor: removed {n} deleted script block(s) '
@@ -20456,11 +22014,23 @@ class EventEditorTab(QWidget):
             # file can now safely be reflected in the live objects. Doing this
             # BEFORE the write would have left the editor carrying changes
             # that never reached disk (finding 0h's shape, in miniature).
+            # A repaired id's references in this map's scripts.inc follow it
+            # (whole word, dialogue untouched) — the repair was only allowed
+            # because nothing outside this map names the old id.
             for live_obj, norm in normalised_ids:
+                rx = _local_id_token_re(str(live_obj.get('local_id', '')))
+                if norm and rx is not None and scripts_path.is_file():
+                    if _rewrite_local_id_in_file(scripts_path, rx, norm):
+                        self._note_own_write(scripts_path)
                 if norm:
                     live_obj['local_id'] = norm
                 else:
                     live_obj.pop('local_id', None)
+            for reason in id_refusals:
+                self._mw.log_message(f'Event Editor: {reason}')
+            if id_refusals:
+                QMessageBox.warning(self, 'Object ID kept',
+                                    '\n\n'.join(id_refusals))
 
             # Raw Page edits to scripts that live in other files go into
             # those files exactly as typed.
@@ -20472,7 +22042,11 @@ class EventEditorTab(QWidget):
                 f'Event Editor: saved {self._map_dir.name} '
                 f'(scripts.inc + text.inc + map.json)')
             self._mw.setWindowModified(False)
-            QMessageBox.information(self, 'Save', f'Saved {self._map_dir.name}.')
+            # "Don't show again" hides it for good (Settings lists it).
+            import suppress_dialog
+            suppress_dialog.maybe_exec(
+                key='eventide_map_saved', parent=self, title='Save',
+                text=f'Saved {self._map_dir.name}.')
             self._load_map(self._map_dir)
 
         except Exception as e:
@@ -20514,7 +22088,7 @@ class EventEditorTab(QWidget):
             if patch_text_in_file(src, label, content):
                 written.setdefault(src, []).append(label)
                 self._external_text_baseline[label] = content
-                self._remember_disk_state(src)
+                self._note_own_write(src)
             else:
                 self._mw.log_message(
                     f'Event Editor: WARNING — could not update {label} in '
@@ -20550,7 +22124,7 @@ class EventEditorTab(QWidget):
         for src, blocks in by_file.items():
             write_scripts_inc(blocks, {}, self._texts, src,
                               newline=file_newline(src))
-            self._remember_disk_state(src)
+            self._note_own_write(src)
             self._mw.log_message(
                 f'Event Editor: updated {len(blocks)} script block(s) in '
                 f'{self._script_file_display(src)}, exactly as typed '
@@ -20701,7 +22275,7 @@ class EventEditorTab(QWidget):
                 # through would have left it cut short.
                 write_file_atomically(src_file, ''.join(output),
                                       newline=file_newline(src_file))
-                self._remember_disk_state(src_file)
+                self._note_own_write(src_file)
                 self._mw.log_message(
                     f'Event Editor: updated {len(labels_to_update)} script(s) '
                     f'in {self._script_file_display(src_file)}')
@@ -20730,61 +22304,81 @@ class EventEditorTab(QWidget):
         if (map_dir / 'map.json').is_file():
             self._load_map(map_dir)
 
+    #: Porymap's event types -> the map.json list each lives in. (Warps are
+    #: not EVENTide events, so a warp click has nothing to select.)
+    _PORYMAP_GROUPS = {
+        'Object': 'object_events', 'CloneObject': 'object_events',
+        'Trigger': 'coord_events', 'WeatherTrigger': 'coord_events',
+        'Sign': 'bg_events', 'HiddenItem': 'bg_events',
+        'SecretBase': 'bg_events',
+    }
+
     def select_event_by_bridge(self, event_type: str, event_index: int,
                                 script_label: str = '') -> bool:
-        """Select an event by Porymap's type/index. Maps Porymap event types
-        to our obj_combo indices. Returns True if an event was selected."""
+        """Select the event Porymap selected. Returns True if one was.
+
+        Porymap names it by type and row in its map.json list (the same rows
+        EVENTide's events are), so that row is tried first. The script label
+        only confirms it, and is the fallback when the rows differ (EVENTide
+        holds unsaved added or removed events). A scriptless event reports
+        "NULL" (or "0"): that is not a label, and matching it would pick the
+        first scriptless event on the map instead of the one clicked.
+        """
         if not self._objects:
             return False
+        label = script_label if script_label not in ('', 'NULL', '0') else ''
 
-        # Try matching by script label first (most reliable)
-        if script_label:
-            for i, obj in enumerate(self._objects):
-                if obj.get('script', '') == script_label:
-                    self.obj_combo.setCurrentIndex(i)
+        group = self._PORYMAP_GROUPS.get(event_type, '')
+        rows = (self._map_data or {}).get(group) or [] if group else []
+        if 0 <= event_index < len(rows):
+            row = rows[event_index]
+            if not label or row.get('script', '') == label:
+                if self._select_map_row(row):
                     return True
-                # A later stage of a stacked trigger: select the group,
-                # then land on that stage's page.
-                for row in obj.get('_stage_rows') or ():
-                    if row.get('script', '') == script_label:
-                        self.obj_combo.setCurrentIndex(i)
-                        for pi, page in enumerate(obj.get('_pages', [])):
-                            if page.get('_label', '') == script_label:
-                                self.page_tabs.setCurrentIndex(pi)
-                                break
-                        return True
-                # Check page labels too. (The key is `_label` — this read
-                # `label` for years and never matched anything.)
-                for pi, page in enumerate(obj.get('_pages', [])):
-                    if page.get('_label', '') == script_label:
-                        self.obj_combo.setCurrentIndex(i)
-                        self.page_tabs.setCurrentIndex(pi)
-                        return True
 
-        # Fall back to type + index matching
-        # Porymap types: "Object", "Warp", "Trigger", "Sign", "HiddenItem"
-        # Our _objects list mixes all types with type markers
-        type_map = {
-            'Object': 'object_events',
-            'Warp': 'warp_events',
-            'Trigger': 'coord_events',
-            'WeatherTrigger': 'coord_events',
-            'Sign': 'bg_events',
-            'HiddenItem': 'bg_events',
-            'SecretBase': 'bg_events',
-        }
-        target_group = type_map.get(event_type, '')
-        if not target_group:
+        if not label:
             return False
-
-        # Count through objects to find the matching one
-        group_count = 0
         for i, obj in enumerate(self._objects):
-            if obj.get('_event_group', '') == target_group:
-                if group_count == event_index:
+            if obj.get('script', '') == label:
+                self.obj_combo.setCurrentIndex(i)
+                return True
+            # A later stage of a stacked trigger: select the group,
+            # then land on that stage's page.
+            for row in obj.get('_stage_rows') or ():
+                if row.get('script', '') == label:
                     self.obj_combo.setCurrentIndex(i)
+                    for pi, page in enumerate(obj.get('_pages', [])):
+                        if page.get('_label', '') == label:
+                            self.page_tabs.setCurrentIndex(pi)
+                            break
                     return True
-                group_count += 1
+            # Check page labels too. (The key is `_label` — this read
+            # `label` for years and never matched anything.)
+            for pi, page in enumerate(obj.get('_pages', [])):
+                if page.get('_label', '') == label:
+                    self.obj_combo.setCurrentIndex(i)
+                    self.page_tabs.setCurrentIndex(pi)
+                    return True
+        return False
+
+    def _select_map_row(self, row) -> bool:
+        """Select the event that IS this map.json row (by identity). A row
+        that is one stage of a trigger shown with stages selects the trigger
+        and that stage's page. The reverse of porymap_event_ref()."""
+        for i, obj in enumerate(self._objects):
+            # stages first: a staged trigger may itself be its first stage
+            stages = obj.get('_stage_rows') or ()
+            for si, srow in enumerate(stages):
+                if srow is row:
+                    self.obj_combo.setCurrentIndex(i)
+                    for pi, page in enumerate(obj.get('_pages', [])):
+                        if page.get('_stage', 0) == si:
+                            self.page_tabs.setCurrentIndex(pi)
+                            break
+                    return True
+            if obj is row:
+                self.obj_combo.setCurrentIndex(i)
+                return True
         return False
 
     def select_event_at_position(self, x: int, y: int) -> bool:

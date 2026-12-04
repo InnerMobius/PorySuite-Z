@@ -45,10 +45,10 @@ Trainer Classes editor win); only classes missing from the table get defaults.
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
-import shutil
 from typing import Dict, List, Tuple
 
 # ── flag model ──────────────────────────────────────────────────────────────
@@ -72,13 +72,21 @@ _C_CLOSE = "// <<< PORYSUITE-GEN trainer-class-flags <<<"
 # ── IO helpers ──────────────────────────────────────────────────────────────
 
 def _read(path: str) -> str:
-    with open(path, encoding="utf-8", errors="replace") as f:
-        return f.read()
+    """Strict UTF-8 (an undecodable byte must stop the patch, not be written
+    back as a replacement character), CRLF folded to LF for the anchors."""
+    with open(path, encoding="utf-8", newline="") as f:
+        return f.read().replace("\r\n", "\n")
 
 
 def _write(path: str, text: str) -> None:
+    """Atomic write that keeps an existing file's CRLF/LF style."""
+    newline = "\n"
+    if os.path.isfile(path):
+        with open(path, "rb") as f:
+            if b"\r\n" in f.read():
+                newline = "\r\n"
     tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+    with open(tmp, "w", encoding="utf-8", newline=newline) as f:
         f.write(text)
         f.flush()
         try:
@@ -90,15 +98,62 @@ def _write(path: str, text: str) -> None:
 
 # ── parsing ─────────────────────────────────────────────────────────────────
 
-def parse_classes(root: str) -> Dict[str, int]:
-    """{TRAINER_CLASS_CONST: numeric_value} from include/constants/trainers.h."""
+_CLASS_DEFINE_RE = re.compile(
+    r"^[ \t]*#[ \t]*define[ \t]+(TRAINER_CLASS_\w+)[ \t]+([^\n]*)$", re.MULTILINE)
+
+
+def _const_value(expr: str, known: Dict[str, int]):
+    """Integer value of a #define body: decimal/hex literals, already-known
+    TRAINER_CLASS_* names, parentheses and + - * << >> |. None otherwise."""
+    expr = re.sub(r"/\*.*?\*/|//.*", "", expr).strip()
+    if not expr:
+        return None
+    try:
+        tree = ast.parse(expr, mode="eval")
+    except SyntaxError:
+        return None
+    ops = {ast.Add: lambda a, b: a + b, ast.Sub: lambda a, b: a - b,
+           ast.Mult: lambda a, b: a * b, ast.LShift: lambda a, b: a << b,
+           ast.RShift: lambda a, b: a >> b, ast.BitOr: lambda a, b: a | b}
+
+    def ev(n):
+        if isinstance(n, ast.Constant) and isinstance(n.value, int):
+            return n.value
+        if isinstance(n, ast.Name) and n.id in known:
+            return known[n.id]
+        if isinstance(n, ast.BinOp) and type(n.op) in ops:
+            a, b = ev(n.left), ev(n.right)
+            return None if a is None or b is None else ops[type(n.op)](a, b)
+        return None
+    return ev(tree.body)
+
+
+def _parse_class_defines(root: str) -> Tuple[Dict[str, int], List[str]]:
+    """({TRAINER_CLASS_CONST: value}, [classes whose value can't be worked out])."""
     path = os.path.join(root, "include", "constants", "trainers.h")
     out: Dict[str, int] = {}
+    unknown: List[str] = []
     if not os.path.isfile(path):
-        return out
-    for m in re.finditer(r"#define\s+(TRAINER_CLASS_\w+)\s+(\d+)", _read(path)):
-        out[m.group(1)] = int(m.group(2))
-    return out
+        return out, unknown
+    for m in _CLASS_DEFINE_RE.finditer(_read(path)):
+        name = m.group(1)
+        if name.startswith("TRAINER_CLASS_FLAG_"):
+            continue            # the behaviour-flag macros, not classes
+        value = _const_value(m.group(2), out)
+        if value is None:
+            unknown.append(name)
+        else:
+            out[name] = value
+    return out, unknown
+
+
+def parse_classes(root: str) -> Dict[str, int]:
+    """{TRAINER_CLASS_CONST: numeric_value} from include/constants/trainers.h.
+
+    Values may be hex or simple expressions over earlier classes; a class whose
+    value cannot be worked out is left out here (generate_table refuses to
+    write a table it cannot size)."""
+    return _parse_class_defines(root)[0]
 
 
 def parse_trainer_classmap(root: str) -> Dict[str, str]:
@@ -131,27 +186,44 @@ def parse_trainer_classmap(root: str) -> Dict[str, str]:
     return out
 
 
+_TABLE_ENTRY_RE = re.compile(r"\[(TRAINER_CLASS_\w+)\]\s*=\s*([^,\n]+),")
+
+
+def _split_table_entries(root: str) -> Tuple[Dict[str, int], Dict[str, List[str]]]:
+    """Parse a previously-generated table into ({class: known flag bits},
+    {class: [other terms]}). Other terms are anything in an entry that is not
+    one of FLAG_BITS' macros — a project's own flag macro or a raw bit such as
+    ``(1 << 6)``. The editor cannot show those, so they are carried through
+    every regeneration verbatim."""
+    path = os.path.join(root, "src", "data", "trainer_class_flags.h")
+    bits_by: Dict[str, int] = {}
+    extras_by: Dict[str, List[str]] = {}
+    if not os.path.isfile(path):
+        return bits_by, extras_by
+    known = {mc: b for _k, b, mc in FLAG_BITS}
+    for m in _TABLE_ENTRY_RE.finditer(_read(path)):
+        cls = m.group(1)
+        bits = 0
+        extras: List[str] = []
+        for term in (t.strip() for t in m.group(2).split("|")):
+            if term in known:
+                bits |= known[term]
+            elif term and term != "0":
+                extras.append(term)
+        bits_by[cls] = bits
+        if extras:
+            extras_by[cls] = extras
+    return bits_by, extras_by
+
+
 def parse_existing_flags(root: str) -> Dict[str, int]:
     """{TRAINER_CLASS_CONST: flagset} parsed from a previously-generated table.
 
-    Empty dict when the table does not exist yet (first run).
+    Empty dict when the table does not exist yet (first run). Only the bits
+    the editor knows are returned; anything else in an entry is kept by
+    generate_table on its own.
     """
-    path = os.path.join(root, "src", "data", "trainer_class_flags.h")
-    out: Dict[str, int] = {}
-    if not os.path.isfile(path):
-        return out
-    text = _read(path)
-    for m in re.finditer(
-        r"\[(TRAINER_CLASS_\w+)\]\s*=\s*([^,\n]+),", text,
-    ):
-        cls, expr = m.group(1), m.group(2)
-        bits = 0
-        for macro in re.findall(r"TRAINER_CLASS_FLAG_\w+", expr):
-            for k, b, mc in FLAG_BITS:
-                if mc == macro:
-                    bits |= b
-        out[cls] = bits
-    return out
+    return _split_table_entries(root)[0]
 
 
 # ── default detection ───────────────────────────────────────────────────────
@@ -298,8 +370,29 @@ def ensure_constants(root: str) -> List[str]:
 
 
 def generate_table(root: str, flags: Dict[str, int]) -> List[str]:
-    """Write src/data/trainer_class_flags.h with the gTrainerClassFlags[] table."""
-    classes = parse_classes(root)
+    """Write src/data/trainer_class_flags.h with the gTrainerClassFlags[] table.
+
+    Every class in *flags* is written — a class set to no flags as ``0`` so the
+    choice survives the next auto-detection pass. Flag terms the editor does
+    not know (see _split_table_entries) are carried over from the existing
+    table, including entries for classes *flags* does not mention (while
+    trainers.h still defines them)."""
+    classes, unknown = _parse_class_defines(root)
+    if unknown:
+        raise RuntimeError(
+            "could not work out the value of " + ", ".join(unknown)
+            + " in include/constants/trainers.h, so the trainer-class flags "
+            "table was not rewritten (it could be sized too small)")
+    _old_bits, extras = _split_table_entries(root)
+    for cls in extras:
+        if cls in classes and cls not in flags:
+            flags = {**flags, cls: _old_bits.get(cls, 0)}
+    stray = sorted(c for c in flags if c not in classes)
+    if stray:
+        raise RuntimeError(
+            "the trainer-class flags table lists " + ", ".join(stray)
+            + ", which include/constants/trainers.h does not define; the "
+            "table was not rewritten")
     size = (max(classes.values()) + 1) if classes else 1
     lines = [
         "// Generated by PorySuite-Z — trainer-class behaviour flags.",
@@ -309,10 +402,8 @@ def generate_table(root: str, flags: Dict[str, int]) -> List[str]:
     ]
     for cls in sorted(flags, key=lambda c: classes.get(c, 0)):
         bits = flags[cls]
-        if not bits:
-            continue
-        expr = " | ".join(m for _k, b, m in FLAG_BITS if bits & b)
-        lines.append(f"    [{cls}] = {expr},")
+        terms = [m for _k, b, m in FLAG_BITS if bits & b] + extras.get(cls, [])
+        lines.append(f"    [{cls}] = {' | '.join(terms) or '0'},")
     lines.append("};")
     path = os.path.join(root, "src", "data", "trainer_class_flags.h")
     _write(path, "\n".join(lines) + "\n")
@@ -532,7 +623,7 @@ def rewrite_gates(root: str) -> Tuple[List[str], List[str]]:
 
 # ── orchestration ────────────────────────────────────────────────────────────
 
-def apply(root: str, backup: bool = True) -> Tuple[bool, List[str], List[str]]:
+def apply(root: str) -> Tuple[bool, List[str], List[str]]:
     """Install/refresh the data-driven trainer-class flags system.
 
     Returns (ok, applied_messages, errors).

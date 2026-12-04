@@ -10,6 +10,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from core import overworld_subsprite_gen as subsprite_gen
@@ -657,6 +658,9 @@ def replace_sprite_sheet(
     *,
     palette_colors: Optional[List[Color]] = None,
     remapped_img=None,
+    old_frames: Optional[int] = None,
+    anim_table: Optional[str] = None,
+    rebuild_pic_table: bool = False,
 ) -> Tuple[bool, List[str], List[str]]:
     """Replace an existing sprite's sheet AND keep all metadata in sync.
 
@@ -690,17 +694,24 @@ def replace_sprite_sheet(
         (palette changes go through the separate Import-Palette flow).
         ``.anims`` is untouched (let the user pick separately so the
         existing Generic Loop / Cycle / custom choice isn't clobbered).
-      - Rebuilds ``sPicTable_<info_name>[]`` to exactly
-        ``new_frame_count`` entries (= ``new_png_width // new_frame_w``)
-        with the correct ``tile_w`` / ``tile_h``.
+      - Updates ``sPicTable_<info_name>[]`` through :func:`plan_pic_table`:
+        a plain table (slot i = picture i) is rebuilt for the new sheet; a
+        hand-arranged one (repeats, borrowed pictures) is kept, with only the
+        tile size of its own entries updated. When the change would break it
+        (the sheet lacks a picture it shows, a borrowed picture is another
+        size, an animation reads slots the table would lose) NOTHING is
+        written and the reason is returned in ``errors``.
+        ``rebuild_pic_table=True`` (the user chose it) rebuilds it as 0..N-1.
+        ``old_frames`` is the picture count of the sheet being replaced when
+        the caller already overwrote the PNG; ``anim_table`` is the animation
+        the sprite will use afterwards (default: its current one).
       - Ensures any OAM template or subsprite table the new geometry
         needs is present (via ``ensure_overworld_geometry``).
 
     What it deliberately does NOT do:
-      - Touch `.anims`.  Users pick their anim table explicitly; an
-        anim that references frames the new sheet doesn't have will look
-        wrong in-game, but that's a user-visible mistake to fix in the
-        Animation dropdown — not something we silently overwrite.
+      - Touch `.anims`.  Users pick their anim table explicitly.  A
+        change that would leave the animation reading frame slots the
+        table no longer has is refused (see above) rather than written.
       - Touch the palette.  Palette imports route through the existing
         Import Palette flow; this function only consumes a passed-in
         ``palette_colors`` + ``remapped_img`` to bake the right colours
@@ -749,8 +760,6 @@ def replace_sprite_sheet(
 
     geo = decompose(new_frame_w, new_frame_h)
     sprite_size = (new_frame_w * new_frame_h) // 2  # 4bpp bytes/frame
-    tile_w = new_frame_w // 8
-    tile_h = new_frame_h // 8
 
     # ── Locate the GraphicsInfo block ────────────────────────────────
     gi_path = os.path.join(
@@ -782,6 +791,53 @@ def replace_sprite_sheet(
         errors.append(f"{info_symbol} has no .images field")
         return False, applied, errors
     pic_table_name = pic_match.group(1)
+
+    # ── Plan the frame-table change BEFORE anything is written ───────
+    # A refusal here must leave every file untouched.
+    pt_path = os.path.join(
+        root, "src", "data", "object_events", "object_event_pic_tables.h",
+    )
+    if not os.path.isfile(pt_path):
+        errors.append(f"missing {pt_path}")
+        return False, applied, errors
+    pt_match = _find_pic_table_block(_read_file(pt_path), pic_table_name)
+    if not pt_match:
+        errors.append(
+            f"Could not find {pic_table_name} in object_event_pic_tables.h"
+        )
+        return False, applied, errors
+    pic_symbol_match = re.search(
+        r"overworld_frame\(\s*(gObjectEventPic_\w+)",
+        pt_match.group("body"),
+    )
+    if not pic_symbol_match:
+        errors.append(
+            f"{pic_table_name} body has no overworld_frame entries "
+            f"to learn the pic symbol from"
+        )
+        return False, applied, errors
+    pic_symbol = pic_symbol_match.group(1)
+    dest_png = _scan_pic_png_path(root, pic_symbol)
+    if not dest_png:
+        errors.append(
+            f"Could not resolve on-disk PNG path for {pic_symbol}"
+        )
+        return False, applied, errors
+    if old_frames is None:
+        try:
+            old_frames = png_frame_count(
+                dest_png, int(_gi_field(body, "width")),
+                int(_gi_field(body, "height")))
+        except (TypeError, ValueError):
+            old_frames = None
+    plan = plan_pic_table(
+        root, info_name, new_frame_w, new_frame_h, num_frames,
+        pic_symbol=pic_symbol, old_frames=old_frames,
+        anim_table=anim_table, rebuild=rebuild_pic_table,
+    )
+    if not plan.ok:
+        errors.append(plan.message)
+        return False, applied, errors
 
     # ── Ensure any new OAM template + subsprite table exist ──────────
     try:
@@ -830,63 +886,20 @@ def replace_sprite_sheet(
         errors.append(f"GraphicsInfo write: {e}")
         return False, applied, errors
 
-    # ── Rebuild the pic table to exactly num_frames entries ──────────
-    pt_path = os.path.join(
-        root, "src", "data", "object_events", "object_event_pic_tables.h",
-    )
-    if not os.path.isfile(pt_path):
-        errors.append(f"missing {pt_path}")
-        return False, applied, errors
-    pt_text = _read_file(pt_path)
-    pt_block_pat = re.compile(
-        r"(static\s+const\s+struct\s+SpriteFrameImage\s+"
-        + re.escape(pic_table_name)
-        + r"\s*\[\]\s*=\s*\{)"
-        + r"(?P<body>[^}]*?)"
-        + r"(\};)",
-        re.DOTALL,
-    )
-    pt_match = pt_block_pat.search(pt_text)
-    if not pt_match:
-        errors.append(
-            f"Could not find {pic_table_name} in object_event_pic_tables.h"
-        )
-        return False, applied, errors
-    pic_symbol_match = re.search(
-        r"overworld_frame\(\s*(gObjectEventPic_\w+)",
-        pt_match.group("body"),
-    )
-    if not pic_symbol_match:
-        errors.append(
-            f"{pic_table_name} body has no overworld_frame entries "
-            f"to learn the pic symbol from"
-        )
-        return False, applied, errors
-    pic_symbol = pic_symbol_match.group(1)
-    new_body_lines = [""]
-    for i in range(num_frames):
-        new_body_lines.append(
-            f"    overworld_frame({pic_symbol}, {tile_w}, {tile_h}, {i}),"
-        )
-    new_body_lines.append("")
-    new_pt = pt_match.group(1) + "\n".join(new_body_lines) + pt_match.group(3)
-    pt_text = pt_text[:pt_match.start()] + new_pt + pt_text[pt_match.end():]
-    try:
-        _write_file(pt_path, pt_text)
-        applied.append(
-            f"Rebuilt {pic_table_name}: {num_frames} entries "
-            f"({tile_w}×{tile_h} tiles per frame)"
-        )
-    except Exception as e:
-        errors.append(f"pic table write: {e}")
-        return False, applied, errors
+    # ── Frame table: write what plan_pic_table decided (if anything) ─
+    if plan.new_text is not None:
+        try:
+            _write_file(pt_path, plan.new_text)
+            applied.append(plan.message)
+        except Exception as e:
+            errors.append(f"pic table write: {e}")
+            return False, applied, errors
 
     # ── Save the new PNG to the sprite's existing PNG path ──────────
-    # The PNG path lives in the INCBIN line — we read it from
-    # object_event_graphics.h via _scan_pic_png_path.  We delegate to
-    # manual_palette_pick_dialog's save_remapped_image when a remapped
-    # QImage + palette were passed (the manual-import case); fall back
-    # to a raw shutil.copy2 for the auto case.
+    # The PNG path lives in the INCBIN line (resolved above via
+    # _scan_pic_png_path). We delegate to manual_palette_pick_dialog's
+    # save_remapped_image when a remapped QImage + palette were passed (the
+    # manual-import case); fall back to a raw shutil.copy2 for the auto case.
     #
     # Composite (multi-OAM) sprites need the PNG written as a VERTICAL
     # frame strip — gbagfx emits each metatile row-major DOWN the image,
@@ -894,13 +907,6 @@ def replace_sprite_sheet(
     # the one contiguous run the engine's overworld_frame macro reads.
     # Single-OAM sprites use the horizontal strip layout unchanged.  This
     # matches what create_overworld_sprite does for new sprites.
-    dest_png = _scan_pic_png_path(root, pic_symbol)
-    if not dest_png:
-        errors.append(
-            f"Could not resolve on-disk PNG path for {pic_symbol}"
-        )
-        return False, applied, errors
-
     needs_vertical_strip = (not geo.is_single_oam) and num_frames > 1
 
     try:
@@ -1077,132 +1083,350 @@ def _scan_pic_png_path(root: str, pic_symbol: str) -> str:
 
 
 # ════════════════════════════════════════════════════════════════════════════
-# Normalize a sprite's frame table to its real on-disk frame count
+# Frame tables (sPicTable_<X>[]): plan every change BEFORE writing anything
 # ════════════════════════════════════════════════════════════════════════════
+#
+# A sprite's frame table maps each animation slot to a picture. Most are
+# "plain" — slot i shows picture i of the sprite's own image — and can be
+# rebuilt from the sheet at any time without losing anything. Many are not:
+# vanilla's standing NPCs and Pokemon REPEAT pictures (Jigglypuff's 3-picture
+# sheet feeds a 9-slot table that sAnimTable_Standard walks through), and the
+# player's table BORROWS pictures from another image (RedNormal's slots 9-13
+# show gObjectEventPic_RedSurfRun). Those hand-arranged tables are project data:
+# they are kept, and a change that cannot keep them working is refused with a
+# plain explanation instead of being "fixed" by rewriting the table as 0..N-1.
 
-def normalize_pic_table(root: str, info_name: str) -> Tuple[bool, List[str], List[str]]:
-    """Rewrite ``sPicTable_<info_name>[]`` to sequential frames 0..N-1 of the
-    sprite's OWN pic symbol, where N is the real frame count of its ``.4bpp`` on
-    disk (file size / bytes-per-frame from the graphics info's frame size).
+_OW_FRAME_RE = re.compile(
+    r"overworld_frame\(\s*(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)")
 
-    WHY THIS EXISTS (do not remove): a frame table can be left in a stale layout
-    after an image is REPLACED without the table being rebuilt — the classic
-    case is a vanilla "standing" NPC whose vanilla table only references a few
-    face frames and REPEATS them (e.g. OLD_MAN_2 was ``0,1,2,0,0,1,1,2,2,<a
-    foreign OldWoman frame>``). Reused as a walking NPC, its 10-frame sheet is on
-    disk but every "walk" slot still points at a standing frame, so it slides
-    around with NO animation. Rebuilding to ``0..9`` of its own symbol fixes it.
-    The generic image-import path (``import_image_manually_from_path``) swaps the
-    image but never touches the table, so overworld import/replace callers MUST
-    call this afterward — see ui/overworld_graphics_tab.py.
 
-    Idempotent: a table already ``0..N-1`` of its own symbol is left unchanged.
-    Returns ``(success, applied, errors)``.
+@dataclass
+class PicTablePlan:
+    """What updating a sprite's frame table would do. Nothing is written by
+    :func:`plan_pic_table`; callers write ``new_text`` only when ``ok``.
+
+    ``ok``          False = the change is refused; ``message`` says why and
+                    what to do instead.
+    ``new_text``    the whole new ``object_event_pic_tables.h`` text, or None
+                    when the table stays exactly as it is.
+    ``custom``      the table is hand-arranged (repeats pictures, borrows
+                    pictures from another image, is longer than the sheet, or
+                    holds lines the editor does not follow).
+    ``can_rebuild`` rebuilding the table as one slot per picture (0..N-1) is
+                    allowed — no animation of the sprite would lose a slot.
+                    Only ever done when the user chooses it (``rebuild=True``).
     """
-    applied: List[str] = []
-    errors: List[str] = []
+    ok: bool
+    message: str = ""
+    new_text: Optional[str] = None
+    custom: bool = False
+    can_rebuild: bool = False
+    table_name: str = ""
 
+
+def _find_pic_table_block(pt_text: str, pic_table_name: str):
+    return re.search(
+        r"(static\s+const\s+struct\s+SpriteFrameImage\s+"
+        + re.escape(pic_table_name) + r"\s*\[\]\s*=\s*\{)(?P<body>[^}]*?)(\};)",
+        pt_text, re.DOTALL)
+
+
+def _graphics_info_body(root: str, info_name: str) -> Optional[str]:
     gi_path = os.path.join(
         root, "src", "data", "object_events", "object_event_graphics_info.h")
     if not os.path.isfile(gi_path):
-        return False, applied, [f"missing {gi_path}"]
-    gi_text = _read_file(gi_path)
-    info_symbol = f"gObjectEventGraphicsInfo_{info_name}"
+        return None
     m = re.search(
         r"const\s+struct\s+ObjectEventGraphicsInfo\s+"
-        + re.escape(info_symbol) + r"\s*=\s*\{(?P<body>[^;]*?)\};",
-        gi_text, re.DOTALL)
-    if not m:
-        return False, applied, [f"{info_symbol} not found"]
-    body = m.group("body")
+        + re.escape(f"gObjectEventGraphicsInfo_{info_name}")
+        + r"\s*=\s*\{(?P<body>[^;]*?)\};",
+        _read_file(gi_path), re.DOTALL)
+    return m.group("body") if m else None
 
-    def _grab(field: str):
-        mm = re.search(r"\." + field + r"\s*=\s*([^,\n]+),", body)
-        return mm.group(1).strip() if mm else None
 
+def _gi_field(body: str, field: str) -> Optional[str]:
+    mm = re.search(r"\." + field + r"\s*=\s*([^,\n]+),", body)
+    return mm.group(1).strip() if mm else None
+
+
+def anim_slots_used(root: str, anim_table: str) -> int:
+    """How many frame-table slots ``anim_table`` reads (its highest
+    ``ANIMCMD_FRAME`` index + 1). 0 when the table is not found, so an
+    animation defined somewhere this parser does not look adds no limit."""
+    if not anim_table:
+        return 0
+    from core.anim_table_upgrade import _parse_anim_max_frame
+    mx = _parse_anim_max_frame(root).get(anim_table)
+    return 0 if mx is None else mx + 1
+
+
+def png_frame_count(png_path: str, frame_w: int, frame_h: int) -> Optional[int]:
+    """Pictures in a sheet at ``frame_w`` x ``frame_h`` (from the PNG header),
+    or None when the file is missing or does not divide into that size."""
+    if frame_w <= 0 or frame_h <= 0 or not os.path.isfile(png_path):
+        return None
     try:
-        w = int(_grab("width"))
-        h = int(_grab("height"))
-    except (TypeError, ValueError):
-        return False, applied, [f"{info_symbol}: can't read width/height"]
-    tile_w, tile_h = w // 8, h // 8
-    bytes_per_frame = (w * h) // 2
-    if bytes_per_frame <= 0:
-        return False, applied, [f"{info_symbol}: bad frame size {w}x{h}"]
+        with open(png_path, "rb") as fh:
+            head = fh.read(24)
+    except OSError:
+        return None
+    # PNG IHDR: 8-byte sig + 4 len + "IHDR" + 4 width + 4 height (BE).
+    if head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    pw = int.from_bytes(head[16:20], "big")
+    ph = int.from_bytes(head[20:24], "big")
+    if pw % frame_w or ph % frame_h:
+        return None
+    return (pw // frame_w) * (ph // frame_h)
 
-    pic_table_name = _grab("images")
-    if not pic_table_name:
-        return False, applied, [f"{info_symbol} has no .images"]
-    # Always use the sprite's OWN pic symbol (never learn it from the possibly
-    # broken existing entries — that's how the foreign OldWoman frame crept in).
+
+def _list_some(items: List[str], limit: int = 6) -> str:
+    shown = "; ".join(items[:limit])
+    if len(items) > limit:
+        shown += f"; and {len(items) - limit} more"
+    return shown
+
+
+def plan_pic_table(
+    root: str,
+    info_name: str,
+    new_frame_w: int,
+    new_frame_h: int,
+    new_frames: int,
+    *,
+    pic_symbol: Optional[str] = None,
+    old_frames: Optional[int] = None,
+    anim_table: Optional[str] = None,
+    rebuild: bool = False,
+) -> PicTablePlan:
+    """Decide how ``sPicTable_<info_name>`` must change for a sheet of
+    ``new_frames`` pictures of ``new_frame_w`` x ``new_frame_h``.
+
+    * Plain table (slot i = picture i of the sprite's own image, no longer than
+      the old sheet): rebuilt as 0..N-1 at the new size when the size or the
+      picture count changed; left alone otherwise.
+    * Hand-arranged table: kept. A frame-size change only updates the tile
+      size of the sprite's own entries, in place. Refused when the new sheet
+      lacks a picture the table shows, or a borrowed picture is a different
+      size.
+    * ``rebuild=True`` (only after the user chose it): rebuilt as 0..N-1.
+    * Never shrinks below the slots the sprite's animation reads; refused
+      instead.
+
+    ``pic_symbol`` defaults to ``gObjectEventPic_<info_name>`` (or the
+    table's first image when that symbol is not in it); ``old_frames``
+    (the picture count of the sheet being replaced) defaults to the table's
+    own length; ``anim_table`` (the animation the sprite will use) defaults
+    to the one in its graphics info.
+    """
+    body = _graphics_info_body(root, info_name)
+    if body is None:
+        return PicTablePlan(False, f"gObjectEventGraphicsInfo_{info_name} not found")
+    try:
+        old_w = int(_gi_field(body, "width"))
+        old_h = int(_gi_field(body, "height"))
+    except (TypeError, ValueError):
+        return PicTablePlan(
+            False, f"gObjectEventGraphicsInfo_{info_name}: can't read width/height")
+    table_name = _gi_field(body, "images")
+    if not table_name:
+        return PicTablePlan(False, f"gObjectEventGraphicsInfo_{info_name} has no .images")
+    if anim_table is None:
+        anim_table = _gi_field(body, "anims") or ""
+
+    pt_path = os.path.join(
+        root, "src", "data", "object_events", "object_event_pic_tables.h")
+    if not os.path.isfile(pt_path):
+        return PicTablePlan(False, f"missing {pt_path}", table_name=table_name)
+    pt_text = _read_file(pt_path)
+    ptm = _find_pic_table_block(pt_text, table_name)
+    if not ptm:
+        return PicTablePlan(False, f"{table_name} not found", table_name=table_name)
+    tbody = ptm.group("body")
+    entries = [(m.group(1), int(m.group(2)), int(m.group(3)), int(m.group(4)))
+               for m in _OW_FRAME_RE.finditer(tbody)]
+    own = pic_symbol or f"gObjectEventPic_{info_name}"
+    if pic_symbol is None and entries and all(e[0] != own for e in entries):
+        own = entries[0][0]
+    leftover = _OW_FRAME_RE.sub("", tbody)
+    leftover = re.sub(r"/\*.*?\*/|//[^\n]*", "", leftover, flags=re.DOTALL)
+    simple = bool(entries) and not leftover.replace(",", "").strip()
+
+    old_tiles = (old_w // 8, old_h // 8)
+    new_tiles = (new_frame_w // 8, new_frame_h // 8)
+    if old_frames is None:
+        old_frames = len(entries)
+    plain = (simple
+             and all(s == own and (tw, th) == old_tiles and idx == i
+                     for i, (s, tw, th, idx) in enumerate(entries))
+             and len(entries) <= old_frames)
+    needed = anim_slots_used(root, anim_table)
+    can_rebuild = new_frames >= max(needed, 1)
+
+    def _with_body(new_body: str) -> str:
+        return (pt_text[:ptm.start()] + ptm.group(1) + new_body + ptm.group(3)
+                + pt_text[ptm.end():])
+
+    def _rebuilt() -> Optional[str]:
+        lines = [f"    overworld_frame({own}, {new_tiles[0]}, {new_tiles[1]}, {i}),"
+                 for i in range(new_frames)]
+        new_body = "\n" + "\n".join(lines) + "\n"
+        if re.sub(r"\s+", "", tbody) == re.sub(r"\s+", "", new_body):
+            return None
+        return _with_body(new_body)
+
+    def _anim_refusal() -> PicTablePlan:
+        return PicTablePlan(
+            False,
+            f"{table_name} was not changed: the sprite's animation "
+            f"({anim_table}) uses frame slots 0-{needed - 1}, but the new "
+            f"sheet has only {new_frames} picture(s) at "
+            f"{new_frame_w}x{new_frame_h}. Making the table shorter would "
+            f"leave the animation pointing at frames that do not exist. Pick "
+            f"an animation that uses {new_frames} frame(s) or fewer first, or "
+            f"use a sheet with more pictures.",
+            custom=not plain, can_rebuild=False, table_name=table_name)
+
+    if rebuild or plain:
+        if not rebuild and new_tiles == old_tiles and new_frames == old_frames:
+            return PicTablePlan(True, f"{table_name} already matches the sheet",
+                                can_rebuild=can_rebuild, table_name=table_name)
+        if new_frames < needed:
+            return _anim_refusal()
+        text = _rebuilt()
+        return PicTablePlan(
+            True,
+            f"{table_name} -> frames 0..{new_frames - 1} of {own}"
+            if text else f"{table_name} already matches the sheet",
+            new_text=text, custom=not plain, can_rebuild=can_rebuild,
+            table_name=table_name)
+
+    # Hand-arranged table: keep it; adjust only what the change requires.
+    tiles_change = new_tiles != old_tiles
+    problems: List[str] = []
+    for i, (s, tw, th, idx) in enumerate(entries):
+        if s == own:
+            if idx >= new_frames:
+                problems.append(
+                    f"slot {i} shows picture {idx}, but the sheet has only "
+                    f"{new_frames} picture(s)")
+            elif tiles_change and (tw, th) != old_tiles:
+                problems.append(
+                    f"slot {i} uses a {tw * 8}x{th * 8} piece of the image")
+        elif (tw, th) != new_tiles:
+            problems.append(
+                f"slot {i} borrows picture {idx} of {s} at {tw * 8}x{th * 8}")
+    if tiles_change and not simple:
+        problems.append(
+            "the table holds lines the editor cannot follow (#if blocks or "
+            "macros), so its frame size cannot be updated safely")
+    if problems:
+        return PicTablePlan(
+            False,
+            f"{table_name} is hand-arranged (it repeats pictures, borrows "
+            f"pictures from another image, or is longer than the sheet) and "
+            f"this change would break it: {_list_some(problems)}. Nothing was "
+            f"changed. Keep the current sheet and frame size, edit the table "
+            f"in object_event_pic_tables.h, or choose to rebuild it as one slot "
+            f"per picture"
+            + (" (that replaces the arrangement)." if can_rebuild else
+               f" (not possible here: the animation {anim_table} needs "
+               f"{needed} slots)."),
+            custom=True, can_rebuild=can_rebuild, table_name=table_name)
+    if not tiles_change:
+        return PicTablePlan(True, f"Kept the hand-arranged {table_name}",
+                            custom=True, can_rebuild=can_rebuild,
+                            table_name=table_name)
+
+    def _resize_entry(m):
+        if m.group(1) != own:
+            return m.group(0)
+        return (f"overworld_frame({m.group(1)}, {new_tiles[0]}, "
+                f"{new_tiles[1]}, {m.group(4)})")
+    return PicTablePlan(
+        True,
+        f"Kept the hand-arranged {table_name}; updated its frame size to "
+        f"{new_frame_w}x{new_frame_h}",
+        new_text=_with_body(_OW_FRAME_RE.sub(_resize_entry, tbody)),
+        custom=True, can_rebuild=can_rebuild, table_name=table_name)
+
+
+def normalize_pic_table(
+    root: str,
+    info_name: str,
+    *,
+    old_frames: Optional[int] = None,
+    rebuild: bool = False,
+) -> Tuple[bool, List[str], List[str]]:
+    """Bring ``sPicTable_<info_name>[]`` in line with the sprite's sheet on
+    disk when the frame SIZE is unchanged but the picture COUNT may not be.
+
+    WHY THIS EXISTS: an image replaced without its table being updated leaves
+    the table describing the old sheet. A plain table (slot i = picture i) is
+    re-derived for the new count. A hand-arranged one is KEPT (see
+    :func:`plan_pic_table`): OLD_MAN_2's vanilla ``0,1,2,0,0,1,1,2,2,<a foreign
+    OldWoman frame>`` reused as a 10-picture walker makes the walk slots show
+    standing pictures, but rewriting it unasked also wiped Jigglypuff's
+    repeating table and every borrowed frame. The import asks the user and
+    passes ``rebuild=True`` when they choose one slot per picture.
+
+    ``old_frames``: picture count of the sheet that was replaced.
+    Returns ``(success, applied, errors)``; a refusal is success False with
+    the plain-English reason in ``errors``.
+    """
+    body = _graphics_info_body(root, info_name)
+    if body is None:
+        return False, [], [f"gObjectEventGraphicsInfo_{info_name} not found"]
+    try:
+        w = int(_gi_field(body, "width"))
+        h = int(_gi_field(body, "height"))
+    except (TypeError, ValueError):
+        return False, [], [f"gObjectEventGraphicsInfo_{info_name}: can't read width/height"]
+    if w <= 0 or h <= 0:
+        return False, [], [f"gObjectEventGraphicsInfo_{info_name}: bad frame size {w}x{h}"]
+    bytes_per_frame = (w * h) // 2
+    # Always the sprite's OWN pic symbol (never learned from the existing
+    # entries, which may borrow another image's).
     pic_symbol = f"gObjectEventPic_{info_name}"
 
-    # Frame count from the sprite image on disk. Prefer the PNG (what the tool
-    # writes at import time, BEFORE the build regenerates the .4bpp) so wiring
-    # this into the import path is reliable; fall back to the built .4bpp.
+    # Picture count from the sheet on disk. Prefer the PNG (what the tool
+    # writes at import time, BEFORE the build regenerates the .4bpp); fall
+    # back to the built .4bpp.
     g_path = os.path.join(
         root, "src", "data", "object_events", "object_event_graphics.h")
     if not os.path.isfile(g_path):
-        return False, applied, [f"missing {g_path}"]
-    g_text = _read_file(g_path)
+        return False, [], [f"missing {g_path}"]
     incm = re.search(
-        re.escape(pic_symbol) + r"\[\]\s*=\s*INCBIN_U16\(\"([^\"]+)\"\)", g_text)
+        re.escape(pic_symbol) + r"\[\]\s*=\s*INCBIN_U16\(\"([^\"]+)\"\)",
+        _read_file(g_path))
     if not incm:
-        return False, applied, [f"{pic_symbol} INCBIN not found"]
+        return False, [], [f"{pic_symbol} INCBIN not found"]
     rel_4bpp = incm.group(1)
     fourbpp = os.path.join(root, rel_4bpp.replace("/", os.sep))
     png = os.path.join(root, (rel_4bpp[:-5] + ".png").replace("/", os.sep))
-
-    num_frames = None
-    if os.path.isfile(png):
-        try:
-            with open(png, "rb") as fh:
-                head = fh.read(24)
-            # PNG IHDR: 8-byte sig + 4 len + "IHDR" + 4 width + 4 height (BE).
-            if head[:8] == b"\x89PNG\r\n\x1a\n" and head[12:16] == b"IHDR":
-                pw = int.from_bytes(head[16:20], "big")
-                ph = int.from_bytes(head[20:24], "big")
-                if pw % w == 0 and ph % h == 0:
-                    num_frames = (pw // w) * (ph // h)
-        except OSError:
-            pass
+    num_frames = png_frame_count(png, w, h)
     if num_frames is None and os.path.isfile(fourbpp):
         size = os.path.getsize(fourbpp)
         if size % bytes_per_frame == 0:
             num_frames = size // bytes_per_frame
     if not num_frames or num_frames < 1:
-        return False, applied, [
+        return False, [], [
             f"{pic_symbol}: could not determine frame count from PNG/.4bpp"]
 
+    plan = plan_pic_table(root, info_name, w, h, num_frames,
+                          pic_symbol=pic_symbol, old_frames=old_frames,
+                          rebuild=rebuild)
+    if not plan.ok:
+        return False, [], [plan.message]
+    if plan.new_text is None:
+        return True, [plan.message], []
     pt_path = os.path.join(
         root, "src", "data", "object_events", "object_event_pic_tables.h")
-    if not os.path.isfile(pt_path):
-        return False, applied, [f"missing {pt_path}"]
-    pt_text = _read_file(pt_path)
-    pat = re.compile(
-        r"(static\s+const\s+struct\s+SpriteFrameImage\s+"
-        + re.escape(pic_table_name) + r"\s*\[\]\s*=\s*\{)(?P<body>[^}]*?)(\};)",
-        re.DOTALL)
-    ptm = pat.search(pt_text)
-    if not ptm:
-        return False, applied, [f"{pic_table_name} not found"]
-
-    desired = [
-        f"    overworld_frame({pic_symbol}, {tile_w}, {tile_h}, {i}),"
-        for i in range(num_frames)]
-    new_block = ptm.group(1) + "\n" + "\n".join(desired) + "\n" + ptm.group(3)
-    if re.sub(r"\s+", "", ptm.group(0)) == re.sub(r"\s+", "", new_block):
-        return True, [f"{pic_table_name} already normalized "
-                      f"({num_frames} frames)"], errors
-    pt_text = pt_text[:ptm.start()] + new_block + pt_text[ptm.end():]
     try:
-        _write_file(pt_path, pt_text)
+        _write_file(pt_path, plan.new_text)
     except Exception as e:
-        return False, applied, [f"pic table write: {e}"]
-    applied.append(
-        f"Normalized {pic_table_name} -> frames 0..{num_frames - 1} "
-        f"of {pic_symbol} ({num_frames} frames)")
-    return True, applied, errors
+        return False, [], [f"pic table write: {e}"]
+    return True, [plan.message], []
 
 
 # ════════════════════════════════════════════════════════════════════════════
@@ -1380,19 +1604,29 @@ def delete_overworld_sprite(
         )
         if m:
             deleted_value = int(m.group(1))
+            # Its own line only (a trailing comment goes with it); the
+            # blank lines around it stay.
             new_eo = re.sub(
-                r"#define\s+" + re.escape(gfx_const) + r"\s+\d+\s*\n",
-                "", eo_text, count=1,
+                r"^[ \t]*#define[ \t]+" + re.escape(gfx_const)
+                + r"[ \t]+\d+\b[^\n]*\n?",
+                "", eo_text, count=1, flags=re.MULTILINE,
             )
-            # Renumber every OBJ_EVENT_GFX_* with a value > deleted_value
+            # Renumber the sprite ids above the deleted one. Only real ids
+            # move: values at or past NUM_OBJ_EVENT_GFX are other things that
+            # share the prefix (OBJ_EVENT_GFX_VARS is 240, the base of the
+            # variable-graphics ids, and must stay 240). Only the number is
+            # rewritten, so the column alignment and any comment stay.
+            num_m = re.search(r"#define\s+NUM_OBJ_EVENT_GFX\s+(\d+)", eo_text)
+            id_limit = int(num_m.group(1)) if num_m else None
+
             def _decrement(m2):
-                name = m2.group(1)
                 val = int(m2.group(2))
-                if val > deleted_value:
-                    val -= 1
-                return f"#define {name} {val}"
+                if val <= deleted_value or (id_limit is not None and val >= id_limit):
+                    return m2.group(0)
+                cut = m2.start(2) - m2.start(0)
+                return m2.group(0)[:cut] + str(val - 1)
             new_eo = re.sub(
-                r"#define\s+(OBJ_EVENT_GFX_\w+)\s+(\d+)",
+                r"#define\s+(OBJ_EVENT_GFX_\w+)\s+(\d+)\b",
                 _decrement, new_eo,
             )
             # Decrement NUM_OBJ_EVENT_GFX

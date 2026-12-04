@@ -1,6 +1,8 @@
 from typing_extensions import override
 from core import pokemon_data_base as pokemon_data
 from core.pokemon_data_base import ReadSourceFile, WriteSourceFile, MissingSourceError
+from core.c_initializer import (c_table_body, c_designated_entries,
+                                c_patch_table, c_patch_struct)
 import re
 import os
 import json
@@ -14,6 +16,31 @@ from .refactor_service import RefactorService
 
 
 logger = logging.getLogger(__name__)
+
+
+def _c_spelling(owner: str, key: str, val) -> str:
+    """The C text for a model value, or ValueError when it has none."""
+    if isinstance(val, bool) or not isinstance(val, (str, int)):
+        raise ValueError(f"{owner}.{key} is {type(val).__name__} {val!r}")
+    return str(val)
+
+
+def _struct_field_changes(owner: str, new: dict, base: dict, skip=()):
+    """Fields of one struct entry that changed since the baseline:
+    ``(set_fields, drop)``. Unchanged fields are not looked at, so a value
+    PorySuite cannot spell in C only matters when it was edited."""
+    set_fields, drop = {}, set()
+    for key, val in new.items():
+        if key in skip or base.get(key, object()) == val:
+            continue
+        if isinstance(val, str) and not val.strip():
+            drop.add(key)  # an emptied field is left to zero-initialise
+            continue
+        set_fields[key] = _c_spelling(owner, key, val)
+    for key in base:
+        if key not in new and key not in skip:
+            drop.add(key)
+    return set_fields, drop
 
 
 class SpeciesData(pokemon_data.SpeciesData):
@@ -835,6 +862,7 @@ class PokemonItems(pokemon_data.PokemonItems):
         # represent; save() rebuilds the on-disk list from this so it round-trips
         # losslessly. None until the first list-shaped load.
         self._items_full_order: list | None = None
+        self._items_wrapper: dict | None = None
 
         # Instantiate your corresponding extractor class
         self.instantiate_extractor(pee.ItemsDataExtractor)
@@ -857,7 +885,7 @@ class PokemonItems(pokemon_data.PokemonItems):
         if isinstance(items, list):
             mapping = {}
             for entry in items:
-                const = entry.get("itemId")
+                const = entry.get("itemId") if isinstance(entry, dict) else None
                 if const:
                     mapping[const] = {
                         k: v for k, v in entry.items() if k != "itemId"
@@ -896,6 +924,12 @@ class PokemonItems(pokemon_data.PokemonItems):
         raw_list = self._extract_item_list(self.data)
         if raw_list is not None:
             self._items_full_order = json.loads(json.dumps(raw_list))
+            # Every OTHER top-level key of a wrapped items.json (a project's
+            # own metadata) is kept, in its position, for save() to write back.
+            if isinstance(self.data, dict):
+                self._items_wrapper = json.loads(json.dumps(
+                    {k: (None if k == "items" else v)
+                     for k, v in self.data.items()}))
         normalized = self._normalize_items(self.data)
         if normalized is not None:
             self.data = normalized
@@ -1022,6 +1056,9 @@ class PokemonItems(pokemon_data.PokemonItems):
         emitted: set = set()
         for orig in order:
             if not isinstance(orig, dict):
+                # Not an item record (PorySuite cannot edit it): keep it in
+                # its slot rather than silently dropping it.
+                out.append(json.loads(json.dumps(orig)))
                 continue
             iid = orig.get("itemId")
             if not iid or counts[iid] > 1:
@@ -1107,6 +1144,7 @@ class PokemonItems(pokemon_data.PokemonItems):
         onto the wrong data without changing the count.
         """
         order = [e for e in (self._items_full_order or []) if isinstance(e, dict)]
+        encoded = [e for e in encoded if isinstance(e, dict)]
         for i, orig in enumerate(order):
             want = orig.get("itemId")
             entry = encoded[i] if i < len(encoded) else None
@@ -1177,7 +1215,13 @@ class PokemonItems(pokemon_data.PokemonItems):
             if shift:
                 self._abort_items_shift(shift)
                 return
-            payload = {"items": encoded}
+            wrapper = getattr(self, "_items_wrapper", None)
+            if isinstance(wrapper, dict) and "items" in wrapper:
+                payload = {k: (encoded if k == "items" else
+                               json.loads(json.dumps(v)))
+                           for k, v in wrapper.items()}
+            else:
+                payload = {"items": encoded}
         if payload is not None:
             original = self.data
             try:
@@ -1588,46 +1632,87 @@ class PokemonEvolutions(pokemon_data.PokemonEvolutions):
             os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8", newline="\n") as tmp:
                 tmp.write(
-                    "const struct Evolution gEvolutionTable[NUM_SPECIES][EVOS_PER_MON] = {}\n"
+                    "const struct Evolution gEvolutionTable[NUM_SPECIES][EVOS_PER_MON] =\n{\n};\n"
                 )
         super().parse_to_c_code()
 
-        with WriteSourceFile(
-            self.project_info, self.get_file_path("EVOLUTION_H")
-        ) as f:
-            f.write(
-                "const struct Evolution gEvolutionTable[NUM_SPECIES][EVOS_PER_MON] =\n{\n"
-            )
-            # Calculate alignment width from the longest species name
-            non_empty = {c: e for c, e in self.data.items() if e}
-            max_len = max((len(f"[{c}]") for c in non_empty), default=0)
-            def _fmt_param(p):
-                """Format a numeric param to match original style:
-                non-zero single digits padded to 2 chars, zero unpadded."""
-                try:
-                    v = int(p)
-                    if v == 0:
-                        return "0"
-                    return f"{v:2d}"
-                except (ValueError, TypeError):
-                    return str(p)
-            for const, evos in self.data.items():
-                if not evos:
-                    continue
-                padded = f"[{const}]".ljust(max_len)
-                prefix = f"    {padded} = {{"
-                if len(evos) == 1:
-                    e = evos[0]
-                    f.write(f"{prefix}{{{e['method']}, {_fmt_param(e['param'])}, {e['targetSpecies']}}}}},\n")
-                else:
-                    parts = []
-                    for e in evos:
-                        parts.append(f"{{{e['method']}, {_fmt_param(e['param'])}, {e['targetSpecies']}}}")
-                    continuation_pad = " " * len(prefix)
-                    first = parts[0]
-                    rest = ",\n".join(f"{continuation_pad}{p}" for p in parts[1:])
-                    f.write(f"{prefix}{first},\n{rest}}},\n")
-            f.write("};\n")
+        # Patch evolution.h IN PLACE: only species whose evolutions changed
+        # since load are rewritten. Comments, #if blocks, extra struct fields
+        # and every untouched row stay byte-identical.
+        rel = self.get_file_path("EVOLUTION_H")
+        with open(path, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+        table = r"\bgEvolutionTable\s*\["
+        body = c_table_body(text, table)
+        if body is None:
+            raise ValueError(
+                "evolution.h: could not find the gEvolutionTable table; the "
+                "file was left unchanged.")
+        spans = {e["key"]: e
+                 for e in c_designated_entries(text, body)}
+        max_len = max((len(f"[{k}]") for k in spans), default=0)
+        replace: dict[str, str] = {}
+        delete: set[str] = set()
+        append: list[str] = []
+        refused: list[str] = []
+        for const, evos in self.data.items():
+            if not self.c_entry_changed(const, evos):
+                continue
+            if not evos:
+                if const in spans:
+                    delete.add(const)
+                continue
+            try:
+                rows = [self._render_evo_row(const, e) for e in evos]
+            except ValueError as exc:
+                refused.append(str(exc))
+                continue
+            if const in spans:
+                # Keep the row's own designator and alignment.
+                old = text[spans[const]["start"]:spans[const]["end"]]
+                prefix = old[:old.index("=") + 1] + " {"
+                line_start = text.rfind("\n", 0, spans[const]["start"]) + 1
+                indent_len = spans[const]["start"] - line_start
+            else:
+                prefix = f"{f'[{const}]'.ljust(max_len)} = {{"
+                indent_len = 4
+            pad = " " * (indent_len + len(prefix))
+            rendered = prefix + (",\n" + pad).join(rows) + "},"
+            if const in spans:
+                replace[const] = rendered
+            else:
+                append.append(rendered)
+        if replace or delete or append:
+            text = c_patch_table(
+                text, table, replace=replace, delete=delete, append=append)
+            with WriteSourceFile(self.project_info, rel) as f:
+                f.write(text)
+        self.snapshot_c_baseline()
+        if refused:
+            raise ValueError(
+                "evolution.h: these species were NOT written because an "
+                "evolution row is incomplete or holds a value PorySuite cannot "
+                "write (their previous rows are kept): " + "; ".join(refused))
+
+    @staticmethod
+    def _render_evo_row(const: str, e) -> str:
+        """``{METHOD, PARAM, TARGET}`` for one evolution. Raises ValueError
+        when a field is missing or empty (a row PorySuite could not read)."""
+        if not isinstance(e, dict):
+            raise ValueError(f"{const}: row {e!r} is not an evolution")
+        vals = []
+        for key in ("method", "param", "targetSpecies"):
+            v = e.get(key)
+            if v is None or isinstance(v, (bool, list, dict)) or not str(v).strip():
+                raise ValueError(f"{const}: evolution {key} is missing")
+            vals.append(v)
+        method, param, target = vals
+        try:
+            iv = int(param)
+            param_s = "0" if iv == 0 else f"{iv:2d}"
+        except (ValueError, TypeError):
+            param_s = str(param)
+        return f"{{{method}, {param_s}, {target}}}"
 
 
 class PokemonConstants(pokemon_data.PokemonConstants):
@@ -1677,6 +1762,19 @@ class PokemonConstants(pokemon_data.PokemonConstants):
         super().save()
 
 
+# One member line of the starter array: indent, SPECIES_ token, the rest
+# (comma, trailing comment, a CR). Lines that are not exactly this (comments,
+# #if lines, blank lines) are never touched.
+_STARTER_MEMBER_RE = re.compile(
+    r"^([ \t]*)(SPECIES_\w+)(\s*,?\s*(?://.*|/\*.*\*/\s*)?\r?)$")
+
+# Declarations the starter codegen adds after ``u16 starterMon``.
+_STARTER_EXTRA_DECLS = frozenset({
+    "u32 shinyPersonality;", "u16 shinyOtId;", "u16 shinySid;",
+    "u16 starterBall;",
+})
+
+
 class PokemonStarters(pokemon_data.PokemonStarters):
     """
     A class that represents the starter Pokemon data.
@@ -1717,91 +1815,125 @@ class PokemonStarters(pokemon_data.PokemonStarters):
         self.__update_starter_choose_c_file()
         self.__update_battle_setup_c_file()
 
-    def __update_starter_choose_c_file(self):
-        """
-        Updates the FIELD_SPECIALS_C file with new starter data.
+    def __source_path(self, file_key: str) -> str:
+        return os.path.join(self.local_util.repo_root(),
+                            self.get_file_path(file_key))
 
-        Reads the existing FIELD_SPECIALS_C file, finds the starter array, and replaces it with the new data.
-        The new data is obtained from the 'data' attribute of the class.
+    def __update_starter_choose_c_file(self):
+        """Refill the species of the starter array in FIELD_SPECIALS_C.
+
+        Only the array's member lines change, and only the species token on
+        each: comments, ``#if`` lines and everything outside the array stay
+        byte-for-byte. A starter added past the last member line gets a new
+        line after it; a removed one loses its line. Nothing is written when
+        the species are unchanged.
         """
-        try:
-            reader = ReadSourceFile(
-                self.project_info, self.get_file_path("FIELD_SPECIALS_C", True)
-            )
-        except FileNotFoundError:
-            reader = ReadSourceFile(
-                self.project_info, self.get_file_path("FIELD_SPECIALS_C")
-            )
-        with reader as f:
+        path = self.__source_path("FIELD_SPECIALS_C")
+        if not os.path.isfile(path):
+            return
+        with open(path, encoding="utf-8", newline="") as f:
             content = f.read()
-        pattern = re.compile(
-            r"(const u16 sStarter(?:Mon|Species)\[\]\s*=\s*{)(.*?)(};)", re.S
-        )
-        m = pattern.search(content)
-        if m:
-            starter_entries = list(self.data)
-            starter_lines = "\n".join(
-                f"    {s['species']}," if i < len(starter_entries) - 1 else f"    {s['species']}"
-                for i, s in enumerate(starter_entries)
-            )
-            replacement = f"{m.group(1)}\n{starter_lines}\n{m.group(3)}"
-            content = content[: m.start()] + replacement + content[m.end() :]
-        with WriteSourceFile(
-            self.project_info, self.get_file_path("FIELD_SPECIALS_C")
-        ) as f:
+        m = re.search(r"\bsStarter(?:Mon|Species)\s*\[\s*\]\s*=\s*\{",
+                      content)
+        if not m:
+            return
+        close = content.find("};", m.end())
+        if close == -1:
+            return
+        body = content[m.end():close]
+        eol = "\r\n" if "\r\n" in content else "\n"
+        lines = body.split("\n")
+        slots = [i for i, ln in enumerate(lines) if _STARTER_MEMBER_RE.match(ln)]
+        wanted = [str(s.get("species") or "").strip()
+                  for s in self.data if isinstance(s, dict)]
+        wanted = [w for w in wanted if w]
+        new_lines = list(lines)
+        for i, sp in zip(slots, wanted):
+            new_lines[i] = _STARTER_MEMBER_RE.sub(
+                lambda mm: mm.group(1) + sp + mm.group(3), lines[i], count=1)
+        drop = set(slots[len(wanted):])
+        extra = wanted[len(slots):]
+        if extra:
+            # More starters than member lines: every line is used, so the
+            # new ones go after the last member line.
+            if slots:
+                at = slots[-1] + 1
+                lm = _STARTER_MEMBER_RE.match(new_lines[slots[-1]])
+                if "," not in lm.group(3).split("//")[0].split("/*")[0]:
+                    new_lines[slots[-1]] = (lm.group(1) + lm.group(2) + ","
+                                            + lm.group(3))
+                indent = lm.group(1)
+            else:
+                indent, at = "    ", 1 if len(lines) > 1 else len(lines)
+            cr = "\r" if eol == "\r\n" else ""
+            add = [f"{indent}{sp}," + cr for sp in extra]
+            new_lines[at:at] = add
+        new_lines = [ln for i, ln in enumerate(new_lines) if i not in drop]
+        new_body = "\n".join(new_lines)
+        if new_body == body:
+            return
+        content = content[:m.end()] + new_body + content[close:]
+        with open(path, "w", encoding="utf-8", newline="") as f:
             f.write(content)
 
     def __update_battle_setup_c_file(self):
-        """
-        Updates the battle setup C file by modifying specific lines of code.
-        This method reads the existing file, makes the necessary modifications,
-        and writes the updated lines back to the file.
-        """
-        battle_setup_lines = []
-        try:
-            reader = ReadSourceFile(
-                self.project_info, self.get_file_path("BATTLE_SETUP_C", True)
-            )
-        except FileNotFoundError:
-            reader = ReadSourceFile(
-                self.project_info, self.get_file_path("BATTLE_SETUP_C")
-            )
-        with reader as f:
-            inside_give_starter_function = False
-            for line in f:
-                if line.strip() == "static void CB2_GiveStarter(void)":
-                    inside_give_starter_function = True
-                    battle_setup_lines.append(line)
-                    continue
-                if inside_give_starter_function:
-                    if line.startswith("{"):
-                        battle_setup_lines.append(line)
-                        continue
-                    if line.startswith("}"):
-                        inside_give_starter_function = False
-                        battle_setup_lines.append(line)
-                        continue
-                    elif "u16 starterMon" in line:
-                        extra = ""
-                        if any((s.get("shiny_chance") or 0.0) > 0.0 for s in self.data):
-                            extra += "\n    u32 shinyPersonality;\n    u16 shinyOtId;\n    u16 shinySid;"
-                        if any(s.get("ball_item") for s in self.data):
-                            extra += "\n    u16 starterBall;"
-                        if extra:
-                            line = line.rstrip("\n") + extra + "\n"
-                        battle_setup_lines.append(line)
-                    elif "ScriptGiveMon(starterMon" in line:
-                        line = self.__generate_switch_case_code()
-                        battle_setup_lines.append(line)
-                    else:
-                        battle_setup_lines.append(line)
-                if not inside_give_starter_function:
-                    battle_setup_lines.append(line)
+        """Regenerate the starter switch inside ``CB2_GiveStarter``.
 
-        with WriteSourceFile(
-            self.project_info, self.get_file_path("BATTLE_SETUP_C")
-        ) as f:
-            f.writelines(battle_setup_lines)
+        Projects without that function (vanilla FireRed gives its starters
+        from scripts) are not touched. When it exists, only the function's
+        give-mon section and the declarations this code adds change; running
+        it again replaces its own earlier output instead of nesting a new
+        switch inside every case. Nothing is written when the text is the
+        same.
+        """
+        path = self.__source_path("BATTLE_SETUP_C")
+        if not os.path.isfile(path):
+            return
+        with open(path, encoding="utf-8", newline="") as f:
+            content = f.read()
+        eol = "\r\n" if "\r\n" in content else "\n"
+        lines = content.replace("\r\n", "\n").split("\n")
+        try:
+            start = next(i for i, ln in enumerate(lines)
+                         if ln.strip() == "static void CB2_GiveStarter(void)")
+            end = next(i for i in range(start + 1, len(lines))
+                       if lines[i].startswith("}"))
+        except StopIteration:
+            return
+        func = [ln for ln in lines[start:end]
+                if ln.strip() not in _STARTER_EXTRA_DECLS]
+        extra = []
+        if any((s.get("shiny_chance") or 0.0) > 0.0 for s in self.data):
+            extra += ["    u32 shinyPersonality;", "    u16 shinyOtId;",
+                      "    u16 shinySid;"]
+        if any(s.get("ball_item") for s in self.data):
+            extra += ["    u16 starterBall;"]
+        decl = next((i for i, ln in enumerate(func) if "u16 starterMon" in ln),
+                    None)
+        if decl is not None:
+            func[decl + 1:decl + 1] = extra
+        switch = self.__generate_switch_case_code().rstrip("\n").split("\n")
+        sw = next((i for i, ln in enumerate(func)
+                   if ln.strip() == "switch(gSpecialVar_Result)"), None)
+        if sw is not None:
+            # Our own earlier switch: replace it up to its closing brace.
+            sw_end = next((i for i in range(sw + 1, len(func))
+                           if func[i] == "    }"), None)
+            if sw_end is None:
+                return
+            func[sw:sw_end + 1] = switch
+        else:
+            give = next((i for i, ln in enumerate(func)
+                         if "ScriptGiveMon(starterMon" in ln), None)
+            if give is None:
+                return
+            func[give:give + 1] = switch
+        new_lines = lines[:start] + func + lines[end:]
+        new_content = eol.join(new_lines)
+        if new_content == content:
+            return
+        with open(path, "w", encoding="utf-8", newline="") as f:
+            f.write(new_content)
 
     def __generate_switch_case_code(self):
         """
@@ -1935,17 +2067,46 @@ class PokemonTrainers(pokemon_data.PokemonTrainers):
         except Exception:
             return {}
 
+        # A staged rename names its own old and new constant: use it.
+        # Pairing "defined but not in the JSON" with "in the JSON but not
+        # defined" by POSITION renamed the wrong trainer whenever another
+        # constant was missing from the JSON (e.g. one the parser skipped).
+        out = {old: new for old, new in self._pending_trainer_renames()
+               if old in defined_set and new not in defined_set}
         json_set = set(self.data.keys())
-        orphaned = [n for n in defined_order if n not in json_set]    # old names
-        new_names = [n for n in self.data   if n not in defined_set]  # new names
+        orphaned = [n for n in defined_order
+                    if n not in json_set and n not in out]
+        new_names = [n for n in self.data
+                     if n not in defined_set and n not in out.values()]
+        if len(orphaned) == 1 and len(new_names) == 1:
+            # Exactly one candidate each way: unambiguous.
+            out[orphaned[0]] = new_names[0]
+        elif orphaned and new_names:
+            logger.warning(
+                "Trainer constants differ from opponents.h in more than one "
+                "place and no staged rename explains them; opponents.h was "
+                "left unchanged. Not in the data: %s. Not defined: %s.",
+                ", ".join(orphaned), ", ".join(new_names))
+        return out
 
-        if len(orphaned) != len(new_names):
-            # Mismatch – only rename what we can safely pair up
-            count = min(len(orphaned), len(new_names))
-            orphaned  = orphaned[:count]
-            new_names = new_names[:count]
+    def _pending_trainer_renames(self) -> list[tuple[str, str]]:
+        """(old, new) trainer constants staged in the refactor service."""
+        svc = getattr(self.parent, "refactor_service", None)
+        out = []
+        for op in getattr(svc, "pending", None) or []:
+            if op.get("op") == "rename_trainer" and op.get("old") and op.get("new"):
+                out.append((op["old"], op["new"]))
+        return out
 
-        return dict(zip(orphaned, new_names))
+    def _pending_party_renames(self) -> list[tuple[str, str]]:
+        svc = getattr(self.parent, "refactor_service", None)
+        out = []
+        for op in getattr(svc, "pending", None) or []:
+            if (op.get("op") == "rename_trainer" and op.get("old_party")
+                    and op.get("new_party")
+                    and op["old_party"] != op["new_party"]):
+                out.append((op["old_party"], op["new_party"]))
+        return out
 
     def _build_party_symbol_rename_map(self) -> dict[str, str]:
         """Return {old_symbol: new_symbol} for any party symbols renamed in
@@ -1973,6 +2134,8 @@ class PokemonTrainers(pokemon_data.PokemonTrainers):
         referenced_order: list[str] = []
         referenced_set:   set[str]  = set()
         for info in self.data.values():
+            if not isinstance(info, dict):
+                continue
             party_val = str(info.get("party", ""))
             m = ref_pat.search(party_val)
             if m:
@@ -1980,15 +2143,21 @@ class PokemonTrainers(pokemon_data.PokemonTrainers):
                 referenced_order.append(sym)
                 referenced_set.add(sym)
 
-        orphaned = [s for s in declared_order if s not in referenced_set]
-        new_syms = [s for s in referenced_order if s not in declared_set]
-
-        if len(orphaned) != len(new_syms):
-            count = min(len(orphaned), len(new_syms))
-            orphaned = orphaned[:count]
-            new_syms = new_syms[:count]
-
-        return dict(zip(orphaned, new_syms))
+        out = {old: new for old, new in self._pending_party_renames()
+               if old in declared_set and new not in declared_set}
+        orphaned = [s for s in declared_order
+                    if s not in referenced_set and s not in out]
+        new_syms = [s for s in referenced_order
+                    if s not in declared_set and s not in out.values()]
+        if len(orphaned) == 1 and len(new_syms) == 1:
+            out[orphaned[0]] = new_syms[0]
+        elif orphaned and new_syms:
+            logger.warning(
+                "Party symbols differ from trainer_parties.h in more than one "
+                "place and no staged rename explains them; trainer_parties.h "
+                "was left unchanged. Unreferenced: %s. Undeclared: %s.",
+                ", ".join(orphaned), ", ".join(new_syms))
+        return out
 
     @staticmethod
     def _apply_word_renames(text: str, rename_map: dict[str, str]) -> str:
@@ -2060,6 +2229,8 @@ class PokemonTrainers(pokemon_data.PokemonTrainers):
         renames = self._trainer_class_rename_map()
         fixed: list[str] = []
         for const, info in self.data.items():
+            if not isinstance(info, dict):
+                continue
             cls = str(info.get("trainerClass", "")).strip()
             if cls and cls not in defined:
                 new_cls = self._resolve_trainer_class(cls, defined, renames)
@@ -2080,22 +2251,13 @@ class PokemonTrainers(pokemon_data.PokemonTrainers):
         self._reconcile_trainer_classes()
         super().parse_to_c_code()
 
-        # 1. Write the trainer struct file
-        with WriteSourceFile(self.project_info, self.get_file_path("TRAINERS_H")) as f:
-            f.write("const struct Trainer gTrainers[] = {\n")
-            for const, info in self.data.items():
-                f.write(f"    [{const}] = {{\n")
-                for key, val in info.items():
-                    # Skip empty values — writing ".field = ," is invalid C
-                    # and breaks the build.  The compiler zero-initialises the
-                    # field instead, which is always safe for unused trainers.
-                    if str(val).strip():
-                        f.write(f"        .{key} = {val},\n")
-                f.write("    },\n")
-            f.write("};\n")
+        # 1. Patch the trainer struct file IN PLACE. Only entries whose data
+        # changed since load are rewritten; comments, #if blocks, entries the
+        # parser could not read and every untouched trainer stay verbatim.
+        const_renames = self._build_trainer_const_rename_map()
+        refused = self._patch_trainers_h(const_renames)
 
         # 2. Sync renamed trainer constants → opponents.h
-        const_renames = self._build_trainer_const_rename_map()
         if const_renames:
             opponents_path = self._full(self._OPPONENTS_H)
             try:
@@ -2121,6 +2283,90 @@ class PokemonTrainers(pokemon_data.PokemonTrainers):
                 print(f"Updated {self._PARTIES_H}: renamed {len(party_renames)} party symbol(s)")
             except Exception as e:
                 print(f"Warning: could not update {self._PARTIES_H}: {e}")
+
+        self.snapshot_c_baseline()
+        if refused:
+            raise ValueError(
+                "trainers.h: these trainers were NOT written because a field "
+                "holds a value PorySuite cannot turn into C (the file keeps "
+                "their previous entries): " + "; ".join(refused))
+
+    _TRAINERS_TABLE = r"\bgTrainers\s*\[[^\]]*\]\s*="
+
+    @staticmethod
+    def _render_trainer(const: str, info: dict) -> str:
+        """``[CONST] = { ... },`` for one trainer. Raises ValueError for a
+        value that has no C spelling (list, dict, bool, None)."""
+        lines = [f"[{const}] = {{"]
+        for key, val in info.items():
+            _c_spelling(const, key, val)
+            # Skip empty values — writing ".field = ," is invalid C and
+            # breaks the build. The compiler zero-initialises the field.
+            if str(val).strip():
+                lines.append(f"        .{key} = {val},")
+        lines.append("    },")
+        return "\n".join(lines)
+
+    def _patch_trainers_h(self, const_renames: dict[str, str]) -> list[str]:
+        """Rewrite only the changed trainers in trainers.h. Returns a list of
+        trainers that could not be written (their old entry is kept)."""
+        rel = self.get_file_path("TRAINERS_H")
+        path = os.path.join(self.local_util.repo_root(), rel)
+        with open(path, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+        body = c_table_body(text, self._TRAINERS_TABLE, allow_bare=True)
+        if body is None:
+            raise ValueError(
+                "trainers.h: could not find the gTrainers table; the file "
+                "was left unchanged.")
+        spans = {e["key"]: e for e in c_designated_entries(text, body)}
+        in_file = set(spans)
+        new_to_old = {new: old for old, new in const_renames.items()}
+        replace: dict[str, str] = {}
+        append: list[str] = []
+        refused: list[str] = []
+        for const, info in self.data.items():
+            if not isinstance(info, dict):
+                continue  # not a trainer (e.g. a note); stays JSON-only
+            old = new_to_old.get(const)
+            file_key = old if old in in_file and const not in in_file else const
+            bkey = old if file_key == old else const
+            if file_key in in_file and not self.c_entry_changed(
+                    const, info, baseline_key=bkey):
+                if file_key != const:
+                    # Renamed only: change the designator, keep the body.
+                    e = spans[file_key]
+                    replace[file_key] = re.sub(
+                        r"^\[[^\]]*\]", lambda _m: f"[{const}]",
+                        text[e["start"]:e["end"]], count=1)
+                continue
+            base = (self._c_baseline or {}).get(bkey)
+            try:
+                if file_key in in_file and isinstance(base, dict):
+                    # Patch only the fields that changed; every other line
+                    # of the entry (comments, unknown fields) stays.
+                    set_fields, drop = _struct_field_changes(const, info, base)
+                    e = spans[file_key]
+                    entry = re.sub(r"^\[[^\]]*\]", lambda _m: f"[{const}]",
+                                   text[e["start"]:e["end"]], count=1)
+                    rendered = c_patch_struct(entry, set_fields, drop)
+                else:
+                    rendered = self._render_trainer(const, info)
+            except ValueError as exc:
+                refused.append(str(exc))
+                continue
+            if file_key in in_file:
+                replace[file_key] = rendered
+            else:
+                append.append(rendered)
+        if not replace and not append:
+            return refused
+        text = c_patch_table(
+            text, self._TRAINERS_TABLE, replace=replace, append=append,
+            allow_bare=True)
+        with WriteSourceFile(self.project_info, rel) as f:
+            f.write(text)
+        return refused
 
 
 class PokemonMoves(pokemon_data.PokemonMoves):
@@ -2343,7 +2589,6 @@ class PokemonMoves(pokemon_data.PokemonMoves):
             moves_const_path = os.path.join(
                 self._repo_root, "include", "constants", "moves.h"
             )
-            index_by_move: dict[str, int] = {}
             max_move_index = -1
             try:
                 import re as _re
@@ -2352,11 +2597,9 @@ class PokemonMoves(pokemon_data.PokemonMoves):
                         _m = _re.match(r'\s*#define\s+(MOVE_\w+)\s+(\d+)', _line)
                         if _m:
                             _idx = int(_m.group(2))
-                            index_by_move[_m.group(1)] = _idx
                             if _idx > max_move_index:
                                 max_move_index = _idx
             except Exception:
-                index_by_move = {}
                 max_move_index = -1
 
             moves_by_const = dict(self.data.get("moves", {}).items())
@@ -2419,98 +2662,11 @@ class PokemonMoves(pokemon_data.PokemonMoves):
                     )
                     skip_battle_moves_write = True
 
+            refused: list[str] = []
             if not skip_battle_moves_write:
-                with WriteSourceFile(self.project_info, rel_path) as f:
-                  f.write("const struct BattleMove gBattleMoves[MOVES_COUNT] =\n{\n")
-                  if max_move_index >= 0:
-                      # Walk every slot 0..max_move_index. Three cases:
-                      #
-                      #   a) We have full data for the slot → emit the
-                      #      `[MOVE_FOO] = { .field = ..., }` block.
-                      #   b) Slot 0 (MOVE_NONE) → always emit the canonical
-                      #      one-line `[MOVE_NONE] = {0}` placeholder.
-                      #   c) Any other slot whose data is missing from the
-                      #      in-memory cache → emit `[MOVE_FOO] = {0}` under
-                      #      ITS OWN constant name. Critically, we do NOT
-                      #      emit a bare `[MOVE_NONE] = {0}` here — that
-                      #      would produce a duplicate-array-index error
-                      #      under agbcc (legacy `make` target, builds with
-                      #      `-Werror`) and a noisy warning under modern
-                      #      gcc, AND it would silently clobber slot 0's
-                      #      intent if a future loader only sees the
-                      #      placeholder. Using each slot's own name keeps
-                      #      every designator unique and round-trips
-                      #      cleanly back through the loader.
-                      const_by_index: dict[int, str] = {}
-                      for k, v in index_by_move.items():
-                          if v not in const_by_index or const_by_index[v] == "MOVE_NONE":
-                              const_by_index[v] = k
-                      wrote_any = False
-                      for slot in range(max_move_index + 1):
-                          move_const = const_by_index.get(slot)
-                          is_full = bool(
-                              move_const
-                              and move_const != "MOVE_NONE"
-                              and move_const in moves_by_const
-                          )
-                          if is_full:
-                              if wrote_any:
-                                  f.write("\n")
-                              wrote_any = True
-                              info = moves_by_const[move_const]
-                              f.write(f"    [{move_const}] =\n    {{\n")
-                              for key, val in info.items():
-                                  if key in ("id", "description", "name", "animation"):
-                                      continue
-                                  f.write(f"        .{key} = {val},\n")
-                              f.write("    },\n")
-                          elif slot == 0:
-                              # Canonical MOVE_NONE entry. Vanilla
-                              # pokefirered emits a full struct here
-                              # (effect=EFFECT_HIT, etc.); the one-line
-                              # `{0}` form is functionally equivalent
-                              # (every field zero-initialised) and is
-                              # what the engine already sees when a move
-                              # hasn't been edited inside PorySuite.
-                              if wrote_any:
-                                  f.write("\n")
-                              wrote_any = True
-                              f.write("    [MOVE_NONE] = {0},\n")
-                          elif move_const:
-                              # Non-zero slot whose data is missing from
-                              # the in-memory cache. Preserve the slot's
-                              # identity by writing `[MOVE_FOO] = {0}`
-                              # under its own designator. This produces
-                              # valid C99 and avoids the duplicate-
-                              # designator trap. The engine sees a zero-
-                              # initialised move at this slot — same as
-                              # if we omitted the line entirely (C99
-                              # zero-fills missing slots) — but the
-                              # named placeholder lets the loader and
-                              # the user see at a glance which move
-                              # slot has lost its data and may need to
-                              # be restored from `git` or re-imported.
-                              if wrote_any:
-                                  f.write("\n")
-                              wrote_any = True
-                              f.write(f"    [{move_const}] = {{0}},\n")
-                          # else: no name for this slot → omit entirely.
-                          # C99 zero-fills the missing slot; no designator
-                          # needed.
-                  else:
-                      # Fallback: no constants file — write densely as before
-                      move_items = list(moves_by_const.items())
-                      for idx, (move, info) in enumerate(move_items):
-                          f.write(f"    [{move}] =\n    {{\n")
-                          for key, val in info.items():
-                              if key in ("id", "description", "name", "animation"):
-                                  continue
-                              f.write(f"        .{key} = {val},\n")
-                          f.write("    },\n")
-                          if idx < len(move_items) - 1:
-                              f.write("\n")
-                  f.write("};\n")
+                refused = self._patch_battle_moves_h(rel_path, moves_by_const)
         else:
+            refused = []
             self._log_missing_header(rel_path)
 
         # Update in-game move names in move_names.h (in-place patching)
@@ -2553,12 +2709,23 @@ class PokemonMoves(pokemon_data.PokemonMoves):
                         desc_text = fh.read()
                     desc_changed = False
                     new_consts = []   # (move_const, c_var, c_desc) for moves missing from file
+                    # The pointer table says which variable each move uses;
+                    # a name guessed from the constant can differ from it and
+                    # used to add a second, duplicate pointer entry.
+                    ptr_var = {
+                        pm.group(1): pm.group(2) for pm in _re.finditer(
+                            r"\[\s*(MOVE_\w+)\s*-\s*1\s*\]\s*=\s*(\w+)",
+                            desc_text)}
+                    base_descs = (self._c_baseline or {}).get(
+                        "move_descriptions") or {}
                     for move, new_desc in desc_edits.items():
                         if not new_desc and new_desc != "":
                             continue
+                        if base_descs.get(move) == new_desc and move in ptr_var:
+                            continue  # untouched: leave the C text as it is
                         suffix = move.replace("MOVE_", "") if move.startswith("MOVE_") else move
                         var_name = "".join(part.capitalize() for part in suffix.split("_"))
-                        c_var = f"gMoveDescription_{var_name}"
+                        c_var = ptr_var.get(move) or f"gMoveDescription_{var_name}"
                         pat = _re.compile(
                             r"(" + _re.escape(c_var)
                             + r"\s*\[\]\s*=\s*_\()\"(?:[^\\\"]|\\.)*\"(\s*\)\s*;)",
@@ -2607,6 +2774,77 @@ class PokemonMoves(pokemon_data.PokemonMoves):
                 except Exception:
                     pass
 
+        try:
+            self._write_learnsets_to_c()
+        finally:
+            self.snapshot_c_baseline()
+        if refused:
+            raise ValueError(
+                "battle_moves.h: these moves were NOT written because a field "
+                "holds a value PorySuite cannot turn into C (the file keeps "
+                "their previous entries): " + "; ".join(refused))
+
+    _BATTLE_MOVES_TABLE = r"\bgBattleMoves\s*\["
+    _MOVE_SKIP_KEYS = ("id", "description", "name", "animation")
+
+    def _render_move(self, const: str, info: dict) -> str:
+        lines = [f"[{const}] =", "    {"]
+        for key, val in info.items():
+            if key in self._MOVE_SKIP_KEYS:
+                continue
+            lines.append(f"        .{key} = {_c_spelling(const, key, val)},")
+        lines.append("    },")
+        return "\n".join(lines)
+
+    def _patch_battle_moves_h(self, rel_path: str, moves_by_const: dict) -> list[str]:
+        """Rewrite only the moves whose data changed since load. Comments,
+        #if blocks, fields PorySuite does not model, moves missing from the
+        cache and every untouched move stay byte-identical. Returns the moves
+        that could not be written."""
+        path = os.path.join(self._repo_root, rel_path)
+        with open(path, encoding="utf-8", newline="") as fh:
+            text = fh.read()
+        body = c_table_body(text, self._BATTLE_MOVES_TABLE, allow_bare=True)
+        if body is None:
+            raise ValueError(
+                "battle_moves.h: could not find the gBattleMoves table; the "
+                "file was left unchanged.")
+        spans = {e["key"]: e for e in c_designated_entries(text, body)}
+        base_moves = (self._c_baseline or {}).get("moves") or {}
+        replace: dict[str, str] = {}
+        append: list[str] = []
+        refused: list[str] = []
+        for const, info in moves_by_const.items():
+            if not isinstance(info, dict):
+                continue
+            base = base_moves.get(const)
+            if const in spans and base == info:
+                continue
+            try:
+                if const in spans and isinstance(base, dict):
+                    entry = text[spans[const]["start"]:spans[const]["end"]]
+                    set_fields, drop = _struct_field_changes(
+                        const, info, base, skip=self._MOVE_SKIP_KEYS)
+                    if not set_fields and not drop:
+                        continue
+                    if "." in entry:
+                        replace[const] = c_patch_struct(entry, set_fields, drop)
+                        continue
+                if const in spans:
+                    replace[const] = self._render_move(const, info)
+                elif len(info) > 1:
+                    append.append(self._render_move(const, info))
+            except ValueError as exc:
+                refused.append(str(exc))
+        if replace or append:
+            text = c_patch_table(text, self._BATTLE_MOVES_TABLE,
+                                 replace=replace, append=append,
+                                 allow_bare=True)
+            with WriteSourceFile(self.project_info, rel_path) as f:
+                f.write(text)
+        return refused
+
+    def _write_learnsets_to_c(self) -> None:
         # Persist species learnsets to C headers (level-up, TM/HM, tutor, egg).
         # Skip when direct writers (_write_moves_headers) already handled these.
         if getattr(self, "_skip_parse_to_c", False):
@@ -2760,12 +2998,17 @@ class PokemonMoves(pokemon_data.PokemonMoves):
                 if _tm:
                     valid_tutor = set(re.findall(r"=\s*(MOVE_[A-Z0-9_]+)", _tm.group(1)))
 
-                def _rebuild_tutor_line(sp: str) -> str:
+                def _rebuild_tutor_line(sp: str, on_disk=()) -> str:
+                    # A move already in this species' line stays even when it
+                    # is not in sTutorMoves (the project builds it some other
+                    # way); only a NEW unlisted move is left out.
                     entries = [e for e in species_moves.get(sp, []) if _method(e) == "TUTOR"]
                     seen: list = []
                     for e in entries:
                         mv = e.get("move")
-                        if mv and (not valid_tutor or mv in valid_tutor) and mv not in seen:
+                        if (mv and (not valid_tutor or mv in valid_tutor
+                                    or mv in on_disk)
+                                and mv not in seen):
                             seen.append(mv)
                     if not seen:
                         return " 0"   # existing line with no valid tutors -> reset to 0
@@ -2774,7 +3017,8 @@ class PokemonMoves(pokemon_data.PokemonMoves):
 
                 def _tut_sub(m):
                     sp = m.group(1)
-                    return f"[{sp}] ={_rebuild_tutor_line(sp)},"
+                    on_disk = set(re.findall(r"TUTOR\((MOVE_\w+)\)", m.group(0)))
+                    return f"[{sp}] ={_rebuild_tutor_line(sp, on_disk)},"
 
                 # DOTALL + non-greedy so MULTI-LINE bitmask entries
                 # ([SPECIES_X] = TUTOR(A)\n | TUTOR(B),) are matched and rewritten,
@@ -2932,37 +3176,57 @@ class Pokedex(pokemon_data.Pokedex):
                 indent = body_ln[: len(body_ln) - len(body_ln.lstrip())]
                 break
 
-        # Capture comment lines from the old enum body so they can be
-        # re-inserted at the correct positions in the regenerated body.
-        # Map: NATIONAL_DEX_* constant → list of comment lines that precede it.
+        # Rebuild the enum body IN PLACE. Each member line is kept verbatim
+        # (explicit values, trailing comments) and moves together with the
+        # comment lines directly above it; members the project data does not
+        # know about, preprocessor lines and anything else stay where they
+        # are. Only the order of known members changes, and new members are
+        # added after the last known one.
         old_body_lines = lines[start_idx + 1 : end_idx]
-        comments_before: dict[str, list[str]] = {}
-        pending_comments: list[str] = []
+        member_re = re.compile(r"^\s*(NATIONAL_DEX_\w+)\b")
+        want: list[str] = []
+        seen_want: set[str] = set()
+        for entry in self.data.get("national_dex", []):
+            const = entry.get("dex_constant") if isinstance(entry, dict) else None
+            if const and const not in seen_want:
+                want.append(const)
+                seen_want.add(const)
+        items: list[tuple[str, str]] = []   # ("fixed", text) | ("slot", const)
+        units: dict[str, str] = {}
+        pending: list[str] = []
         for obl in old_body_lines:
             stripped = obl.strip()
-            if stripped.startswith("//"):
-                pending_comments.append(obl)
-            elif stripped.startswith("NATIONAL_DEX_"):
-                # Extract the constant name (strip trailing comma)
-                cname = stripped.rstrip(",").strip()
-                if pending_comments:
-                    comments_before[cname] = list(pending_comments)
-                    pending_comments.clear()
-
-        # Build new body preserving simple style: one constant per line with trailing comma
-        new_body = []
-        # Re-insert any comments that preceded NATIONAL_DEX_NONE
-        for cl in comments_before.get("NATIONAL_DEX_NONE", []):
-            new_body.append(cl if cl.endswith("\n") else cl + "\n")
-        new_body.append(f"{indent}NATIONAL_DEX_NONE,\n")
-        for entry in self.data.get("national_dex", []):
-            const = entry.get("dex_constant")
-            if not const:
+            if stripped.startswith("//") or stripped.startswith("/*"):
+                pending.append(obl)
                 continue
-            # Re-insert any comments that preceded this constant
-            for cl in comments_before.get(const, []):
-                new_body.append(cl if cl.endswith("\n") else cl + "\n")
-            new_body.append(f"{indent}{const},\n")
+            m = member_re.match(obl)
+            names = re.findall(r"\bNATIONAL_DEX_\w+", obl)
+            if (m and len(names) == 1 and m.group(1) not in units
+                    and (m.group(1) in seen_want
+                         or m.group(1) == "NATIONAL_DEX_NONE")):
+                units[m.group(1)] = "".join(pending) + obl
+                items.append(("slot", m.group(1)))
+            else:
+                items.append(("fixed", "".join(pending) + obl))
+                seen_want.difference_update(names)
+            pending = []
+        if pending:
+            items.append(("fixed", "".join(pending)))
+        order = (["NATIONAL_DEX_NONE"] if "NATIONAL_DEX_NONE" in units else []) + [
+            c for c in want if c in seen_want or c in units]
+        slot_positions = [i for i, it in enumerate(items) if it[0] == "slot"]
+        nl_char = "\r\n" if content.count("\r\n") else "\n"
+        def _unit(const: str) -> str:
+            return units.get(const) or f"{indent}{const},{nl_char}"
+        new_body = []
+        fill = iter(order)
+        last_slot = slot_positions[-1] if slot_positions else -1
+        for i, (kind, val) in enumerate(items):
+            new_body.append(_unit(next(fill)) if kind == "slot" else val)
+            if i == last_slot:
+                new_body.extend(_unit(c) for c in fill)
+        if last_slot == -1:
+            new_body.extend(_unit(c) for c in fill)
 
         # Assemble new file content
         # Keep everything up to and including the 'enum {' line

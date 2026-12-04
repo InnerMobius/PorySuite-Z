@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 2, 3, 12, 17 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """SongData → .mid exporter.
 
 The build makes a song's .s from its .mid with mid2agb, so a .mid written here
@@ -82,6 +95,14 @@ EDITABLE_CONTROLS = frozenset(('BEND', 'BENDR', 'VOL', 'PAN', 'VOICE',
                                'MOD', 'LFOS', 'MODT', 'LFODL', 'TUNE', 'TEMPO'))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §3, §12 first. Contracts it carries: C13, C54.
+# What: Lays a song out on the playback clock (pattern calls expanded), with an optional edit
+#   applied.
+# Why: cmd.tick is a text position; anything that times events must use the expansion (2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def expand_song(song: SongData, edit: Optional[SongEdit] = None) -> list:
     """Every track on the playback clock, with an editor's edits applied.
 
@@ -273,6 +294,18 @@ def _apply_loop(ex: '_Expanded', start, end) -> None:
     ex.end_time = max(int(end), max([t for t, _s, _c in ex.events], default=0))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §3, §2, §12, §17 first. Contracts it carries: C13, C5, C55 (export
+#   fallback), C60.
+# What: Renders a parsed song to a MIDI file object (format 1, tempo and markers in the first
+#   track).
+# Why: Round-trip contract mid2agb(song_to_midi(parse(.s))) == .s, repaired 2026-11-15 (383/383, was
+#   28/383).
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'Piano Roll: [song] could not be saved — three different TIE/EOT pairings
+#   disagreed — FIXED 2026-11-18'
 def song_to_midi(song: SongData, edit: Optional[SongEdit] = None) -> mido.MidiFile:
     """Convert a parsed/edited SongData into a playable mido.MidiFile.
 
@@ -807,6 +840,11 @@ def _clamp_velocity(v):
     return max(1, min(127, int(v)))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §2, §3 first. Contracts it carries: C9, C14, C5.
+# What: Writes song_to_midi output to disk unless byte-identical; never raises.
+# Why: Byte-equality guard so a re-save does not move the .mid's time or dirty git (docstring).
 def write_midi_file(song: SongData, path: str) -> bool:
     """Render `song` to a .mid file on disk.
 

@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 1, 2, 3, 12, 13 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """
 Parser for GBA M4A song .s (assembly) files.
 
@@ -26,6 +39,13 @@ STRUCTURE_CMDS = frozenset(('LABEL', 'GOTO', 'PATT', 'PEND', 'FINE', 'WAIT'))
 NOTE_CMDS = frozenset(('NOTE', 'TIE', 'EOT'))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C53.
+# What: The single definition of which commands carry an editable value (numbering for origin).
+# Why: Recorded DO-NOT: keep is_value_command as the single definition (2026-11-18).
+# Record: BUGS_ARCHIVE: 'Piano Roll: a save is refused as "changed on disk" after anything rewrites
+#   the .s — FIXED 2026-11-18'
 def is_value_command(cmd: str) -> bool:
     """True for a command whose VALUE an editor can change.
 
@@ -66,6 +86,12 @@ class TrackCommand:
     # None for notes and structure: an editor's notes come from its canvas,
     # not from the file, so they are never matched up this way.
     origin: Optional[tuple] = None
+    # Where this command's value is written in the file it was read from:
+    # (line index, operand index on that line's ``.byte``). Lets a save change
+    # just that value in place (safe_song_save). Layout-dependent on purpose,
+    # unlike `origin`; None for commands an editor created. Read it with
+    # getattr -- a command parsed by an older reader has no such field.
+    src: Optional[tuple] = None
 
     def __post_init__(self):
         # Snapshot the parse-time value. If the UI later edits `value`, this
@@ -108,14 +134,24 @@ class SongData:
 
     # Raw .equ values for round-trip writing
     _raw_equs: dict = field(default_factory=dict)
+    # Header values ('pri', 'rev', 'mvl', 'key', 'tbs') whose .equ names a
+    # symbol nothing defines: the field above shows a default for them, which
+    # a save must never write back unless the user changed it. Read with
+    # getattr (older readers have no such field).
+    unresolved_header: set = field(default_factory=set)
 
 
 # ---------------------------------------------------------------------------
 # Expression evaluator for simple assembler math
 # ---------------------------------------------------------------------------
 
-def _eval_expr(expr: str, equs: dict[str, int]) -> int:
-    """Evaluate a simple assembler expression like '134*mus_cycling_tbs/2'."""
+def _eval_expr(expr: str, equs: dict[str, int]) -> Optional[int]:
+    """Evaluate a simple assembler expression like '134*mus_cycling_tbs/2'.
+
+    None when it names a symbol neither the file nor the project's MPlayDef.s
+    defines (or is not plain arithmetic). It used to be 0, which turned an
+    unknown macro into a real command -- a phantom volume of 0.
+    """
     # Strip whitespace
     expr = expr.strip()
 
@@ -125,7 +161,10 @@ def _eval_expr(expr: str, equs: dict[str, int]) -> int:
 
     # Hex literal
     if expr.startswith('0x') or expr.startswith('0X'):
-        return int(expr, 16)
+        try:
+            return int(expr, 16)
+        except ValueError:
+            return None
 
     # Known constant substitution
     subs = {
@@ -135,10 +174,16 @@ def _eval_expr(expr: str, equs: dict[str, int]) -> int:
     }
     subs.update({k: str(v) for k, v in equs.items()})
 
-    resolved = expr
-    # Sort by length descending so longer names match first
-    for name in sorted(subs, key=len, reverse=True):
-        resolved = resolved.replace(name, subs[name])
+    # Whole names only: a plain text replace turned part of a longer name
+    # into a number.
+    def name(m):
+        word = m.group(0)
+        if word in subs:
+            return subs[word]
+        if re.fullmatch(r'0[xX][0-9A-Fa-f]+', word):
+            return str(int(word, 16))
+        return word
+    resolved = re.sub(r'\b\w+\b', name, expr)
 
     # Now evaluate the arithmetic (only +, -, *, / are used)
     try:
@@ -148,14 +193,61 @@ def _eval_expr(expr: str, equs: dict[str, int]) -> int:
     except Exception:
         pass
 
-    return 0
+    return None
+
+
+_MPLAYDEF_CACHE: dict = {}
+
+
+def _project_constants(filepath: str) -> dict[str, int]:
+    """The value constants the project's ``sound/MPlayDef.s`` defines (found
+    by walking up from the song), so a song using one of them reads it right.
+    Names the song reader matches as commands (waits, note lengths, pitches,
+    velocities, command names) are left out: they are not values."""
+    from core.sound.sound_constants import WAIT_TICKS, NOTE_TICKS, NOTE_NAMES, COMMAND_NAMES
+    d = os.path.dirname(os.path.abspath(filepath))
+    path = None
+    for _ in range(5):
+        for cand in (os.path.join(d, 'MPlayDef.s'), os.path.join(d, 'sound', 'MPlayDef.s')):
+            if os.path.isfile(cand):
+                path = cand
+                break
+        if path or os.path.dirname(d) == d:
+            break
+        d = os.path.dirname(d)
+    if path is None:
+        return {}
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        return {}
+    if key in _MPLAYDEF_CACHE:
+        return _MPLAYDEF_CACHE[key]
+    out: dict[str, int] = {}
+    try:
+        with open(path, 'r', encoding='utf-8', errors='replace') as fh:
+            for line in fh:
+                m = _RE_EQU.match(line.split('@', 1)[0].strip())
+                if not m:
+                    continue
+                name, expr = m.group(1), m.group(2).strip()
+                if (name in WAIT_TICKS or name in NOTE_TICKS or name in NOTE_NAMES
+                        or name in COMMAND_NAMES or re.fullmatch(r'v\d+|gtp\d', name)):
+                    continue
+                value = _eval_expr(expr, out)
+                if value is not None:
+                    out[name] = value
+    except OSError:
+        return {}
+    _MPLAYDEF_CACHE[key] = out
+    return out
 
 
 # ---------------------------------------------------------------------------
 # Parser
 # ---------------------------------------------------------------------------
 
-_RE_EQU = re.compile(r'\.equ\s+(\w+)\s*,\s*(.+)')
+_RE_EQU = re.compile(r'\.(?:equ|set)\s+(\w+)\s*,\s*(.+)')
 _RE_LABEL = re.compile(r'^(\w+):')
 _RE_TRACK_COMMENT = re.compile(r'Track\s+(\d+)\s+\(Midi-Chn\.(\d+)\)')
 _RE_BAR_COMMENT = re.compile(r'^@\s*(\d{3,})\s+-{4,}')
@@ -172,6 +264,24 @@ _RE_GLOBAL = re.compile(r'\.global\s+(\w+)')
 _RE_FOOTER_BYTE = re.compile(r'\.byte\s+(\d+)\s+@\s*NumTrks')
 
 
+#: The kind of a command whose value no definition explains (an unknown macro
+#: or symbol). ``sub`` holds the text as written, ``value`` stays None. Nothing
+#: plays it or exports it; the file keeps the line exactly as it is, and a
+#: save that would have to rebuild it refuses instead (safe_song_save).
+UNRESOLVED = 'UNRESOLVED'
+
+
+def _unresolved(text: str, tick: int, raw_line: str) -> 'TrackCommand':
+    return TrackCommand(cmd=UNRESOLVED, tick=tick, sub=text, raw_line=raw_line)
+
+
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §3, §12 first. Contracts it carries: C15.
+# What: Turns a track's TIE/EOT commands into notes via tie_pairing.
+# Why: Uses the one pairing rule.
+# Record: BUGS_ARCHIVE: 'Piano Roll: [song] could not be saved — three different TIE/EOT pairings
+#   disagreed — FIXED 2026-11-18'
 def extract_tie_notes(track) -> list[dict]:
     """Extract note dicts from TIE/EOT pairs WITHOUT modifying the track.
 
@@ -192,8 +302,23 @@ def extract_tie_notes(track) -> list[dict]:
     return tie_notes(track.commands)
 
 
-def parse_song_file(filepath: str) -> SongData:
-    """Parse a single .s song file into a SongData structure."""
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §1, §2, §3, §12, §13 first. Contracts it carries: C13, C53, C54.
+# What: Reads a .s into SongData, giving each value command an origin; (audit) unresolvable values
+#   become UNRESOLVED commands.
+# Why: Every save re-reads the song from disk; origin must not be layout-derived (2026-11-18);
+#   unknown values must never become 0 (round 3).
+# Record: BUGS_ARCHIVE: 'Piano Roll: a save is refused as "changed on disk" after anything rewrites
+#   the .s — FIXED 2026-11-18'
+# Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+#   and standing rules — FIXED 2026-12-04'
+def parse_song_file(filepath: str, *, constants_from: Optional[str] = None) -> SongData:
+    """Parse a single .s song file into a SongData structure.
+
+    *constants_from*: the song path whose project's MPlayDef.s supplies
+    constants, for a copy being checked outside the project (default: the
+    file's own project)."""
     with open(filepath, 'r', encoding='utf-8') as f:
         lines = f.readlines()
 
@@ -201,7 +326,9 @@ def parse_song_file(filepath: str) -> SongData:
     equs: dict[str, int] = {}
     raw_equs: dict[str, str] = {}
 
-    # Pre-load constants from MPlayDef.s that songs reference
+    # Constants the project's MPlayDef.s defines, then the ones songs
+    # reference most (in case the project has no MPlayDef.s beside it).
+    equs.update(_project_constants(constants_from or filepath))
     equs['c_v'] = C_V
     equs['mxv'] = MXV
     # XCMD sub-command IDs (from MPlayDef.s)
@@ -215,7 +342,9 @@ def parse_song_file(filepath: str) -> SongData:
         if m:
             name, val_expr = m.group(1), m.group(2).split('@')[0].strip()
             raw_equs[name] = val_expr
-            equs[name] = _eval_expr(val_expr, equs)
+            value = _eval_expr(val_expr, equs)
+            if value is not None:       # an unresolved one stays unknown
+                equs[name] = value
 
         m = _RE_GLOBAL.match(stripped)
         if m:
@@ -258,6 +387,11 @@ def parse_song_file(filepath: str) -> SongData:
         song.master_volume = equs.get(prefix + 'mvl', 127)
         song.key_shift = equs.get(prefix + 'key', 0)
         song.tempo_base = equs.get(prefix + 'tbs', 1)
+        for kind in ('pri', 'rev', 'mvl', 'key', 'tbs'):
+            name = prefix + kind
+            if name in raw_equs and name not in equs and not (
+                    kind == 'rev' and re.fullmatch(r'reverb_set\s*\+\s*\d+', raw_equs[name])):
+                song.unresolved_header.add(kind)
 
     # Track labels share the equate stem (resolved above), which can differ from
     # the public .global label on an imported/renamed .s (e.g. .global se_confirm
@@ -565,9 +699,12 @@ def parse_song_file(filepath: str) -> SongData:
 
                 # Commands with a single value argument
                 value = None
+                val_token = None
+                src = None
                 if i + 1 < len(tokens):
                     val_token = tokens[i + 1]
                     value = _eval_expr(val_token, equs)
+                    src = (line_idx, i + 1)
                     i += 1
 
                 # Track the last control command for running status
@@ -576,10 +713,16 @@ def parse_song_file(filepath: str) -> SongData:
                 if cmd_name in _RUNNING_VALUE_CMDS:
                     run_op = cmd_name
 
-                current_track.commands.append(TrackCommand(
-                    cmd=cmd_name, tick=current_tick, value=value,
-                    raw_line=stripped,
-                ))
+                if value is None and val_token:
+                    # A value no definition explains: kept as written, never
+                    # read as 0 (see _unresolved).
+                    current_track.commands.append(_unresolved(
+                        f"{cmd_name} , {val_token}", current_tick, stripped))
+                else:
+                    current_track.commands.append(TrackCommand(
+                        cmd=cmd_name, tick=current_tick, value=value,
+                        raw_line=stripped, src=src,
+                    ))
                 i += 1
                 continue
 
@@ -685,21 +828,25 @@ def parse_song_file(filepath: str) -> SongData:
             # --- Bare integer (running status for VOL, MOD, etc.) ---
             # In GBA M4A bytecode, a bare value repeats the last control command.
             # e.g. ".byte  95*mus_gym_mvl/mxv" after a VOL command means VOL=95*mvl/mxv
-            try:
-                val = _eval_expr(token, equs)
-                # Repeat the running command (VOICE, LFOS, TUNE, ... too — the
-                # old list covered only VOL/MOD/PAN/BEND/BENDR, so a second
-                # "VOICE , 3" written as a bare "3" was read as a volume).
-                if run_op in _RUNNING_VALUE_CMDS:
-                    cmd_type = run_op
-                else:
-                    cmd_type = last_control_cmd if last_control_cmd else 'VOL'
-                current_track.commands.append(TrackCommand(
-                    cmd=cmd_type, tick=current_tick, value=val,
-                    raw_line=stripped,
-                ))
-            except Exception:
-                pass
+            val = _eval_expr(token, equs)
+            if val is None:
+                # Not a value anything defines (an unknown macro or symbol).
+                # It used to become a running-status command with value 0 --
+                # a phantom volume of 0 the editor showed and saved.
+                current_track.commands.append(_unresolved(token, current_tick, stripped))
+                i += 1
+                continue
+            # Repeat the running command (VOICE, LFOS, TUNE, ... too — the
+            # old list covered only VOL/MOD/PAN/BEND/BENDR, so a second
+            # "VOICE , 3" written as a bare "3" was read as a volume).
+            if run_op in _RUNNING_VALUE_CMDS:
+                cmd_type = run_op
+            else:
+                cmd_type = last_control_cmd if last_control_cmd else 'VOL'
+            current_track.commands.append(TrackCommand(
+                cmd=cmd_type, tick=current_tick, value=val,
+                raw_line=stripped, src=(line_idx, i),
+            ))
             i += 1
 
     # Don't forget the last track

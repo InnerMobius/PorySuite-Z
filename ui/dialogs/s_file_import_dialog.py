@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 1, 2, 6 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """Import Song .s File Dialog for PorySuite-Z Sound Editor.
 
 Multi-step wizard:
@@ -475,6 +488,15 @@ class _SImportWorker(QThread):
         track = b'MTrk' + struct.pack('>I', len(track_data)) + track_data
         return header + track
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §1, §2, §6 first. Contracts it carries: C5, C78.
+    # What: After a .s import, ALWAYS renders a real .mid from the imported .s (replacing any stale
+    #   .mid); falls back to the placeholder only when rendering fails.
+    # Why: A stale 4-note .mid left from an earlier import made the build replace a 38-note imported
+    #   .s; the .s is the source of an imported song and the .mid is derived from it.
+    # Record: BUGS.md: 'PorySuite: owner-authorized music correction pass — three audit regressions
+    #   and protection gaps — FIXED 2026-12-04'
     def _create_companion_mid(self, dest_dir: str, s_path: str):
         """Generate a real, playable .mid alongside the just-imported .s.
 

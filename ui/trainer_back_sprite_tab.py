@@ -716,7 +716,7 @@ class TrainerBackSpriteTab(QWidget):
         path, _ = QFileDialog.getSaveFileName(
             self, "Save .pal", f"{self._current.lower()}.pal", "JASC Palette (*.pal)")
         if path:
-            write_jasc_pal(path, colors)
+            write_jasc_pal(path, colors, merge=False)
 
     # ── add new back sprite ─────────────────────────────────────────────────
     def _on_add_back_sprite(self) -> None:
@@ -806,13 +806,22 @@ class TrainerBackSpriteTab(QWidget):
                 continue
             ok += 1
             # bake into the PNG
+            # A sprite that is not already indexed is reported and left
+            # alone: convertToFormat quantises it into an unrelated colour
+            # table, and stamping the palette on afterwards garbles the art
+            # (BUGS.md 2026-10-29, the Graphics tab's bake rule).
             img = self._sprite_imgs.get(const)
             if (img is None or img.format() != QImage.Format.Format_Indexed8) \
                     and e.png_path and os.path.isfile(e.png_path):
+                img = None
                 disk = QImage(e.png_path)
                 if not disk.isNull():
-                    img = (disk if disk.format() == QImage.Format.Format_Indexed8
-                           else disk.convertToFormat(QImage.Format.Format_Indexed8))
+                    if disk.format() == QImage.Format.Format_Indexed8:
+                        img = disk
+                    else:
+                        errors.append(
+                            f"backpic-png-bake:{const} (not an indexed PNG — "
+                            f"re-index it first; the file was not changed)")
             if img is not None and not img.isNull() \
                     and img.format() == QImage.Format.Format_Indexed8 and e.png_path:
                 try:

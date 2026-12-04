@@ -295,12 +295,14 @@ class MapPicker(QWidget):
         self.map_combo.setCompleter(completer)
         layout.addWidget(self.map_combo, 1)
 
-        layout.addWidget(QLabel('X:'))
+        self._x_lbl = QLabel('X:')
+        layout.addWidget(self._x_lbl)
         self.x_spin = QSpinBox()
         self.x_spin.setRange(0, 999)
         layout.addWidget(self.x_spin)
 
-        layout.addWidget(QLabel('Y:'))
+        self._y_lbl = QLabel('Y:')
+        layout.addWidget(self._y_lbl)
         self.y_spin = QSpinBox()
         self.y_spin.setRange(0, 999)
         layout.addWidget(self.y_spin)
@@ -320,6 +322,12 @@ class MapPicker(QWidget):
 
     def map_name(self) -> str:
         return self.map_combo.currentText().strip()
+
+    def set_coords_visible(self, on: bool) -> None:
+        """Show or hide the X/Y boxes, for a destination that is not a
+        tile (a warp's number, say)."""
+        for w in (self._x_lbl, self.x_spin, self._y_lbl, self.y_spin):
+            w.setVisible(on)
 
     def x(self) -> int:
         return self.x_spin.value()

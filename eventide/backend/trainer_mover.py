@@ -28,15 +28,33 @@ _LABEL_RE = re.compile(r'^(\w+)::')
 # ── raw .inc block helpers ───────────────────────────────────────────────────
 
 def _read(path: Path) -> str:
+    """The file exactly as stored: its own line endings (``newline=''``) and
+    any bytes that are not UTF-8 (``surrogateescape``) survive to `_write`.
+    Reading in text mode turned every CRLF file this touched into LF."""
     try:
-        return path.read_text(encoding='utf-8')
+        with path.open('r', encoding='utf-8', errors='surrogateescape',
+                       newline='') as f:
+            return f.read()
     except OSError:
         return ''
 
 
 def _write(path: Path, text: str) -> None:
-    with path.open('w', encoding='utf-8', newline='\n') as f:
+    with path.open('w', encoding='utf-8', errors='surrogateescape',
+                   newline='') as f:
         f.write(text)
+
+
+def _eol(text: str, default: str = '\n') -> str:
+    """The line ending a file already uses."""
+    if '\r\n' in text:
+        return '\r\n'
+    return '\n' if '\n' in text else default
+
+
+def _with_eol(text: str, eol: str) -> str:
+    """*text* with every line ending made *eol*."""
+    return text.replace('\r\n', '\n').replace('\n', eol)
 
 
 def _label_blocks(text: str):
@@ -70,25 +88,40 @@ def _defined_labels(text: str) -> set[str]:
 
 def _strip_blocks(text: str, labels: set[str]) -> tuple[str, int]:
     """Remove the `<label>::` block for each label in *labels* (label line
-    through the next `word::` label or EOF). Collapses runs of blank lines."""
+    through the next `word::` label or EOF).
+
+    Comment lines sitting directly above the next label describe THAT block
+    and stay with it. Only the seam where a block was cut is tidied to one
+    blank line; blank-line runs elsewhere in the file are left alone (the
+    old file-wide collapse rewrote parts of the file nobody touched)."""
     labels = {l for l in labels if l}
     if not labels:
         return text, 0
     lines = text.splitlines(keepends=True)
+    eol = '\r\n' if '\r\n' in text else '\n'
+    comment = re.compile(r'^\s*(@|//|/\*|\*)')
     out: list[str] = []
     i, n, removed = 0, len(lines), 0
     while i < n:
         m = _LABEL_RE.match(lines[i])
-        if m and m.group(1) in labels:
-            removed += 1
-            i += 1
-            while i < n and not _LABEL_RE.match(lines[i]):
-                i += 1
-        else:
+        if not (m and m.group(1) in labels):
             out.append(lines[i])
             i += 1
-    result = re.sub(r'\n{3,}', '\n\n', ''.join(out))
-    return result, removed
+            continue
+        removed += 1
+        j = i + 1
+        while j < n and not _LABEL_RE.match(lines[j]):
+            j += 1
+        keep = j
+        while keep > i + 1 and comment.match(lines[keep - 1]):
+            keep -= 1
+        while out and not out[-1].strip():
+            out.pop()
+        if out and j < n:
+            out.append(eol)
+        out.extend(lines[keep:j])
+        i = j
+    return ''.join(out), removed
 
 
 def _apply_label_map(block: str, label_map: dict[str, str]) -> str:
@@ -100,16 +133,18 @@ def _apply_label_map(block: str, label_map: dict[str, str]) -> str:
 
 
 def _append_blocks(path: Path, blocks: list[str]) -> None:
+    """Append *blocks* after the file's existing content, in the file's own
+    line-ending style (a moved block takes the destination's style)."""
     existing = _read(path)
-    parts = [existing.rstrip('\n')] if existing.strip() else []
-    parts.extend(b.rstrip('\n') for b in blocks)
-    _write(path, '\n\n'.join(parts) + '\n')
+    eol = _eol(existing, _eol(''.join(blocks)))
+    parts = [existing.rstrip('\r\n')] if existing.strip() else []
+    parts.extend(_with_eol(b, eol).rstrip('\r\n') for b in blocks)
+    _write(path, (eol * 2).join(parts) + eol)
 
 
-def _write_json(path: Path, data) -> None:
-    with path.open('w', encoding='utf-8', newline='\n') as f:
-        f.write(json.dumps(data, indent=2, ensure_ascii=False))
-        f.write('\n')
+def _write_json(path: Path, data, eol: str = '\n') -> None:
+    _write(path, _with_eol(json.dumps(data, indent=2, ensure_ascii=False)
+                           + '\n', eol))
 
 
 # Vanilla FireRed keeps many trainers' battle scripts in ONE global file rather
@@ -214,9 +249,10 @@ class TrainerMover:
 
     def _move_object_event(self, src_json: Path, dst_json: Path,
                            old_label: str, new_label: str, x: int, y: int) -> bool:
+        src_raw, dst_raw = _read(src_json), _read(dst_json)
         try:
-            sd = json.loads(_read(src_json))
-            dd = json.loads(_read(dst_json))
+            sd = json.loads(src_raw)
+            dd = json.loads(dst_raw)
         except (ValueError, OSError):
             return False
         s_objs = sd.get('object_events') or []
@@ -234,8 +270,8 @@ class TrainerMover:
         new_oe['script'] = new_label
         dd.setdefault('object_events', []).append(new_oe)
         sd['object_events'] = s_objs
-        _write_json(src_json, sd)
-        _write_json(dst_json, dd)
+        _write_json(src_json, sd, _eol(src_raw))
+        _write_json(dst_json, dd, _eol(dst_raw))
         return True
 
     # ── event_scripts.s include registration ────────────────────────────────
@@ -265,7 +301,9 @@ class TrainerMover:
         inc_key = f'data/maps/{map_folder}/{kind}'
         if inc_key in es_text:
             return es_text, False
-        line = f'\t.include "{inc_key}"'
+        # split('\n') keeps a CRLF file's '\r' on each line, so the new line
+        # gets one too and the file keeps a single line-ending style.
+        line = f'\t.include "{inc_key}"' + ('\r' if '\r\n' in es_text else '')
         lines = es_text.split('\n')
         pat = re.compile(r'\.include\s+"data/maps/.+?/' + re.escape(kind) + '"')
         last = max((i for i, ln in enumerate(lines) if pat.search(ln)),

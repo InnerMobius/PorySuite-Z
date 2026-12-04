@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 1, 4, 6, 7, 9, 10, 14
+#   of docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional
+#   and exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern,
+#   Song Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """Which of a song's two files holds its newest music — decided by content.
 
 A song has two files: ``<song>.mid`` and ``<song>.s``. The game build turns the
@@ -152,6 +165,14 @@ def _is_placeholder_bytes(data: Optional[bytes]) -> bool:
     return True
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §7 first. Contracts it carries: C27, C32.
+# What: Digest of the assembler-relevant lines of a .s.
+# Why: Comments/line endings ignored.
+# Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to build
+#   by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import kept its
+#   choices only in the .s - 2026-11-15'
 def text_key(s_text: str, label: str) -> str:
     """What the assembler sees of an .s (comments, blank lines, line endings and
     internal-name copies ignored), as a digest."""
@@ -159,6 +180,18 @@ def text_key(s_text: str, label: str) -> str:
     return _sha1("\n".join(semantic_lines(s_text, label)).encode("latin-1", "replace"))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §7, §4 first. Contracts it carries: C18, C27.
+# What: Digest of what a .s plays (header + per-track audible signature).
+# Why: Flattened vs pattern-compressed .s compare equal.
+# Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to build
+#   by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import kept its
+#   choices only in the .s - 2026-11-15'
+# Record: 2026-12-04 protection review: after the audit made the song reader keep values it cannot
+#   work out as UNRESOLVED, the Make check stopped seeing them; count_unresolved=True (used only by
+#   song_sync.music_key) restores Make's earlier result. Proved by
+#   tests/test_preserve_round3_songs.py::test_make_check_still_sees_an_s_with_unresolved_values_as_its_own.
 def music_key(s_text: str, label: str) -> Optional[str]:
     """What an .s PLAYS — its header settings and, per track, every note and
     control as the engine hears it — as a digest. Two .s files that play the
@@ -174,7 +207,9 @@ def music_key(s_text: str, label: str) -> Optional[str]:
         with open(path, "w", encoding="utf-8", newline="\n") as fh:
             fh.write(s_text.replace("\r\n", "\n"))
         song = parse_song_file(path)
-        sig = audible_signature(song)
+        # count_unresolved: keeps this check's pre-2026-12-04 result for an .s
+        # holding a value the reader cannot work out (see audible_signature).
+        sig = audible_signature(song, count_unresolved=True)
     except Exception as exc:
         _log.debug("music_key(%s) failed: %s", label, exc)
         return None
@@ -376,6 +411,13 @@ def _rel(label: str, ext: str) -> str:
     return f"sound/songs/midi/{label}{ext}"
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §9, §7 first. Contracts it carries: C40.
+# What: Under PER_SONG, whether make will rebuild a song because its flags text changed.
+# Why: Kept .s would be rebuilt anyway in unprotected per-song projects.
+# Record: BUGS_ARCHIVE: 'FIXED (game build, authorized 2026-11-15) - A harmless midi.cfg change
+#   rebuilt every song for any `make`, PorySuite or not - 2026-11-15'
 def _per_song_flags_pending(project_root: str, label: str, flags) -> bool:
     """Under the per-song build rule, True when make will rebuild this song
     because its settings TEXT differs from the text it was last built with."""
@@ -401,6 +443,14 @@ class _Classifier:
         self._mk: dict = {}                 # (label, text key) -> music key of a .s
         self._mk_lock = threading.Lock()
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §7 first. Contracts it carries: C27.
+    # What: Does a .s play what mid2agb makes from a .mid (text key, then music key).
+    # Why: Content decision.
+    # Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to
+    #   build by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import
+    #   kept its choices only in the .s - 2026-11-15'
     def same(self, s_text: str, s_key: str, label: str, mid_bytes: bytes, flags) -> bool:
         """Does *s_text* play what the build makes from *mid_bytes*?"""
         t, _ = self.r.keys(label, mid_bytes, flags, music=False)
@@ -418,6 +468,17 @@ class _Classifier:
         _, m = self.r.keys(label, mid_bytes, flags, music=True)
         return m is not None and m == mine
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §7, §10 first. Contracts it carries: C27, C46.
+    # What: First pass: S_AUTHORED for PorySuite-written/just-rendered songs, then the record line,
+    #   then a direct content match.
+    # Why: Record lines answer on any computer without git history (2026-11-16).
+    # Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to
+    #   build by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import
+    #   kept its choices only in the .s - 2026-11-15'
+    # Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch
+    #   switches overwrote, deleted or ignored song music - 2026-11-16'
     def working(self, label: str):
         """First pass (runs in a worker thread): IN_SYNC or S_AUTHORED, or None
         when history is needed."""
@@ -488,6 +549,15 @@ class _Classifier:
                              f"would make cannot be checked", sk, md), (s_text, mid_bytes)
         return None, (s_text, mid_bytes)
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §7 first. Contracts it carries: C27.
+    # What: Second pass using git history and PorySuite's match record to find MIDI_AHEAD / S_AHEAD
+    #   / CONFLICT / UNKNOWN.
+    # Why: A .s may go to the build only when its music equals the build of some known .mid version.
+    # Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to
+    #   build by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import
+    #   kept its choices only in the .s - 2026-11-15'
     def resolve(self, label: str, s_text: str, mid_bytes: bytes) -> SongState:
         """Second pass, for a song whose .s does not play what its .mid makes."""
         from core.sound.safe_song_save import SongSaveRefused
@@ -575,6 +645,16 @@ class _Classifier:
                          f"cannot be established", sk, md)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §7, §1, §10 first. Contracts it carries: C27, C40, C46.
+# What: Read-only classification of every song by what its files play (IN_SYNC, MIDI_AHEAD, S_AHEAD,
+#   S_AUTHORED, CONFLICT, UNKNOWN).
+# Why: Timestamps, git tracking and per-machine records lost or hid music in 16 of 55 forensic
+#   checks (2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to build
+#   by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import kept its
+#   choices only in the .s - 2026-11-15'
 def classify_project(project_root: str, *, rendered_from_s: Iterable[str] = (),
                      progress: Optional[Callable[[int, int], None]] = None,
                      workers: int = 8) -> SyncPlan:
@@ -643,6 +723,36 @@ def classify_project(project_root: str, *, rendered_from_s: Iterable[str] = (),
     return plan
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §7, §14 first. Contracts it carries: C27, C70.
+# What: Read-only content classification of ONE song, through the same two passes as
+#   classify_project (record line, direct match, then history and the match record).
+# Why: The voicegroup sort must tell a .mid edited in another MIDI editor (MIDI_AHEAD: rebuild, as
+#   before the audit) from an .s holding its own work (refuse) with the sanctioned decision, not
+#   a second one (owner's correction, 2026-12-04).
+# Record: BUGS.md: 'PorySuite: owner-authorized correction of three music regressions from the
+#   preserve-unknown audit — FIXED 2026-12-04'
+def classify_song(project_root: str, label: str) -> SongState:
+    """Read-only: classify one song exactly as `classify_project` would. It
+    writes nothing (not even PorySuite's match record); a song without a
+    ``.mid``, a ``.s`` or a midi.cfg line is UNKNOWN."""
+    c = _Classifier(project_root, ())
+    if label not in c.flags:
+        return SongState(label, UNKNOWN, "it has no line in midi.cfg")
+    st, files = c.working(label)
+    if st is not None:
+        return st
+    if files is None:
+        return SongState(label, UNKNOWN, "its .s or .mid could not be read")
+    if not c.r.exe:
+        return SongState(label, UNKNOWN, "the game's song converter (tools/mid2agb) is not built")
+    try:
+        return c.resolve(label, *files)
+    except Exception as exc:
+        return SongState(label, UNKNOWN, f"could not be checked ({exc})")
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # A song .s naming a voicegroup the project no longer has
 # ─────────────────────────────────────────────────────────────────────────────
@@ -658,6 +768,15 @@ def _grp_re():
     return _GRP
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §7, §14 first. Contracts it carries: C33.
+# What: Whether a .s naming a missing voicegroup is provably an old build of its .mid.
+# Why: The pre-build cleanup deleted every such .s, destroying tracked songs' only copy (2026-11-15,
+#   scenario L).
+# Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to build
+#   by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import kept its
+#   choices only in the .s - 2026-11-15'
 def stale_voicegroup_verdict(project_root: str, label: str, s_text: str, valid_vgs) -> tuple:
     """(regenerable, explanation) for a ``.s`` whose voicegroup is missing.
 
@@ -700,6 +819,13 @@ def stale_voicegroup_verdict(project_root: str, label: str, s_text: str, valid_v
     return False, "it holds music its .mid does not, so rebuilding it would lose that music"
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §7, §14 first. Contracts it carries: C68, C70.
+# What: Verified copy of a file into PorySuite's cache, never the game tree.
+# Why: Used before every voice_groups.inc write after the voicegroup013 overwrite (2026-11-18).
+# Record: BUGS.md: 'Something overwrote 17 slots of voicegroup013, the vanilla flute among them —
+#   OPEN 2026-11-18'
 def backup_song_file(project_root: str, path: str, why: str = "song_backups") -> str:
     """Copy *path* into PorySuite's cache (never the game tree) and return the
     copy's path. Raises OSError when it cannot."""
@@ -717,6 +843,17 @@ def backup_song_file(project_root: str, path: str, why: str = "song_backups") ->
 # Making the build follow the decision, and checking it did
 # ─────────────────────────────────────────────────────────────────────────────
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §7, §6, §10 first. Contracts it carries: C30, C31.
+# What: Unprotected: dates MIDI_AHEAD .s before its .mid, backs up and dates kept .s now. Protected:
+#   writes record lines, moves no times.
+# Why: Recorded DO-NOT: in protected projects apply_plan moves no file times (2026-11-16).
+# Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to build
+#   by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import kept its
+#   choices only in the .s - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def apply_plan(plan: SyncPlan, *, keep: Iterable[str] = ()) -> ApplyReport:
     """Make the build do what the content decided. MIDI_AHEAD songs are sent
     to the build; S_AHEAD / S_AUTHORED songs, and the blocking songs named in
@@ -778,6 +915,14 @@ def apply_plan(plan: SyncPlan, *, keep: Iterable[str] = ()) -> ApplyReport:
     return rep
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §7 first. Contracts it carries: C32.
+# What: Fills the text key each MIDI_AHEAD song must have after the build.
+# Why: Feeds verify_after_build.
+# Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to build
+#   by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import kept its
+#   choices only in the .s - 2026-11-15'
 def expected_rebuilds(plan: SyncPlan, rep: ApplyReport) -> None:
     """Fill rep.expected with the text key each MIDI_AHEAD song must have after
     the build (what mid2agb makes from its current .mid)."""
@@ -796,6 +941,14 @@ def expected_rebuilds(plan: SyncPlan, rep: ApplyReport) -> None:
     r.save()
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §7 first. Contracts it carries: C32.
+# What: Lists kept .s files that changed or vanished and rebuilds that did not happen.
+# Why: A linking ROM is not proof.
+# Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to build
+#   by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import kept its
+#   choices only in the .s - 2026-11-15'
 def verify_after_build(project_root: str, rep: ApplyReport) -> list:
     """Plain-English problems found after a build: a kept .s that changed, or a
     song that should have been rebuilt from its .mid and was not."""

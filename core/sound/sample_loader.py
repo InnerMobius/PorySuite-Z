@@ -515,6 +515,99 @@ def _write_pcm_as_wav(
         f.write(riff)
 
 
+def set_bin_loop(bin_path: str, loop: bool, loop_start: int) -> None:
+    """Change ONLY the loop flag and loop start in an existing ``.bin``.
+
+    Every other header field (type, the exact fixed-point pitch, the loop end)
+    and the sample data stay byte-identical. Rebuilding the header from the
+    parsed model used to write ``rate << 10`` (losing a fractional pitch such
+    as 6688.5 Hz) and type 0.
+    """
+    with open(bin_path, 'rb') as f:
+        raw = bytearray(f.read())
+    if len(raw) < WAVEDATA_HEADER_SIZE:
+        raise ValueError(f"{os.path.basename(bin_path)} is too short to be a sample")
+    status = struct.unpack_from('<H', raw, 2)[0]
+    status = (status | 0x4000) if loop else (status & ~0x4000)
+    struct.pack_into('<H', raw, 2, status)
+    struct.pack_into('<I', raw, 8, int(loop_start))
+    with open(bin_path, 'wb') as f:
+        f.write(raw)
+
+
+def _riff_chunks(data: bytes) -> list:
+    """``[(id, payload), ...]`` of a RIFF/WAVE file, in order."""
+    if len(data) < 12 or data[:4] != b'RIFF' or data[8:12] != b'WAVE':
+        raise ValueError("not a RIFF/WAVE file")
+    chunks, i = [], 12
+    while i + 8 <= len(data):
+        cid = data[i:i + 4]
+        size = struct.unpack_from('<I', data, i + 4)[0]
+        if i + 8 + size > len(data):
+            raise ValueError(f"chunk {cid!r} runs past the end of the file")
+        chunks.append((cid, data[i + 8:i + 8 + size]))
+        i += 8 + size + (size & 1)
+    if data[i:].strip(b'\x00'):
+        raise ValueError("the file has data after its last chunk")
+    return chunks
+
+
+def set_wav_loop(wav_path: str, loop: bool, loop_start: int) -> None:
+    """Change ONLY the loop of an existing source ``.wav``.
+
+    Every chunk is kept in order -- fmt, data, ``agbp`` (exact pitch),
+    ``agbl`` (exact loop end), LIST and anything else -- and only the
+    ``smpl`` chunk's loop changes: its first loop's start is set (one is added
+    when there is none, ending at the last sample), or, to turn looping off,
+    its loop count goes to 0 (the rest of ``smpl`` stays). Regenerating the
+    file from the sample's PCM used to drop every chunk but fmt/data/smpl.
+    """
+    with open(wav_path, 'rb') as f:
+        chunks = _riff_chunks(f.read())
+    fmt = next((p for c, p in chunks if c == b'fmt '), None)
+    data = next((p for c, p in chunks if c == b'data'), None)
+    if fmt is None or data is None or len(fmt) < 16:
+        raise ValueError("the .wav has no fmt/data chunk")
+    rate = struct.unpack_from('<I', fmt, 4)[0]
+    block_align = struct.unpack_from('<H', fmt, 12)[0] or 1
+    frames = len(data) // block_align
+    idx = next((i for i, (c, _) in enumerate(chunks) if c == b'smpl'), None)
+
+    if idx is None:
+        if not loop:
+            return                               # nothing to turn off
+        payload = struct.pack(
+            '<IIIIIIIIIIIIIII', 0, 0, int(1_000_000_000 // max(rate, 1)), 60,
+            0, 0, 0, 1, 0, 0, 0, int(loop_start), max(0, frames - 1), 0, 0)
+        chunks.insert(next(i for i, (c, _) in enumerate(chunks) if c == b'data'),
+                      (b'smpl', payload))
+    else:
+        smpl = bytearray(chunks[idx][1])
+        if len(smpl) < 36:
+            raise ValueError("the .wav's smpl chunk is too short")
+        n_loops, extra = struct.unpack_from('<II', smpl, 28)
+        if loop:
+            if n_loops >= 1 and len(smpl) >= 36 + 24:
+                struct.pack_into('<I', smpl, 36 + 8, int(loop_start))
+            else:
+                entry = struct.pack('<IIIIII', 0, 0, int(loop_start),
+                                    max(0, frames - 1), 0, 0)
+                smpl = smpl[:36] + entry + smpl[36 + 24 * n_loops:]
+                struct.pack_into('<I', smpl, 28, 1)
+        else:
+            if n_loops == 0:
+                return
+            smpl = smpl[:36] + smpl[36 + 24 * n_loops:]
+            struct.pack_into('<I', smpl, 28, 0)
+        chunks[idx] = (b'smpl', bytes(smpl))
+
+    body = b'WAVE' + b''.join(
+        struct.pack('<4sI', c, len(p)) + p + (b'\x00' if len(p) & 1 else b'')
+        for c, p in chunks)
+    with open(wav_path, 'wb') as f:
+        f.write(struct.pack('<4sI', b'RIFF', len(body)) + body)
+
+
 def backfill_missing_source_wavs(project_root: str) -> tuple[int, list[str]]:
     """Generate a source ``.wav`` for every ``.bin`` in
     ``sound/direct_sound_samples/`` that lacks one.

@@ -1,3 +1,14 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# Some functions in this module are part of PorySuite-Z's protected music architecture (sections 5,
+#   11, 12 of docs/MUSIC_ARCHITECTURE.md); each one carries its own "PROTECTED MUSIC BEHAVIOR"
+#   warning. Behaviour in them that looks redundant or backwards is intentional. A general bug-fix,
+#   audit, data-preservation or clean-up request does NOT authorize changing them;
+#   tests/test_music_architecture_contract.py checks them. The rest of this module is not covered by
+#   that protection.
+# ==================================================================================================
 """Piano Roll Window for PorySuite-Z Sound Editor.
 
 Standalone window hosting the piano roll. Uses real-time sequencer playback:
@@ -1373,6 +1384,18 @@ class PianoRollWindow(QMainWindow):
         """Check if the piano roll has edits that haven't been saved."""
         return self._is_dirty
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C53-C61.
+    # What: Calls save_editor_song with the current voicegroup and changed patterns only; asks
+    #   before an allowed rebuild; re-reads the song after save.
+    # Why: After a save the window must show the song as saved; patterns passed only when changed.
+    # Record: BUGS_ARCHIVE: 'Piano Roll: a save is refused as "changed on disk" after anything
+    #   rewrites the .s — FIXED 2026-11-18'
+    # Record: BUGS_ARCHIVE: 'FIXED - Song Structure list: the pattern lines (and everything but the
+    #   loop) still could not be removed; no Clear All - 2026-11-16'
+    # Record: BUGS.md: 'PorySuite: round 2 of the preserve-unknown audit — destructive behaviour
+    #   earlier documented as "by design" — FIXED 2026-12-04'
     def save_to_disk(self):
         """Write the edited song to disk — its .mid, its .s and midi.cfg.
 
@@ -1389,25 +1412,39 @@ class PianoRollWindow(QMainWindow):
         refused, with nothing written, if the build would not play what the
         editor shows or would change anything that was not edited. The
         current voicegroup is always passed, so a bank change can never be
-        reverted by a stale -G in midi.cfg.
+        reverted by a stale -G in midi.cfg. A song whose .s is its only source
+        is edited in its .s (the edited tracks only); if that would drop lines
+        only the .s holds, the owner is asked first, and the old .s is backed
+        up before a rebuild they allow.
         """
         if not self._song.file_path:
             raise ValueError(
                 f"Cannot save — song '{self._song.label}' has no file path")
 
-        from core.sound.safe_song_save import save_editor_song, SongSaveRefused
+        from core.sound.safe_song_save import (
+            save_editor_song, SongSaveRefused, SongSaveWouldLoseLines)
         from core.sound.song_table_manager import voicegroup_index_from_name
         edit = self._build_song_edit()
         root = self._song_root()
         patterns = self._patterns_on
         if patterns == (self._baseline or {}).get('patterns', patterns):
             patterns = None             # not edited: midi.cfg keeps its choice
-        try:
-            path = save_editor_song(
+
+        def save(allow_rebuild=False):
+            return save_editor_song(
                 root, self._song, edit,
                 voicegroup=voicegroup_index_from_name(
                     getattr(self._song, 'voicegroup', None)),
-                patterns=patterns)
+                patterns=patterns, allow_rebuild=allow_rebuild)
+        try:
+            try:
+                path = save()
+            except SongSaveWouldLoseLines as e:
+                # The song's .s holds lines a rebuild would drop. Only the
+                # owner may decide to lose them; the old .s is backed up first.
+                if not self._confirm_rebuild_losing_lines(e):
+                    raise
+                path = save(allow_rebuild=True)
         except SongSaveRefused as e:
             _log.error("Piano Roll save refused for %s: %s", self._song.label, e)
             raise ValueError(
@@ -1432,6 +1469,26 @@ class PianoRollWindow(QMainWindow):
         self._edit_label.setText("Saved")
         self._status.showMessage(f"Saved to {path}", 5000)
         return path
+
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C61.
+    # What: (audit) Asks before dropping .s-only lines; default 'Don't save'.
+    # Why: Round 2.
+    # Record: BUGS.md: 'PorySuite: round 2 of the preserve-unknown audit — destructive behaviour
+    #   earlier documented as "by design" — FIXED 2026-12-04'
+    def _confirm_rebuild_losing_lines(self, refusal) -> bool:
+        """Ask whether to save anyway, dropping the lines *refusal* lists
+        (they exist only in the song's .s). Default: keep them, save nothing."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Save would delete lines from the song file")
+        box.setText(str(refusal))
+        rebuild = box.addButton("Rebuild from my edits", QMessageBox.ButtonRole.DestructiveRole)
+        keep = box.addButton("Don't save", QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(keep)
+        box.exec()
+        return box.clickedButton() is rebuild
 
     def _song_root(self) -> str:
         """The project the song lives in (<root>/sound/songs/midi/<song>.s)."""
@@ -1591,6 +1648,14 @@ class PianoRollWindow(QMainWindow):
                 out.append((p, None, None))
         return tuple(out)
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §5, §12 first. Contracts it carries: C22.
+    # What: Watches the song's folder (never the files) and records the files' stamps.
+    # Why: Recorded DO-NOT: never add a QFileSystemWatcher on a song file (7 of 50 replaces
+    #   refused).
+    # Record: BUGS_ARCHIVE: 'FIXED - A song's .mid changed by another program could only reach
+    #   PorySuite through a full game build - 2026-11-15'
     def _watch_song_files(self):
         """Watch the song's FOLDER and remember how its .s and .mid look now
         (called again after every save, so our own write is not news).
@@ -1609,6 +1674,13 @@ class PianoRollWindow(QMainWindow):
             self._watcher.addPath(folder)
         self._disk_stamp = self._file_stamp()
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §5, §11, §12 first. Contracts it carries: C22.
+    # What: Offers to reload when the song's .s or .mid changed outside this window.
+    # Why: Part of M8 (watch open songs for outside changes), 2026-11-15.
+    # Record: BUGS_ARCHIVE: 'FIXED - A song's .mid changed by another program could only reach
+    #   PorySuite through a full game build - 2026-11-15'
     def _check_outside_change(self):
         """The song's .s or .mid changed while it is open, and not by this
         window's own save. Offer to reload it (refreshing it from its MIDI

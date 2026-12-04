@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 1, 2, 5, 6, 7, 8, 11,
+#   12, 13, 16, 17 of docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards
+#   is intentional and exists for recorded reasons: stock and per-song build rules, git pulls, Make
+#   / Make Modern, Song Build Protection and other MIDI editors (such as PoryDAW) depend on it. A
+#   general bug-fix, audit, data-preservation, compatibility or clean-up request does NOT authorize
+#   changing it. Each protected function below carries its own warning, and
+#   tests/test_music_architecture_contract.py checks both the behaviour and these warnings. If
+#   something here looks wrong, report it to the project owner with evidence and change nothing.
+# ==================================================================================================
 """Who owns a song's ``.mid`` — PorySuite, or whoever edited it last.
 
 pokefirered builds a song with one rule (``audio_rules.mk``)::
@@ -49,6 +62,17 @@ def midi_dir(project_root: str) -> str:
     return os.path.join(project_root, MIDI_SUBDIR)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §1, §2, §6, §16, §17 first. Contracts it carries: C1, C2, C3, C23,
+#   C49, C75.
+# What: Says whether a .mid is scaffolding (<=30 bytes or no audible note) rather than music;
+#   unreadable files count as music.
+# Why: The 2026-11-12 repair needed a way to tell a placeholder from a real composition before
+#   moving any timestamp; an unreadable file is called real because destroying it is worse than one
+#   needless rebuild (docstring; recorded in the PoryDAW backdate entry).
+# Record: BUGS_ARCHIVE: 'FIXED — an edit made in PoryDAW never reaches the ROM: PorySuite backdated
+#   the `.mid` so make skipped mid2agb — 2026-11-12'
 def is_placeholder_mid(mid_path: str) -> bool:
     """True when this ``.mid`` is PorySuite's own scaffolding, not music.
 
@@ -84,6 +108,14 @@ def is_placeholder_mid(mid_path: str) -> bool:
         return False
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §1, §6 first. Contracts it carries: C3.
+# What: True when a .s contains Nxx or TIE commands.
+# Why: Part of the 'PorySuite-written requires a .s with notes' rule, so vanilla's silent 26-byte
+#   mus_dummy is not protected as a composition.
+# Record: BUGS_ARCHIVE: 'FIXED - Music build protection assumed one project's layout ([project
+#   name]) instead of each project's own rules - 2026-11-15'
 def s_has_music(s_path: str) -> bool:
     """True when an .s plays notes (N.. / TIE commands)."""
     import re
@@ -94,6 +126,16 @@ def s_has_music(s_path: str) -> bool:
     return re.search(r"\b(N\d{2}|TIE)\b", text) is not None
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §1, §6, §7, §8 first. Contracts it carries: C3, C36, C37, Make
+#   S_AUTHORED classification.
+# What: A song whose .mid is a placeholder and whose .s plays notes: the .s is the only copy.
+# Why: Recorded rule: 'PorySuite-written' requires a .s with notes (2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED - Music build protection assumed one project's layout ([project
+#   name]) instead of each project's own rules - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'FIXED (caught by tests before use) - The content-aware midi.cfg settle
+#   could have sent a PorySuite-written song to the build - 2026-11-15'
 def is_porysuite_written(s_path: str, mid_path: str) -> bool:
     """A song written in PorySuite: its .mid is a placeholder AND its .s holds
     music — the .s is then the only copy. A placeholder-sized .mid whose .s is
@@ -102,6 +144,13 @@ def is_porysuite_written(s_path: str, mid_path: str) -> bool:
     return os.path.isfile(mid_path) and is_placeholder_mid(mid_path) and s_has_music(s_path)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §6, §16 first. Contracts it carries: C23, C24.
+# What: Only a placeholder .mid may have its time pushed into the past.
+# Why: Recorded DO-NOT: never move a real .mid's mtime (2026-11-12).
+# Record: BUGS_ARCHIVE: 'FIXED — an edit made in PoryDAW never reaches the ROM: PorySuite backdated
+#   the `.mid` so make skipped mid2agb — 2026-11-12'
 def may_lock_timestamp(mid_path: str) -> bool:
     """True when PorySuite may push this ``.mid``'s mtime into the past.
 
@@ -138,6 +187,14 @@ def _ledger_path(project_root: str) -> str:
         return ""
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §16 first. Contracts it carries: C74, C76.
+# What: Git's blob id of a file's bytes.
+# Why: Lets the working tree be compared with `git ls-tree` output in one subprocess; the per-song
+#   version froze the machine.
+# Record: BUGS.md: 'FIXED — PorySuite froze the machine with a storm of console windows —
+#   2026-11-12'
 def _digest(path: str) -> str:
     """Git's own blob id for this file's bytes.
 
@@ -183,6 +240,15 @@ def _save_ledger(project_root: str, ledger: dict) -> None:
         _log.debug("Could not write the MIDI ledger: %s", exc)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §16, §12, §13 first. Contracts it carries: C58, C62, C74, C55
+#   (re-export allowance), C49.
+# What: Records the git blob id of a .mid PorySuite just wrote or locked, in PorySuite's cache.
+# Why: Who changed a .mid is decided by content digest, not timestamps; the ledger stays out of the
+#   game tree (2026-11-12).
+# Record: BUGS_ARCHIVE: 'FIXED — an edit made in PoryDAW never reaches the ROM: PorySuite backdated
+#   the `.mid` so make skipped mid2agb — 2026-11-12'
 def record_own_write(project_root: str, label: str) -> None:
     """Note that PorySuite itself wrote or locked ``<label>.mid``.
 
@@ -198,6 +264,18 @@ def record_own_write(project_root: str, label: str) -> None:
     _save_ledger(project_root, ledger)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §16, §2, §11, §12 first. Contracts it carries: C7, C49, C55, C75,
+#   C77.
+# What: True when a .mid differs from PorySuite's last recorded write; when_unknown is required.
+# Why: Keyword-only with no default so every caller decides the no-record case; must never decide
+#   which file a build uses (2026-11-12, 2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED — the build's own pre-build step was eating every DAW edit —
+#   2026-11-12'
+# Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to build
+#   by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import kept its
+#   choices only in the .s - 2026-11-15'
 def is_external_edit(project_root: str, label: str, *,
                      when_unknown: bool) -> bool:
     """True when ``<label>.mid`` differs from what PorySuite last recorded.
@@ -232,6 +310,13 @@ def is_external_edit(project_root: str, label: str, *,
     return known != _digest(mid)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §16 first. Contracts it carries: C76.
+# What: Subprocess keyword args that stop a console window flashing on Windows.
+# Why: Recorded DO-NOT: every subprocess passes creationflags (2026-11-12).
+# Record: BUGS.md: 'FIXED — PorySuite froze the machine with a storm of console windows —
+#   2026-11-12'
 def _no_window() -> dict:
     """Keyword args that stop a subprocess flashing a console on Windows.
 
@@ -244,6 +329,13 @@ def _no_window() -> dict:
     return {"creationflags": flags} if flags else {}
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §16, §5 first. Contracts it carries: C76.
+# What: All committed .mid blob ids from one `git ls-tree -r HEAD` call without a console window.
+# Why: One git call, with CREATE_NO_WINDOW, after 378 per-song calls froze the machine (2026-11-12).
+# Record: BUGS.md: 'FIXED — PorySuite froze the machine with a storm of console windows —
+#   2026-11-12'
 def _committed_digests(project_root: str) -> dict[str, str]:
     """``{label: digest}`` for each ``.mid`` as git last committed it.
 
@@ -287,6 +379,16 @@ def _committed_digests(project_root: str) -> dict[str, str]:
     return out
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §16, §7, §5 first. Contracts it carries: C76, C26.
+# What: Adds ledger entries for .mid files with none, preferring the committed digest; never
+#   overwrites an entry.
+# Why: Seeding from disk would record a pending outside edit as PorySuite's own (2026-11-12).
+# Record: BUGS_ARCHIVE: 'FIXED — the build's own pre-build step was eating every DAW edit —
+#   2026-11-12'
+# Record: BUGS.md: 'FIXED — PorySuite froze the machine with a storm of console windows —
+#   2026-11-12'
 def seed_ledger(project_root: str) -> int:
     """Record every ``.mid``'s content as it stands right now.
 

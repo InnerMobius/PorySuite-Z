@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 3, 12 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """One rule for pairing a held note's start with its end.
 
 mid2agb writes a note longer than one length-table step as ``TIE`` (start) and
@@ -43,6 +56,14 @@ from typing import Optional
 _STOPPERS = frozenset(('FINE', 'GOTO'))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §3, §12 first. Contracts it carries: C15.
+# What: The one TIE/EOT pairing rule used by the parser, save check, renderer and MIDI patcher.
+# Why: Four readers paired TIE/EOT differently and a song could not be saved; one engine-derived
+#   rule (2026-11-18).
+# Record: BUGS_ARCHIVE: 'Piano Roll: [song] could not be saved — three different TIE/EOT pairings
+#   disagreed — FIXED 2026-11-18'
 def tie_spans(commands, end_tick: Optional[int] = None) -> list:
     """Every TIE/EOT pair in *commands*, in the order the ties start.
 
@@ -118,6 +139,13 @@ def _spans(commands, end_tick: Optional[int] = None) -> list:
     return [tuple(span) for span in spans]
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §3, §12 first. Contracts it carries: C15.
+# What: Notes produced by TIE/EOT pairs under the single rule.
+# Why: Same as tie_spans.
+# Record: BUGS_ARCHIVE: 'Piano Roll: [song] could not be saved — three different TIE/EOT pairings
+#   disagreed — FIXED 2026-11-18'
 def tie_notes(commands, end_tick: Optional[int] = None) -> list:
     """`tie_spans` as the piano roll's note dicts.
 

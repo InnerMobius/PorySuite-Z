@@ -186,17 +186,35 @@ def test_every_song_keeps_the_instrument_it_had(game_copy):
     if not find_mid2agb(game_copy):
         pytest.skip('mid2agb is not available in this project')
     from core.sound.voicegroup_parser import parse_voice_groups
-    from core.sound.voicegroup_sort import apply_sort, prepare
+    from core.sound.voicegroup_sort import apply_sort
     from core.sound.song_parser import parse_song_file
 
     vgs = parse_voice_groups(os.path.join(game_copy, 'sound', 'voice_groups.inc'))
     vg = vgs['voicegroup013']
     before_names = [i.friendly_name if i else '' for i in vg.instruments]
 
-    plan = prepare(game_copy, vg)
+    # The REAL planning stage runs first. It either accepts the sort, or refuses
+    # it ONLY for the owner-decided engine limitation (2026-12-04): a voicegroup
+    # with slots past 127 cannot be sorted when a song plays an instrument the
+    # sort would move there (no MIDI program reaches it). Any other refusal --
+    # a placeholder, an out-of-step .s, lines that cannot be kept -- is a
+    # regression on this project. The whole planned sort is also exercised on a
+    # vanilla voicegroup in test_a_whole_vanilla_voicegroup_is_planned_and_sorted.
+    from core.sound import voicegroup_sort as vs
+    try:
+        plan = prepare(game_copy, vg)
+    except VoicegroupSortRefused as exc:
+        said = str(exc)
+        assert len(vg.instruments) > 128 and 'past slot 127' in said, said
+        for other in ('only source', 'no longer matches', 'shape of the rebuilt',
+                      'no .mid to renumber', 'keysplit', 'could not be found'):
+            assert other not in said, f'the sort was refused for another reason: {said}'
+        plan = vs.plan_sort(vg)
     assert not plan.is_noop, 'voicegroup013 is not already sorted'
-    # One song is enough to prove the renumbering, and keeps the test quick.
-    plan.songs = plan.songs[:1]
+    # One song is enough to prove the renumbering, and keeps the test quick:
+    # the first one the planning stage itself accepts.
+    plan.songs = [next(s for s in vs.songs_using(game_copy, vg.name)
+                       if isinstance(vs._renumbered_s(game_copy, s, plan.remap), tuple))]
     label = plan.songs[0]
 
     s_path = os.path.join(game_copy, 'sound', 'songs', 'midi', label + '.s')
@@ -220,3 +238,63 @@ def test_every_song_keeps_the_instrument_it_had(game_copy):
     # And the voicegroup really is in order now: the named slots ascend.
     named = [n for n in after_names if n][:40]
     assert named == sorted(named, key=str.lower), 'the slots are not sorted'
+
+
+REF = r'C:\GBA\READONLYREFERENCE\pokefirered'
+
+
+@pytest.mark.skipif(
+    not os.path.isfile(os.path.join(REF, 'sound', 'voice_groups.inc')),
+    reason='needs the read-only vanilla reference')
+def test_a_whole_vanilla_voicegroup_is_planned_and_sorted(tmp_path):
+    """prepare() plans the WHOLE sort for a vanilla voicegroup (two songs, every
+    .s what mid2agb builds from its .mid), and apply_sort carries every song:
+    each keeps the instruments it played. Nothing in the plan is bypassed."""
+    pytest.importorskip('mido')
+    from core.sound.song_compiler import find_mid2agb
+    exe = find_mid2agb(GAME)
+    if not exe:
+        pytest.skip('mid2agb is not available')
+    from core.sound.safe_song_save import render_s_with_mid2agb
+    from core.sound.song_parser import parse_song_file
+    from core.sound.voicegroup_parser import parse_voice_groups
+    root = str(tmp_path / 'game')
+    midi = os.path.join(root, 'sound', 'songs', 'midi')
+    os.makedirs(midi)
+    os.makedirs(os.path.join(root, 'tools', 'mid2agb'))
+    shutil.copy2(exe, os.path.join(root, 'tools', 'mid2agb'))
+    ref_midi = os.path.join(REF, 'sound', 'songs', 'midi')
+    shutil.copy2(os.path.join(ref_midi, 'midi.cfg'), midi)
+    shutil.copy2(os.path.join(REF, 'sound', 'voice_groups.inc'), os.path.join(root, 'sound'))
+    labels = ('mus_net_center', 'mus_poke_center')       # vanilla voicegroup162
+    for label in labels:
+        with open(os.path.join(ref_midi, label + '.mid'), 'rb') as fh:
+            mid = fh.read()
+        with open(os.path.join(midi, label + '.mid'), 'wb') as fh:
+            fh.write(mid)
+        with open(os.path.join(midi, label + '.s'), 'wb') as fh:
+            fh.write(render_s_with_mid2agb(root, label, mid).encode('latin-1'))
+    vg = parse_voice_groups(os.path.join(root, 'sound', 'voice_groups.inc'))['voicegroup162']
+    names = [i.friendly_name if i else '' for i in vg.instruments]
+
+    def played(label, names):
+        return [names[c.value]
+                for tr in parse_song_file(os.path.join(midi, label + '.s')).tracks
+                for c in tr.commands
+                if c.cmd == 'VOICE' and c.value is not None and c.value < len(names)]
+    before = {label: played(label, names) for label in labels}
+    assert all(before.values())
+
+    plan = prepare(root, vg)
+    assert sorted(plan.songs) == sorted(labels) and not plan.is_noop
+    from core.sound.voicegroup_sort import apply_sort
+    report = apply_sort(root, vg, plan)
+    assert sorted(report['songs']) == sorted(labels)
+    after_names = [i.friendly_name if i else '' for i in vg.instruments]
+    for label in labels:
+        assert played(label, after_names) == before[label], label
+    try:
+        from core.app_info import get_cache_dir
+        shutil.rmtree(get_cache_dir(root), ignore_errors=True)
+    except Exception:
+        pass

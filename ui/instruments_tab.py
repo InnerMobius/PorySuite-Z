@@ -1591,24 +1591,33 @@ class InstrumentsTab(QWidget):
         notes play the sample once and stop ("short but on time"). Mirror the
         loop into the .wav's ``smpl`` chunk so it syncs and rebuilds correctly.
         """
+        # Only the loop changes, in both files. Rebuilding them from the
+        # parsed sample used to lose the exact pitch (6688.5 Hz written as
+        # 6688), the header type, and every .wav chunk but fmt/data/smpl --
+        # including agbp/agbl, which set the built sample's pitch and loop end.
         import os as _os
-        from core.sound.sample_loader import _write_gba_bin, _write_pcm_as_wav
-        _write_gba_bin(
-            sample.file_path,
-            sample.header.sample_rate,
-            sample.pcm_data,
-            loop=loop_on,
-            loop_start=loop_start,
-        )
-        sample.header.status = 0x4000 if loop_on else 0
+        from core.sound.sample_loader import (
+            set_bin_loop, set_wav_loop, _write_pcm_as_wav)
+        if _os.path.isfile(sample.file_path):
+            set_bin_loop(sample.file_path, loop_on, loop_start)
+        if loop_on:
+            sample.header.status |= 0x4000
+        else:
+            sample.header.status &= ~0x4000
         sample.header.loop_start = loop_start
         # Mirror the loop into the tracked source .wav (smpl chunk) so it is
         # committed and the build rebuilds the .bin with the loop elsewhere.
         try:
             wav_dest = _os.path.splitext(sample.file_path)[0] + ".wav"
-            _write_pcm_as_wav(
-                wav_dest, sample.header.sample_rate, sample.pcm_data,
-                loop=loop_on, loop_start=loop_start)
+            if _os.path.isfile(wav_dest):
+                set_wav_loop(wav_dest, loop_on, loop_start)
+            elif sample.pcm_data:
+                # No source .wav yet: make one from the .bin's audio.
+                _write_pcm_as_wav(
+                    wav_dest, sample.header.sample_rate, sample.pcm_data,
+                    loop=loop_on, loop_start=loop_start)
+            else:
+                raise RuntimeError("there is neither a .wav nor sample audio")
             # Keep .wav mtime >= .bin so the build treats the .wav as source.
             try:
                 bin_mt = _os.stat(sample.file_path).st_mtime

@@ -215,3 +215,16 @@ def test_update_save_no_longer_swallows_the_items_block():
     window = body[max(0, i - 200):i]
     assert "save_items_table()" not in window, (
         "the old inline items block is still there alongside the new one")
+
+
+def test_save_all_consults_the_refused_header_writes():
+    """A header write that failed, or was REFUSED because it could not be done
+    without losing data PorySuite does not understand, is recorded on
+    `_write_failures` (preserve-unknown-data audit, 2026-12-04). Save All must
+    not report 'PorySuite data: saved' over it."""
+    src = open(os.path.join(_ROOT, "ui", "unified_mainwindow.py"),
+               encoding="utf-8", errors="replace").read()
+    import re
+    m = re.search(r"\n    def _on_save_all\(.*?(?=\n    def )", src, re.S)
+    assert m
+    assert "_write_failures" in m.group(0)

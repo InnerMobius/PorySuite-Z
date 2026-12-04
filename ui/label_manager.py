@@ -23,6 +23,7 @@ Reclaiming is always the user's explicit act. This screen never frees, renames
 or re-points a slot on its own.
 """
 
+import copy
 import json
 import os
 from pathlib import Path
@@ -102,6 +103,8 @@ class LabelManagerWidget(QWidget):
         super().__init__(parent)
         self._project_dir = ""
         self._labels: dict[str, dict] = {}   # const -> {label, notes}
+        self._loaded_labels: dict = {}       # _labels as last loaded/saved
+        self._labels_load_error = ""         # why the file could not be read
         self._entries_var: list = []         # scan() results
         self._entries_flag: list = []
         self._status_by_name: dict[str, dict] = {}
@@ -386,16 +389,38 @@ class LabelManagerWidget(QWidget):
 
     def _load_labels(self):
         self._labels = {}
+        # The labels as loaded. Save writes only the constants whose entry
+        # differs from this; everything else in the file — other entries,
+        # keys an entry has besides label/notes, top-level keys — is the
+        # user's document and is kept exactly.
+        self._loaded_labels = {}
+        self._labels_load_error = ""
         path = self._labels_path()
         if not path or not os.path.isfile(path):
             return
         try:
+            data = self._read_labels_doc(path)
+        except ValueError as exc:
+            self._labels_load_error = str(exc)
+            return
+        self._labels = {k: dict(v) for k, v in data["labels"].items()
+                        if isinstance(v, dict)}
+        self._loaded_labels = copy.deepcopy(self._labels)
+
+    @staticmethod
+    def _read_labels_doc(path: str) -> dict:
+        """The labels file as a dict with a "labels" dict, or ValueError
+        saying why it cannot be used."""
+        try:
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            if isinstance(data, dict) and "labels" in data:
-                self._labels = data["labels"]
-        except Exception:
-            pass
+        except Exception as exc:
+            raise ValueError(f"{_LABELS_FILENAME} could not be read ({exc}).")
+        if not isinstance(data, dict) or not isinstance(data.get("labels"), dict):
+            raise ValueError(
+                f"{_LABELS_FILENAME} is not in the format this editor writes "
+                f"(an object with a \"labels\" object).")
+        return data
 
     def _labels_path(self) -> str:
         if not self._project_dir:
@@ -405,23 +430,60 @@ class LabelManagerWidget(QWidget):
     # ─── Saving labels ──────────────────────────────────────────────────────
 
     def _save_labels(self):
+        """Write the labels the user changed into porysuite_labels.json.
+
+        The file is re-read and only the edited constants' entries are
+        updated, so anything else in it (written by the user, another tool
+        or another PorySuite window) survives. A file that could not be read
+        is never overwritten.
+        """
         path = self._labels_path()
         if not path:
             return
-        clean = {}
-        for const_name, entry in self._labels.items():
-            label = entry.get("label", "").strip()
-            notes = entry.get("notes", "").strip()
-            if label or notes:
-                clean[const_name] = {"label": label, "notes": notes}
-        data = {"version": 1, "labels": clean}
+        if getattr(self, "_labels_load_error", ""):
+            QMessageBox.warning(
+                self, "Labels Not Saved",
+                f"{self._labels_load_error}\n\nPorySuite will not overwrite "
+                f"it. Fix or move the file, then reopen the project.")
+            return
+        data: dict = {"version": 1, "labels": {}}
+        if os.path.isfile(path):
+            try:
+                data = self._read_labels_doc(path)
+            except ValueError as exc:
+                QMessageBox.warning(
+                    self, "Labels Not Saved",
+                    f"{exc}\n\nPorySuite will not overwrite it.")
+                return
+        labels = data["labels"]
+        edited = {n for n in set(self._labels) | set(self._loaded_labels)
+                  if self._labels.get(n) != self._loaded_labels.get(n)}
+        for name in sorted(edited):
+            mine = self._labels.get(name)
+            if mine is None:
+                labels.pop(name, None)          # renamed away
+                continue
+            old = labels.get(name)
+            entry = dict(old) if isinstance(old, dict) else {}
+            entry.update(mine)
+            for key in ("label", "notes"):
+                val = (entry.get(key) or "").strip()
+                if val:
+                    entry[key] = val
+                else:
+                    entry.pop(key, None)
+            if entry:
+                labels[name] = entry
+            else:
+                labels.pop(name, None)
         try:
             with open(path, "w", encoding="utf-8", newline='\n') as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
+            self._loaded_labels = copy.deepcopy(self._labels)
             self._dirty = False
             self._save_btn.setEnabled(False)
             self._status_label.setText(
-                f"Saved {len(clean)} label(s) to {_LABELS_FILENAME}")
+                f"Saved {len(labels)} label(s) to {_LABELS_FILENAME}")
             self.labels_changed.emit()
         except Exception as e:
             QMessageBox.warning(self, "Save Error",

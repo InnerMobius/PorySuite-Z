@@ -364,16 +364,28 @@ class EncounterProject:
         table = {"encounter_rate": default_rate,
                  "mons": [{"min_level": 1, "max_level": 1,
                            "species": "SPECIES_NONE"} for _ in range(slot_count)]}
-        # Rebuild the entry so the new category lands in canonical order.
-        order = list(CATEGORY_ORDER)
-        rebuilt = {k: v for k, v in entry.items() if not _is_category(k)}
-        present = {k: entry[k] for k in self._category_keys(entry)}
-        present[cat_key] = table
-        for k in order:
-            if k in present:
-                rebuilt[k] = present[k]
+        # Insert the new category in canonical order WITHOUT moving anything
+        # else: before the first existing canonical category that ranks after
+        # it, otherwise right after the last category. Keys PorySuite does not
+        # know (a project's own *_mons category, extra fields) keep their place.
+        def _rank(k):
+            return CATEGORY_ORDER.index(k) if k in CATEGORY_ORDER else None
+        r = _rank(cat_key)
+        keys = list(entry)
+        at = None
+        if r is not None:
+            for i, k in enumerate(keys):
+                rk = _rank(k)
+                if rk is not None and rk > r:
+                    at = i
+                    break
+        if at is None:
+            cats = [i for i, k in enumerate(keys) if _is_category(k)]
+            at = cats[-1] + 1 if cats else len(keys)
+        items = list(entry.items())
+        items.insert(at, (cat_key, table))
         entry.clear()
-        entry.update(rebuilt)
+        entry.update(items)
 
     def remove_category(self, entry: dict, cat_key: str) -> None:
         """Remove a category entirely (constant or split)."""

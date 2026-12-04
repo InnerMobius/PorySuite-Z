@@ -1090,6 +1090,20 @@ class AbilityDetailPanel(QWidget):
                 self.lbl_field_known.setVisible(True)
         self.cmb_field_template.blockSignals(False)
         self._update_field_preview()
+        # What the effect editors showed straight after loading. The
+        # dropdowns cannot represent every effect the C source holds (and
+        # some round-trip to different params), so "did the user change the
+        # effect" is judged against this, never against re-detection.
+        self._loaded_battle_effect = self.get_battle_effect()
+        self._loaded_field_effect = self.get_field_effect()
+
+    def battle_effect_changed(self) -> bool:
+        return self.get_battle_effect() != getattr(
+            self, "_loaded_battle_effect", None)
+
+    def field_effect_changed(self) -> bool:
+        return self.get_field_effect() != getattr(
+            self, "_loaded_field_effect", None)
 
     def _clear_param_combos(self, layout: QFormLayout,
                             combos: dict[str, QComboBox]):
@@ -2051,11 +2065,17 @@ class AbilitiesTabWidget(QWidget):
             self._abilities_data[orig_const]["display_name"] = name
             self._abilities_data[orig_const]["description"] = desc
 
-            # Store effect configuration
-            btid, bparams = self._detail.get_battle_effect()
-            ftid, fparams = self._detail.get_field_effect()
-            self._abilities_data[orig_const]["_battle_effect"] = (btid, bparams)
-            self._abilities_data[orig_const]["_field_effect"] = (ftid, fparams)
+            # Stash an effect only when the user changed that effect's
+            # selection. A name/description edit must never reach the C
+            # effect code: the dropdowns do not round-trip every ability's
+            # detected effect, and a stash here used to make Save remove and
+            # rewrite engine code for abilities like Drizzle or Cute Charm.
+            if self._detail.battle_effect_changed():
+                self._abilities_data[orig_const]["_battle_effect"] = (
+                    self._detail.get_battle_effect())
+            if self._detail.field_effect_changed():
+                self._abilities_data[orig_const]["_field_effect"] = (
+                    self._detail.get_field_effect())
 
         self._dirty = False
 
@@ -2097,75 +2117,142 @@ class AbilitiesTabWidget(QWidget):
 
         Called by the main window save pipeline after save_current().
         Returns a list of summary messages about what was written.
+        Changes refused and kept for a later save are also listed on
+        ``kept_effect_refusals`` so the save does not report itself complete.
         """
-        from core.ability_effect_templates import (
-            apply_battle_effect, apply_field_effect,
-            remove_battle_effect, remove_field_effect,
-            detect_all_effects,
-        )
+        from core.ability_effect_templates import AbilityEffectRefused
+        self.kept_effect_refusals: list[str] = []
         if not self._project_root:
             return []
 
         messages: list[str] = []
+        refused: list = []
         for const, data in self._abilities_data.items():
             battle_cfg = data.get("_battle_effect")
             field_cfg = data.get("_field_effect")
             if battle_cfg is None and field_cfg is None:
                 continue  # Not edited in this session
-
-            # Detect what's currently in the source
-            current_battle, current_field = detect_all_effects(
-                self._project_root, const)
-            cur_btid = current_battle[0] if current_battle else ""
-            cur_ftid = current_field[0] if current_field else ""
-
-            # ── Battle effect ──
-            if battle_cfg is not None:
-                new_btid, new_bparams = battle_cfg
-                cur_bparams = current_battle[1] if current_battle else {}
-                # Trigger write if template changed, params changed, or
-                # user selected a template (even same one — ensures code
-                # is written for abilities that had no effect before).
-                battle_changed = (new_btid != cur_btid
-                                  or new_bparams != cur_bparams)
-                if battle_changed or (new_btid and not cur_btid):
-                    # Remove old effect before writing new one
-                    if cur_btid:
-                        remove_battle_effect(self._project_root, const)
-                    # Apply new
-                    if new_btid:
-                        n = apply_battle_effect(
-                            self._project_root, new_btid, const, new_bparams)
-                        if n > 0:
-                            messages.append(
-                                f"{const}: wrote {n} battle effect block(s)")
-                    elif cur_btid:
-                        messages.append(
-                            f"{const}: removed battle effect")
-
-            # ── Field effect ──
-            if field_cfg is not None:
-                new_ftid, new_fparams = field_cfg
-                cur_fparams = current_field[1] if current_field else {}
-                field_changed = (new_ftid != cur_ftid
-                                 or new_fparams != cur_fparams)
-                if field_changed or (new_ftid and not cur_ftid):
-                    if cur_ftid:
-                        remove_field_effect(self._project_root, const)
-                    if new_ftid:
-                        n = apply_field_effect(
-                            self._project_root, new_ftid, const, new_fparams)
-                        if n > 0:
-                            messages.append(
-                                f"{const}: wrote {n} field effect block(s)")
-                    elif cur_ftid:
-                        messages.append(
-                            f"{const}: removed field effect")
+            try:
+                messages += self._apply_one_effect_change(
+                    const, battle_cfg, field_cfg)
+            except AbilityEffectRefused as exc:
+                # The C files were not touched; the user decides below.
+                refused.append((const, exc))
+                continue
 
             # Clear the stored config so we don't re-apply next save
             data.pop("_battle_effect", None)
             data.pop("_field_effect", None)
 
+        for const, exc in refused:
+            if self._ask_leave_effect(exc):
+                # "Leave it": drop the pending effect change; the ability
+                # keeps the effect its code already gives it.
+                data = self._abilities_data.get(const, {})
+                data.pop("_battle_effect", None)
+                data.pop("_field_effect", None)
+                messages.append(f"{const}: effect left as it is")
+                if const == self._current_ability and not self._dirty:
+                    self._detail.load(const, data,
+                                      self._get_species_usage(const),
+                                      project_root=self._project_root)
+            else:
+                # Kept pending: still on screen and tried again on the
+                # next save.
+                messages.append(str(exc))
+                self.kept_effect_refusals.append(f"{const}: {exc}")
+        return messages
+
+    def _ask_leave_effect(self, exc) -> bool:
+        """Show why an effect change was refused (every line that would need
+        editing by hand) and offer to leave the current effect. Returns True
+        when the user chose to leave it."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Ability Effect Not Changed")
+        box.setText(str(exc))
+        leave = box.addButton("Leave the current effect",
+                              QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("Keep my change for later",
+                      QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(leave)
+        box.exec()
+        return box.clickedButton() is leave
+
+    def _apply_one_effect_change(self, const, battle_cfg,
+                                 field_cfg) -> list[str]:
+        """Write one ability's stashed effect change. Raises
+        AbilityEffectRefused (before touching ANY file) when it would delete
+        or clash with code PorySuite did not write.
+
+        Every check -- adding and removing, battle and field -- runs before
+        the first write, so a refusal on the field side can no longer leave
+        the battle side half-changed."""
+        from core.ability_effect_templates import (
+            apply_battle_effect, apply_field_effect,
+            remove_battle_effect, remove_field_effect,
+            detect_all_effects, precheck_battle_effect, precheck_field_effect,
+        )
+        root = self._project_root
+        messages: list[str] = []
+
+        # Detect what's currently in the source
+        current_battle, current_field = detect_all_effects(root, const)
+
+        def _plan(cfg, current):
+            """(new_tid, new_params, cur_tid) when this kind must change."""
+            if cfg is None:
+                return None
+            new_tid, new_params = cfg
+            cur_tid = current[0] if current else ""
+            cur_params = current[1] if current else {}
+            changed = new_tid != cur_tid or new_params != cur_params
+            # A selected template is written even when it matches, so an
+            # ability that had no code yet gets it.
+            if changed or (new_tid and not cur_tid):
+                return new_tid, new_params, cur_tid
+            return None
+
+        battle = _plan(battle_cfg, current_battle)
+        field = _plan(field_cfg, current_field)
+
+        # ── Check everything first (nothing is written here) ──
+        if battle:
+            if battle[0]:
+                precheck_battle_effect(root, battle[0], const, battle[1])
+            if battle[2]:
+                remove_battle_effect(root, const, dry_run=True)
+        if field:
+            if field[0]:
+                precheck_field_effect(root, field[0], const, field[1])
+            if field[2]:
+                remove_field_effect(root, const, dry_run=True)
+
+        # ── Battle effect ──
+        if battle:
+            new_btid, new_bparams, cur_btid = battle
+            if cur_btid:
+                remove_battle_effect(root, const)
+            if new_btid:
+                n = apply_battle_effect(root, new_btid, const, new_bparams)
+                if n > 0:
+                    messages.append(
+                        f"{const}: wrote {n} battle effect block(s)")
+            elif cur_btid:
+                messages.append(f"{const}: removed battle effect")
+
+        # ── Field effect ──
+        if field:
+            new_ftid, new_fparams, cur_ftid = field
+            if cur_ftid:
+                remove_field_effect(root, const)
+            if new_ftid:
+                n = apply_field_effect(root, new_ftid, const, new_fparams)
+                if n > 0:
+                    messages.append(
+                        f"{const}: wrote {n} field effect block(s)")
+            elif cur_ftid:
+                messages.append(f"{const}: removed field effect")
         return messages
 
     def has_unsaved_changes(self) -> bool:

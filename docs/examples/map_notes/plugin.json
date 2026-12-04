@@ -1,0 +1,10 @@
+{
+  "id": "example.map_notes",
+  "name": "Map Notes",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "plugin.py",
+  "min_porysuite": "0.1.57b",
+  "author": "PorySuite-Z example",
+  "description": "Write a design note for each map. The notes are kept in this plugin's own notes.json."
+}

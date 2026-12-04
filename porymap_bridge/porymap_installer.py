@@ -53,6 +53,20 @@ def _qt_sdk_dir() -> str:
     return os.path.join(_porysuite_root(), "qt_sdk")
 
 
+def _built_features(src: str) -> list:
+    """apply_patches.built_features() for the source being installed."""
+    try:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "porysuite_apply_patches",
+            os.path.join(_patches_dir(), "apply_patches.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod.built_features(src)
+    except Exception:
+        return []
+
+
 def _runtime_dir() -> str:
     """Where the final built binary goes."""
     return os.path.join(_porysuite_root(), "porymap")
@@ -419,6 +433,10 @@ class InstallWorker(QThread):
                 mf.write(f"built: {datetime.datetime.now().strftime('%Y-%m-%d %H:%M')}\n")
                 mf.write(f"commit: {commit_hash}\n")
                 mf.write(f"exe_hash: {exe_hash}\n")
+                # Which bridge abilities the source just built really has
+                # (apply_patches.FEATURES), so PorySuite never asks an older
+                # build for something it cannot do.
+                mf.write(f"features: {' '.join(_built_features(src))}\n")
         except OSError:
             pass
 

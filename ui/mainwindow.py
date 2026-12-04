@@ -1,3 +1,14 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# Some functions in this module are part of PorySuite-Z's protected music architecture (sections 7
+#   of docs/MUSIC_ARCHITECTURE.md); each one carries its own "PROTECTED MUSIC BEHAVIOR" warning.
+#   Behaviour in them that looks redundant or backwards is intentional. A general bug-fix, audit,
+#   data-preservation or clean-up request does NOT authorize changing them;
+#   tests/test_music_architecture_contract.py checks them. The rest of this module is not covered by
+#   that protection.
+# ==================================================================================================
 import os
 import re
 import sys
@@ -266,6 +277,115 @@ from ui.abilities_tab_widget import AbilitiesTabWidget
 from ui.config_tab_widget import ConfigTabWidget
 from ui.text_editor_tab import TextEditorTab
 
+
+def _plugin_baseline(source_data, key: str):
+    """A plugin's data as it stood at load / the last clean save.
+
+    Parsed back from the signature `MainWindow._capture_plugin_signatures`
+    keeps, so a writer can tell WHICH entries and fields the user changed
+    instead of rewriting everything it knows about. None when no snapshot
+    exists (the caller then treats everything as changed).
+    """
+    try:
+        plugin = source_data.data.get(key)
+        sig = getattr(plugin, "_load_signature", None)
+        return json.loads(sig) if sig else None
+    except Exception:
+        return None
+
+
+def _json_norm(value):
+    """*value* as the baseline snapshot holds it (tuples become lists, keys
+    sorted), so it can be compared with `_plugin_baseline` data."""
+    try:
+        return json.loads(json.dumps(
+            value, sort_keys=True,
+            default=lambda v: f"__nonjson_{type(v).__name__}__"))
+    except Exception:
+        return value
+
+
+def _c_value_end(line: str, start: int):
+    """Index just past the C initialiser value that begins at *start*.
+
+    Stops at the first top-level ``,``, an unmatched closing bracket or a
+    comment, so whatever follows the value on the same line (a comment, a
+    second ``.field = x,``) is kept. Returns None when the value does not end
+    on this line (a multi-line value), which the caller must not rewrite as
+    if it did.
+    """
+    depth = 0
+    quote = None
+    i = start
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if quote:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            if depth == 0:
+                break
+            depth -= 1
+        elif depth == 0 and (ch == "," or line.startswith("//", i)
+                             or line.startswith("/*", i)):
+            break
+        elif ch in "\r\n":
+            break
+        i += 1
+    if depth != 0:
+        return None
+    # A value with nothing after it on the line: trim trailing blanks and a
+    # macro continuation so they stay where they were.
+    j = i
+    while j > start and line[j - 1] in " \t\\":
+        j -= 1
+    return j
+
+
+def _record_ability_write_failure(owner, path: str) -> None:
+    """Record a failed abilities header write for the save's report."""
+    failures = getattr(owner, "_write_failures", None)
+    if failures is None:
+        failures = owner._write_failures = []
+    failures.append(
+        f"Abilities: {os.path.basename(path)} could not be written. Your "
+        f"ability edits are still in the editor - save again once the "
+        f"problem is fixed.")
+
+
+def _select_or_add(combo, value) -> None:
+    """Select the entry holding *value* in *combo*; when the list lacks it,
+    add an entry for it first, so the stored value is shown and kept rather
+    than replaced by the first entry. A falsy value selects the first entry."""
+    if not value:
+        if combo.count():
+            combo.setCurrentIndex(0)
+        return
+    idx = combo.findData(value)
+    if idx < 0:
+        combo.addItem(str(value), value)
+        idx = combo.count() - 1
+    combo.setCurrentIndex(idx)
+
+
+def _kept_text_note(kept, limit: int = 10) -> str:
+    """Confirm-box text listing game-text lines (dialogue, dex entries,
+    battle messages) a rename will leave as they are."""
+    if not kept:
+        return ""
+    lines = "\n".join(f"  {f}:{n}  {t.strip()}" for f, n, t in kept[:limit])
+    more = (f"\n  …and {len(kept) - limit} more" if len(kept) > limit else "")
+    return (f"\n\nLeft unchanged (dialogue / game text): {len(kept)} line(s) "
+            f"still say the old name. Edit them yourself if you want them "
+            f"changed.\n" + lines + more)
 
 
 class MainWindow(QMainWindow):
@@ -1469,6 +1589,7 @@ QTabBar::tab:hover:!selected {
                 if getattr(self, "_species_formes", None) is not None:
                     self._species_formes.clear()
                 self._form_rules_dirty = False
+                self._pending_form_rules = {}
                 base = self.previous_selected_species
                 if base:
                     self._sync_form_bar(base, self.previous_selected_form)
@@ -3616,6 +3737,15 @@ QTabBar::tab:hover:!selected {
 
     # ── Make ──────────────────────────────────────────────────────────────────
 
+    # PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+    # PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+    # Read docs/MUSIC_ARCHITECTURE.md §7 first. Contracts it carries: C33.
+    # What: Before make, backs up and removes only provably stale .s files naming a missing
+    #   voicegroup.
+    # Why: Same as stale_voicegroup_verdict.
+    # Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to
+    #   build by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import
+    #   kept its choices only in the .s - 2026-11-15'
     def _prune_stale_song_s_files(self, project_dir: str) -> None:
         """Before a build, deal with song files that name a voicegroup the
         project no longer has (``undefined reference to voicegroupXXX`` at
@@ -4332,19 +4462,21 @@ QTabBar::tab:hover:!selected {
         with open(p_file, "r") as f:
             p = json.load(f)
 
-        # Remove the project from the list if it already exists
+        # Remove the project from the list if it already exists, keeping its
+        # entry so keys this code does not set survive the rewrite.
+        d_dir_project_info = {}
         for i in range(len(p["projects"])):
             if p["projects"][i]["dir"] == self.project_info["dir"]:
-                p["projects"].pop(i)
+                d_dir_project_info = dict(p["projects"].pop(i))
                 break
 
         # Create the project info for the projects.json file
-        d_dir_project_info = {
+        d_dir_project_info.update({
             "name": self.project_info["name"],
             "project_name": self.project_info["project_name"],
             "dir": self.project_info["dir"],
             "last_opened": self.project_info["last_opened"],
-        }
+        })
 
         # Insert the project info at the beginning of the list
         p["projects"].insert(0, d_dir_project_info)
@@ -4353,17 +4485,28 @@ QTabBar::tab:hover:!selected {
         with open(p_file, "w", newline='\n') as f:
             json.dump(p, f, indent=4)
 
-        # Save the local project info in the project.json file
-        with open(os.path.join(self.project_info["dir"], "project.json"), "w", newline='\n') as f:
-            local_project_info = {
-                "name": self.project_info["name"],
-                "project_name": self.project_info["project_name"],
-                "version": self.project_info["version"],
-                "plugin_identifier": self.project_info["plugin_identifier"],
-                "plugin_version": self.project_info["plugin_version"],
-                "date_created": self.project_info["date_created"],
-                "date_modified": self.project_info["date_modified"],
-            }
+        # Save the local project info in the project.json file. Start from
+        # what the file already holds, so keys this code does not know about
+        # (written by a newer version, another tool or the user) are kept.
+        local_path = os.path.join(self.project_info["dir"], "project.json")
+        local_project_info = {}
+        try:
+            with open(local_path, "r", encoding="utf-8") as f:
+                existing = json.load(f)
+            if isinstance(existing, dict):
+                local_project_info = existing
+        except (OSError, ValueError):
+            pass
+        local_project_info.update({
+            "name": self.project_info["name"],
+            "project_name": self.project_info["project_name"],
+            "version": self.project_info["version"],
+            "plugin_identifier": self.project_info["plugin_identifier"],
+            "plugin_version": self.project_info["plugin_version"],
+            "date_created": self.project_info["date_created"],
+            "date_modified": self.project_info["date_modified"],
+        })
+        with open(local_path, "w", encoding="utf-8", newline='\n') as f:
             json.dump(local_project_info, f, indent=4)
 
         # Update the window title with the project path
@@ -4854,6 +4997,10 @@ QTabBar::tab:hover:!selected {
             self.ui.starter3_move.addItem(
                 self.source_data.get_move_data(move, "name"), move
             )
+        _mv_boxes = [self.ui.starter1_move, self.ui.starter2_move,
+                     self.ui.starter3_move]
+        for idx, starter in enumerate(starters[:3]):
+            _select_or_add(_mv_boxes[idx], starter.get("custom_move"))
 
         # ── Starter sprite previews ──────────────────────────────────────
         self._setup_starter_sprites()
@@ -4961,13 +5108,12 @@ QTabBar::tab:hover:!selected {
         # mark the window as dirty before the user touches anything.
         self.setWindowModified(False)
 
-        # Auto-repair invalid move-tutor data left by the old free-form Tutor editor.
-        # Runs AFTER the baseline snapshot + modified-flag clear so the cleaned data
-        # registers as a real (savable) change the user is prompted to persist.
+        # Tell the user about tutor assignments the project's tutor table does
+        # not list. Read-only: the data is kept exactly as it was loaded.
         try:
-            self._repair_invalid_tutor_moves()
+            self._warn_unlisted_tutor_moves()
         except Exception:
-            pass
+            logging.getLogger(__name__).exception("tutor move check failed")
 
     @staticmethod
     def _stable_default(value):
@@ -5410,17 +5556,14 @@ QTabBar::tab:hover:!selected {
         # already shows this rule).
         method, param = dlg.trigger()
         if method:
-            try:
-                from core.append_species import read_form_changes, set_form_change
-                rules = [r for r in read_form_changes(proj, base_const)
-                         if r.get("target") != form_const]
-                rules.append({"method": method, "target": form_const, "param": param})
-                set_form_change(proj, base_const, rules)
-            except Exception as e:
-                QMessageBox.warning(
-                    self, "Add Form",
-                    f"The form was created, but saving its trigger failed:\n\n{e}\n\n"
-                    f"You can still set it from Form Changes.")
+            from core.append_species import read_form_changes, set_form_change
+            rules = [r for r in read_form_changes(proj, base_const)
+                     if r.get("target") != form_const]
+            rules.append({"method": method, "target": form_const, "param": param})
+            # The form exists either way; a refused or failed trigger write is
+            # reported, and the trigger can be set later from Form Changes.
+            self._run_form_engine_patch(
+                "Add Form: trigger", lambda: set_form_change(proj, base_const, rules))
         # Land back on the base so the dropdown lists the new form and the Forms
         # tab shows its just-written trigger rule (rules are anchored on the base).
         # Create left the tree on the new child; link left it on the base — handle
@@ -5450,14 +5593,14 @@ QTabBar::tab:hover:!selected {
             return None
         base_si = data[base_const].get("species_info", {})
         stats = self._form_stats_from_species_info(base_si)
-        try:
-            from core.form_system_patch import apply_form_system
-            from core.append_species import create_form
+        from core.form_system_patch import apply_form_system
+        from core.append_species import create_form
+
+        def _create():
             apply_form_system(proj)
             create_form(proj, base_const, suffix, stats,
                         own_image=own_image, own_palette=own_palette)
-        except Exception as e:
-            QMessageBox.critical(self, "Add Form", f"Could not create the form:\n\n{e}")
+        if not self._run_form_engine_patch("Add Form", _create):
             return None
         label = f"{base_name}_{suffix}"
         data[base_const].setdefault("forms", {})[form_const] = {
@@ -5511,11 +5654,10 @@ QTabBar::tab:hover:!selected {
                     f"only one — linking it to {base_name} moves it here. Continue?"
             ) != QMessageBox.StandardButton.Yes:
                 return None
-        try:
+        def _link():
             apply_form_system(proj)
             link_existing_form(proj, base_const, existing_const)
-        except Exception as e:
-            QMessageBox.critical(self, "Add Form", f"Could not link the form:\n\n{e}")
+        if not self._run_form_engine_patch("Add Form", _link):
             return None
         data[base_const].setdefault("forms", {})[existing_const] = {
             "species_info": data.get(existing_const, {}).get("species_info", {}),
@@ -5788,11 +5930,9 @@ QTabBar::tab:hover:!selected {
                 f"The full details were written to diag_formchange.log.")
             return
         if accepted:
-            try:
-                set_form_change(proj, species_const, dlg.entries())
-            except Exception as e:
-                QMessageBox.critical(self, "Form Changes",
-                                     f"Could not save the form changes:\n\n{e}")
+            entries = dlg.entries()
+            if not self._run_form_engine_patch(
+                    "Form Changes", lambda: set_form_change(proj, species_const, entries)):
                 return
             self.setWindowModified(True)
             self.sectionDirtyChanged.emit("species", True)
@@ -5983,7 +6123,14 @@ in the game.</p>
         # repopulate the panel — otherwise switching species silently discards them.
         prev = getattr(self, "_forms_tab_species", None)
         if getattr(self, "_form_rules_dirty", False) and prev and prev != species:
-            self._save_form_changes(notify=False)
+            prev_entries = panel.entries()
+            if not self._save_form_changes(notify=False):
+                # Not written (refused or cancelled). Keep the rules instead of
+                # letting the reload below throw them away: Save tries them
+                # again, and coming back to that species shows them.
+                if getattr(self, "_pending_form_rules", None) is None:
+                    self._pending_form_rules = {}
+                self._pending_form_rules[prev] = prev_entries
         proj = (self.project_info or {}).get("dir")
         data = self.source_data.get_pokemon_data() or {}
         who = species[len("SPECIES_"):].replace("_", " ").title()
@@ -6000,6 +6147,12 @@ in the game.</p>
             entries = read_form_changes(proj, species) if proj else []
         except Exception:
             entries = []
+        # Rules the user edited here earlier that could not be written yet
+        # come back as they were left, still unsaved.
+        pending = (getattr(self, "_pending_form_rules", None) or {}).pop(
+            species, None)
+        if pending is not None:
+            entries = [dict(e) for e in pending]
         # Auto-populate the table with the forms this species ALREADY has: any form in
         # the family that doesn't yet have a rule gets a pre-filled row (Becomes = that
         # form, trigger blank for the user to set) — so an existing form is never absent
@@ -6013,25 +6166,34 @@ in the game.</p>
         methods = self._form_change_methods(proj)   # project-parsed triggers (+ 'Undefined:' extras)
         panel.load(who, choices, opts, entries, methods)   # load() is _loading-guarded
         self._forms_tab_species = species
-        self._form_rules_dirty = False            # freshly loaded = clean
+        # Freshly loaded = clean, unless these are kept unsaved rules.
+        self._form_rules_dirty = pending is not None
 
-    def _save_form_changes(self, notify=True):
+    def _save_form_changes(self, notify=True, species=None, entries=None):
         """Write the Forms sub-tab's edited rules to the engine for the species
-        currently loaded in the tab. *notify* shows a confirmation dialog (button
-        save); it's suppressed on the silent auto-flush when switching species."""
+        currently loaded in the tab, or *species* / *entries* when given (rules
+        kept from a species the user left while they could not be written).
+        *notify* shows a confirmation dialog (button save); it's suppressed on
+        the silent auto-flush when switching species and on Save All.
+        Returns True when the rules were written."""
         from PyQt6.QtWidgets import QMessageBox
         proj = (self.project_info or {}).get("dir")
-        species = getattr(self, "_forms_tab_species", None)
-        panel = getattr(self, "_form_changes_panel", None)
-        if not proj or not species or panel is None:
-            return
-        try:
-            from core.append_species import set_form_change
-            set_form_change(proj, species, panel.entries())
-        except Exception as e:
-            QMessageBox.critical(self, "Form Changes",
-                                 f"Could not save the form changes:\n\n{e}")
-            return
+        from_panel = species is None
+        if from_panel:
+            species = getattr(self, "_forms_tab_species", None)
+            panel = getattr(self, "_form_changes_panel", None)
+            if panel is None:
+                return False
+            entries = panel.entries()
+        if not proj or not species:
+            return False
+        from core.append_species import set_form_change
+        if not self._run_form_engine_patch(
+                "Form Changes", lambda: set_form_change(proj, species, entries)):
+            return False                 # rules stay dirty: nothing is lost
+        getattr(self, "_pending_form_rules", {}).pop(species, None)
+        if not from_panel:
+            return True
         self._form_rules_dirty = False
         self.setWindowModified(True)
         self.sectionDirtyChanged.emit("species", True)
@@ -6040,6 +6202,113 @@ in the game.</p>
                 self, "Form Changes",
                 f"Saved in-game form changes for {species[len('SPECIES_'):]}. "
                 f"Build with Make to play them.")
+        return True
+
+    def _run_form_engine_patch(self, title, action):
+        """Run a form engine write (*action*, no arguments) and report any
+        failure. Returns True when it completed.
+
+        A generated form file (src/form_change.c, src/in_battle_forms.c,
+        src/form_species.c) that holds the project's own changes stops the
+        write before anything is touched; the user then chooses, per file, to
+        KEEP it (left exactly as it is; everything else saves) or to BACK IT UP
+        and regenerate it. "Keep" is remembered for the rest of the session. A
+        cancel or any other failure is shown and recorded in
+        ``_write_failures`` so a save that depends on it is not reported as
+        complete."""
+        from PyQt6.QtWidgets import QMessageBox
+        from core.form_system_patch import (
+            GeneratedFileEdited, generated_file_decisions, KEEP_FILE)
+        kept = getattr(self, "_kept_form_files", None)
+        if kept is None:
+            kept = self._kept_form_files = set()
+        decisions = {p: KEEP_FILE for p in kept}
+        asked = set()
+        while True:
+            try:
+                with generated_file_decisions(decisions):
+                    action()
+                return True
+            except GeneratedFileEdited as e:
+                new = [p for p in e.paths if p not in asked]
+                choice = self._ask_generated_form_files(title, new) if new else None
+                if choice is None:
+                    names = ", ".join(os.path.basename(p) for p in e.paths)
+                    msg = (f"nothing was saved because {names} holds your own "
+                           f"changes and no choice was made (keep it, or back it "
+                           f"up and regenerate it). Save again to choose.")
+                    self._record_form_failure(title, msg)
+                    QMessageBox.warning(self, title, f"{title}: NOT saved - {msg}")
+                    return False
+                asked.update(new)
+                for p in new:
+                    decisions[p] = choice
+                    if choice == KEEP_FILE:
+                        kept.add(p)
+            except Exception as e:
+                logging.getLogger(__name__).exception("%s failed", title)
+                self._record_form_failure(title, f"failed: {e}")
+                QMessageBox.critical(
+                    self, title,
+                    f"{title} failed:\n\n{e}\n\nThe details are in the crash log. "
+                    f"If part of it was written, you can revert it from the Git panel.")
+                return False
+
+    def _flush_form_rules_for_save(self):
+        """Write the Forms sub-tab's unsaved rules, and any kept from a species
+        the user left while they could not be written."""
+        if getattr(self, "_form_rules_dirty", False):
+            self._save_form_changes(notify=False)
+        for sp, ents in list((getattr(self, "_pending_form_rules", None)
+                              or {}).items()):
+            self._save_form_changes(notify=False, species=sp, entries=ents)
+
+    def _record_form_failure(self, title, message):
+        failures = getattr(self, "_write_failures", None)
+        if failures is None:
+            failures = self._write_failures = []
+        failures.append(f"{title}: {message}")
+        try:
+            self.log_message(f"{title}: {message}")
+        except Exception:
+            pass
+
+    def _ask_generated_form_files(self, title, paths):
+        """Ask what to do with generated form files that hold the project's
+        own changes. Returns KEEP_FILE, BACKUP_AND_REGENERATE or None (cancel)."""
+        from PyQt6.QtWidgets import QMessageBox
+        from core.form_system_patch import (
+            KEEP_FILE, BACKUP_AND_REGENERATE, backup_path_for)
+        listing = "\n".join(
+            f"  • {p}\n      backup would be: {os.path.basename(backup_path_for(p))}"
+            for p in paths)
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(title)
+        box.setText(
+            "PorySuite-Z normally writes these engine files itself, but they hold "
+            "changes PorySuite did not make (or are your own files with the same "
+            "name). Nothing has been written yet.\n\n" + listing)
+        box.setInformativeText(
+            "Keep my file: PorySuite leaves the file exactly as it is and saves "
+            "everything else (your form-change rules included). PorySuite's own "
+            "updates to that file will not reach it.\n\n"
+            "Back up and regenerate: your version is copied next to it under the "
+            "backup name above (the build ignores it), then PorySuite writes its "
+            "own version. Your changes leave the game until you copy them back.\n\n"
+            "Cancel: nothing is written; your edits stay in the editor.")
+        keep_btn = box.addButton("Keep my file", QMessageBox.ButtonRole.AcceptRole)
+        backup_btn = box.addButton("Back up and regenerate",
+                                   QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(keep_btn)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is keep_btn:
+            return KEEP_FILE
+        if clicked is backup_btn:
+            return BACKUP_AND_REGENERATE
+        return None
 
     def _sync_form_bar(self, base, form):
         """Repopulate + select the form dropdown to match the loaded species.
@@ -6199,15 +6468,11 @@ in the game.</p>
             ok_btn.setText("Modernize")
         if msg.exec() != QMessageBox.StandardButton.Ok:
             return
-        try:
-            from core.legacy_forme_patch import modernize_forme
-            created = modernize_forme(proj, base)
-        except Exception:
-            logging.getLogger(__name__).exception("modernize_forme failed for %s", base)
-            QMessageBox.critical(
-                self, "Modernize Forms",
-                "Modernizing failed — see the crash log. Revert from the Git panel "
-                "if any partial changes were written.")
+        from core.legacy_forme_patch import modernize_forme
+        created = []
+        if not self._run_form_engine_patch(
+                "Modernize Forms",
+                lambda: created.extend(modernize_forme(proj, base))):
             return
         # The forme cache + the whole in-memory model are now stale vs disk.
         if getattr(self, "_species_formes", None) is not None:
@@ -6608,10 +6873,21 @@ in the game.</p>
             ability_constants.append(ability)
         ability_boxes = [self.ui.ability1, self.ui.ability2]
         for box, ability_const in zip(ability_boxes, ability_constants):
-            ability_id = self.source_data.get_ability_data(ability_const, "id")
-            if not isinstance(ability_id, int):
-                ability_id = 0
-            box.setCurrentIndex(ability_id)
+            # Select by CONSTANT. The combo is sorted by id, so an index equal
+            # to the id is only right while the ids have no gaps; a project
+            # with gaps showed (and then saved) a neighbouring ability.
+            found = (box.findData(ability_const)
+                     if hasattr(box, "findData") else None)
+            if isinstance(found, int):
+                # A real combo: the constant's row, or the first row when
+                # the list lacks it (an untouched field is never written).
+                idx = max(found, 0)
+            else:
+                # A combo that cannot look up by constant: fall back to the id.
+                idx = self.source_data.get_ability_data(ability_const, "id")
+                if not isinstance(idx, int):
+                    idx = 0
+            box.setCurrentIndex(idx)
         # Hidden ability (FireRed typically has none; default to NONE/0)
         hidden_const = None
         try:
@@ -7212,6 +7488,15 @@ in the game.</p>
                             if _it.checkState() == Qt.CheckState.Checked else "FALSE")
                         break
             self._species_ui_snapshot = _snap
+            # Fields whose widget may not be able to show the stored value
+            # exactly (a name longer than the box's limit, an ability the
+            # combo lacks, a gender ratio between slider steps). Kept apart
+            # from `_snap` so one failing read cannot drop the rest.
+            for _k, _read in self._species_snapshot_extra_readers().items():
+                try:
+                    _snap[_k] = _read()
+                except Exception:
+                    pass
         except Exception:
             self._species_ui_snapshot = {}
 
@@ -7341,6 +7626,68 @@ in the game.</p>
             percent = (value / 254) * 100
             self.ui.gender_ratio_label.setText(f"{percent:.1f}% Female")
 
+    @staticmethod
+    def _merge_evo_extras(rows: list, stored: list) -> list:
+        """Carry every key the evolution table does not show from the stored
+        row into the row read back off the table.
+
+        The table shows target, method and parameter only. A stored row that
+        still matches one of the new rows on those three (else the row at the
+        same position) gives it its other keys, so editing one evolution does
+        not strip data from it or its siblings.
+        """
+        def _key(e):
+            p = e.get("param")
+            return (str(e.get("targetSpecies", "")).strip(),
+                    str(e.get("method", "")),
+                    "" if p in (None, "", "None") else str(p))
+
+        stored = [e for e in (stored or []) if isinstance(e, dict)]
+        unused = list(range(len(stored)))
+        out = []
+        for pos, row in enumerate(rows):
+            match = next((i for i in unused if _key(stored[i]) == _key(row)),
+                         None)
+            if match is None and pos in unused:
+                match = pos
+            if match is None:
+                out.append(row)
+                continue
+            unused.remove(match)
+            merged = dict(stored[match])
+            merged.update(row)
+            out.append(merged)
+        return out
+
+    def _species_snapshot_extra_readers(self) -> dict:
+        """Readers for the snapshot fields `save_species_data` checks before
+        writing a field back. Each MUST read the widget exactly the way
+        `save_species_data` reads it, so 'still showing what was loaded' is
+        recognised and the stored value is left alone."""
+        _u = self.ui
+
+        def _text(w):
+            fn = getattr(w, "toPlainText", None) or getattr(w, "text")
+            return fn() or ""
+
+        def _gender():
+            genderless = False
+            for i in range(_u.species_flags.count()):
+                it = _u.species_flags.item(i)
+                if it.data(Qt.ItemDataRole.UserRole) == "GENDERLESS":
+                    genderless = it.checkState() == Qt.CheckState.Checked
+                    break
+            return [genderless, int(_u.gender_ratio.value())]
+
+        return {
+            "speciesName": lambda: _text(_u.species_name).strip(),
+            "categoryName": lambda: _text(_u.species_category).strip(),
+            "description": lambda: _text(_u.species_description),
+            "abilities": lambda: [_u.ability1.currentData(),
+                                  _u.ability2.currentData()],
+            "_gender": _gender,
+        }
+
     def save_species_data(self, species, form=None):
         """
         Saves the data for a specific species.
@@ -7421,6 +7768,21 @@ in the game.</p>
                 except Exception:
                     continue
             return ""
+        # A field whose widget still shows exactly what it was loaded with was
+        # not edited, and is not written back — even when the widget could
+        # not show the stored value faithfully (too long for the box, a
+        # combo entry that does not exist, a slider between steps).
+        _snap_all = getattr(self, "_species_ui_snapshot", None) or {}
+        _readers = self._species_snapshot_extra_readers()
+
+        def _untouched(key):
+            if key not in _snap_all or key not in _readers:
+                return False
+            try:
+                return _readers[key]() == _snap_all[key]
+            except Exception:
+                return False
+
         name_text = _get_text(self.ui.species_name).strip()
         update_if_needed("speciesName", name_text)
         category_text = _get_text(self.ui.species_category).strip()
@@ -7466,8 +7828,12 @@ in the game.</p>
                 _diag(attr + "/raw", raw, val)
                 self.source_data.set_species_info(species, attr, val, form=form)
                 updated = True
-        _dex_aware_set("categoryName", category_text)
-        _dex_aware_set("description", desc_text)
+        cat_edited = not _untouched("categoryName")
+        desc_edited = not _untouched("description")
+        if cat_edited:
+            _dex_aware_set("categoryName", category_text)
+        if desc_edited:
+            _dex_aware_set("description", desc_text)
 
         # Sync category and description into the pokedex data structure
         # so the Pokedex tab shows the same values as the stats page.
@@ -7475,9 +7841,9 @@ in the game.</p>
             natdex = self.source_data.data["pokedex"].data.get("national_dex", [])
             for entry in natdex:
                 if entry.get("species") == species:
-                    if category_text:
+                    if category_text and cat_edited:
                         entry["categoryName"] = category_text
-                    if desc_text:
+                    if desc_text and desc_edited:
                         entry["descriptionText"] = desc_text
                     break
         except Exception:
@@ -7495,9 +7861,9 @@ in the game.</p>
                     prev_loading = getattr(panel, "_loading", False)
                     panel._loading = True
                     try:
-                        if category_text:
+                        if category_text and cat_edited:
                             panel.f_category.setText(category_text)
-                        if desc_text:
+                        if desc_text and desc_edited:
                             panel.f_description.setPlainText(desc_text)
                     finally:
                         panel._loading = prev_loading
@@ -7523,15 +7889,9 @@ in the game.</p>
         types = [self.ui.type1.currentData(), self.ui.type2.currentData()]
         update_if_needed("types", types)
 
-        # Check and update abilities
-        # FireRed: Only two abilities are editable; preserve existing third slot
-        # from source data (typically ABILITY_NONE).
-        try:
-            hidden_const = self.source_data.get_species_ability(species, 2, form)
-        except Exception:
-            hidden_const = "ABILITY_NONE"
-        if not hidden_const:
-            hidden_const = "ABILITY_NONE"
+        # Check and update abilities. Only the first two slots are editable;
+        # every further slot the source has is kept exactly as stored (and
+        # none is invented for a species that has only two).
         # Store ability CONSTANTS (e.g. "ABILITY_OVERGROW"), not numeric ids.
         # The source data holds constants; writing numeric ids created a
         # permanent shape mismatch where every click-away re-saved the species
@@ -7540,12 +7900,16 @@ in the game.</p>
             if isinstance(data, str) and data:
                 return data
             return "ABILITY_NONE"
-        abilities = [
-            _ab_const(self.ui.ability1.currentData()),
-            _ab_const(self.ui.ability2.currentData()),
-            hidden_const or "ABILITY_NONE",
-        ]
-        update_if_needed("abilities", abilities)
+        if not _untouched("abilities"):
+            stored_ab = self.source_data.get_species_info(
+                species, "abilities", form)
+            extra_ab = (list(stored_ab[2:])
+                        if isinstance(stored_ab, (list, tuple)) else [])
+            abilities = [
+                _ab_const(self.ui.ability1.currentData()),
+                _ab_const(self.ui.ability2.currentData()),
+            ] + extra_ab
+            update_if_needed("abilities", abilities)
 
         # Innate abilities — only persisted on a project whose engine supports them (so a
         # vanilla project never gains an "innates" key) AND only on the BASE form (form is
@@ -7555,6 +7919,11 @@ in the game.</p>
             innates = [_ab_const(b.currentData()) for b in self._innate_combos()]
             while len(innates) < 3:
                 innates.append("ABILITY_NONE")
+            # Slots past the three the page shows (a project with more
+            # innate slots) are kept as stored, not dropped.
+            _stored_inn = self.source_data.get_species_info(species, "innates", form)
+            if isinstance(_stored_inn, (list, tuple)):
+                innates += list(_stored_inn[len(innates):])
             # Compare canonically: a species with no innates comes back as a
             # missing/0/None value, but the UI always shows 3 ABILITY_NONE slots.
             # A raw compare (update_if_needed) would read 0 != [ABILITY_NONE x3]
@@ -7598,7 +7967,13 @@ in the game.</p>
             cur = self.source_data.get_species_info(species, "genderRatio", form)
         except Exception:
             cur = None
-        if genderless_checked:
+        gender_edited = not _untouched("_gender")
+        # Slider and Genderless tick still as loaded: keep the stored ratio
+        # exactly, including one the percent slider cannot show
+        # (PERCENT_FEMALE(12.5)) or a value it could not parse.
+        if not gender_edited:
+            gr_val = None
+        elif genderless_checked:
             gr_val = 255
         else:
             try:
@@ -7617,18 +7992,19 @@ in the game.</p>
                         gr_val = cur
             except Exception:
                 pass
-        update_if_needed("genderRatio", gr_val)
-        # Ensure underlying data dictionary also reflects the value so
-        # JSON serialization does not miss it if set_species_info wrappers
-        # behave differently. This is a defensive direct write.
-        try:
-            dd = getattr(self.source_data, 'data', None)
-            if isinstance(dd, dict) and species in dd:
-                si = dd[species].get('species_info')
-                if isinstance(si, dict):
-                    si['genderRatio'] = gr_val
-        except Exception:
-            pass
+        if gr_val is not None:
+            update_if_needed("genderRatio", gr_val)
+            # Ensure underlying data dictionary also reflects the value so
+            # JSON serialization does not miss it if set_species_info wrappers
+            # behave differently. This is a defensive direct write.
+            try:
+                dd = getattr(self.source_data, 'data', None)
+                if isinstance(dd, dict) and species in dd:
+                    si = dd[species].get('species_info')
+                    if isinstance(si, dict):
+                        si['genderRatio'] = gr_val
+            except Exception:
+                pass
         update_if_needed("itemCommon", self.ui.held_item_common.currentData())
         update_if_needed("itemRare", self.ui.held_item_rare.currentData())
         update_if_needed("eggCycles", self.ui.egg_cycles.value())
@@ -7884,7 +8260,8 @@ in the game.</p>
         if evolutions is not None and _canon_evos(evolutions) != _canon_evos(current):
             _diag("evolutions", current, evolutions)
             updated = True
-            self.source_data.set_evolutions(species, evolutions)
+            self.source_data.set_evolutions(
+                species, self._merge_evo_extras(evolutions, current))
         if self.save_species_learnset_table(species):
             _diag("learnset", "(moves changed)", species)
             updated = True
@@ -7941,6 +8318,11 @@ in the game.</p>
         except Exception:
             key = None
         if key != "GENDERLESS":
+            return
+        # Loading a species sets this tick to match the data; that is not the
+        # user toggling it, and must not write the ratio back (it used to
+        # re-quantise every viewed species' ratio through the percent slider).
+        if getattr(self, "_loading_depth", 0) > 0:
             return
         species = getattr(self, 'previous_selected_species', None)
         if not species:
@@ -9430,8 +9812,7 @@ in the game.</p>
                     spin.setValue(val)
                 for i, combo in enumerate(self._starter_ball_combos):
                     saved = starters[i].get("ball_item") if i < len(starters) else None
-                    idx2 = combo.findData(saved) if saved else 0
-                    combo.setCurrentIndex(max(idx2, 0))
+                    _select_or_add(combo, saved)
             return
 
         self._starter_shiny_spins  = []
@@ -9487,8 +9868,7 @@ in the game.</p>
             )
             saved_ball = starters[i].get("ball_item") if i < len(starters) else None
             with self._loading_guard():
-                bidx = ball_combo.findData(saved_ball) if saved_ball else 0
-                ball_combo.setCurrentIndex(max(bidx, 0))
+                _select_or_add(ball_combo, saved_ball)
             ball_combo.currentIndexChanged.connect(
                 lambda *_, idx=i: self._on_starter_edited(idx))
             ball_label = QLabel(
@@ -10654,9 +11034,38 @@ QTabBar::tab:hover:!selected {
                     pass
 
     def _flush_starter_widgets(self):
-        """Write all starter widget values into source_data RAM. Called on
-        tab-leave and on Save. Handles the five core fields plus shiny_chance
-        and ball_item from the dynamically-created widgets."""
+        """Write the starter fields the user CHANGED into source_data RAM.
+        Called on tab-leave and on Save. Handles the five core fields plus
+        shiny_chance and ball_item from the dynamically-created widgets.
+
+        A widget still showing what loading would show for the stored value
+        was not edited, and its field is left alone — so a value a widget
+        cannot show exactly (a level above the box's maximum, a species or
+        item the list lacks) survives viewing the page.
+        """
+        try:
+            starters = self.source_data.get_pokemon_starters() or []
+        except Exception:
+            starters = []
+
+        def _stored(i, key):
+            st = starters[i] if i < len(starters) else None
+            return st.get(key) if isinstance(st, dict) else None
+
+        def _combo_shown(box, stored):
+            # What the loaders select: the stored entry, else the first.
+            idx = box.findData(stored) if stored is not None else -1
+            return box.itemData(idx if idx >= 0 else 0) if box.count() else None
+
+        def _spin_shown(spin, stored):
+            if not isinstance(stored, (int, float)) or isinstance(stored, bool):
+                return None
+            return min(max(stored, spin.minimum()), spin.maximum())
+
+        def _put(i, key, value, shown):
+            if value != shown:
+                self.source_data.set_starter_data(i, key, value)
+
         _prefixes = ["starter1", "starter2", "starter3"]
         for i, pfx in enumerate(_prefixes):
             sp = getattr(self.ui, f"{pfx}_species", None)
@@ -10664,20 +11073,28 @@ QTabBar::tab:hover:!selected {
             it = getattr(self.ui, f"{pfx}_item", None)
             mv = getattr(self.ui, f"{pfx}_move", None)
             if sp:
-                self.source_data.set_starter_data(i, "species", sp.currentData())
+                _put(i, "species", sp.currentData(),
+                     _combo_shown(sp, _stored(i, "species")))
             if lv:
-                self.source_data.set_starter_data(i, "level", lv.value())
+                _put(i, "level", lv.value(),
+                     _spin_shown(lv, _stored(i, "level")))
             if it:
-                self.source_data.set_starter_data(i, "item", it.currentData())
+                _put(i, "item", it.currentData(),
+                     _combo_shown(it, _stored(i, "item")))
             if mv:
-                self.source_data.set_starter_data(i, "custom_move", mv.currentData())
+                _put(i, "custom_move", mv.currentData(),
+                     _combo_shown(mv, _stored(i, "custom_move")))
         # Dynamic widgets (shiny spinboxes and ball combos).
         shiny_spins = getattr(self, "_starter_shiny_spins", [])
         ball_combos = getattr(self, "_starter_ball_combos", [])
         for i, spin in enumerate(shiny_spins):
-            self.source_data.set_starter_data(i, "shiny_chance", spin.value())
+            stored = _stored(i, "shiny_chance")
+            shown = _spin_shown(spin, 0.0 if stored is None else stored)
+            _put(i, "shiny_chance", spin.value(),
+                 None if shown is None else round(shown, spin.decimals()))
         for i, combo in enumerate(ball_combos):
-            self.source_data.set_starter_data(i, "ball_item", combo.currentData())
+            _put(i, "ball_item", combo.currentData(),
+                 _combo_shown(combo, _stored(i, "ball_item")))
 
     def _on_item_edited(self):
         """Wired to `items_editor.item_modified`. Marks the project modified,
@@ -10843,14 +11260,15 @@ QTabBar::tab:hover:!selected {
                         except Exception:
                             pass
                         self.setWindowModified(True)
-                    # Sync category and description back to species_info
+                    # Sync an EDITED category / description back to
+                    # species_info (an unedited one is left where it is).
                     sp = updated.get("species")
                     if sp:
                         cat = updated.get("categoryName")
-                        if cat:
+                        if cat and cat != before.get("categoryName"):
                             self.source_data.set_species_info(sp, "categoryName", cat)
                         desc = updated.get("descriptionText")
-                        if desc:
+                        if desc and desc != before.get("descriptionText"):
                             self.source_data.set_species_info(sp, "description", desc)
                     break
         except Exception:
@@ -10943,6 +11361,9 @@ QTabBar::tab:hover:!selected {
             for mv, anim in move_anims.items():
                 if mv in moves:
                     moves[mv]["animation"] = anim
+            # Read from the game's animation script for DISPLAY; the save
+            # stores an animation only when the user changed it.
+            self._move_anims_at_load = dict(move_anims)
 
             self.ui.moves_widget.load_moves(moves, descriptions)
             if anim_labels:
@@ -10971,14 +11392,30 @@ QTabBar::tab:hover:!selected {
         if not moves_data:
             return
 
+        # Write back only values that differ from the project data. The
+        # editor holds a copy of EVERY move; writing them all back stamped
+        # the display-only `animation` key onto every move and re-typed
+        # untouched values whenever a single move was edited.
         int_fields = {"power", "accuracy", "pp", "priority", "secondaryEffectChance"}
+        anims_at_load = getattr(self, "_move_anims_at_load", None) or {}
+        try:
+            live_moves = self.source_data.get_pokemon_moves() or {}
+        except Exception:
+            live_moves = {}
         for const, data in moves_data.items():
+            live = live_moves.get(const)
             for key, val in data.items():
                 if key in int_fields:
                     try:
                         val = int(val)
                     except (TypeError, ValueError):
                         pass
+                if isinstance(live, dict):
+                    if key in live and str(live[key]) == str(val):
+                        continue
+                    if (key == "animation" and key not in live
+                            and anims_at_load.get(const) == val):
+                        continue
                 self.source_data.set_move_data(const, key, val)
 
         # Write descriptions back (only if we have data to write)
@@ -11052,11 +11489,11 @@ QTabBar::tab:hover:!selected {
 
         # Display names from gAbilityNames:  [ABILITY_XXX] = _("Display Name"),
         name_rx = _re.compile(
-            r'\[(ABILITY_[A-Z0-9_]+)\]\s*=\s*_\("([^"]*)"\)'
+            r'\[(ABILITY_[A-Z0-9_]+)\]\s*=\s*_\("((?:[^"\\\r\n]|\\.)*)"\)'
         )
         # Description strings:  static const u8 sXxxDescription[] = _("...");
         desc_var_rx = _re.compile(
-            r'static\s+const\s+u8\s+(s\w+Description)\[\]\s*=\s*_\("([^"]*)"\)\s*;'
+            r'static\s+const\s+u8\s+(s\w+Description)\[\]\s*=\s*_\("((?:[^"\\\r\n]|\\.)*)"\)\s*;'
         )
         # Pointer table:  [ABILITY_XXX] = sXxxDescription,
         desc_ptr_rx = _re.compile(
@@ -11109,7 +11546,7 @@ QTabBar::tab:hover:!selected {
         self.abilities_tab.clear_new_abilities()
 
         # Remove deleted abilities from the data layer
-        deleted_abs = self.abilities_tab.get_deleted_abilities()
+        deleted_abs = list(self.abilities_tab.get_deleted_abilities())
         for const in deleted_abs:
             existing = self.source_data.get_pokemon_abilities()
             if const in existing:
@@ -11132,8 +11569,8 @@ QTabBar::tab:hover:!selected {
                 pass
         if not root:
             return
-        self._write_abilities_constants(root, abilities)
-        self._write_abilities_text(root, abilities)
+        self._write_abilities_constants(root, abilities, deleted_abs)
+        self._write_abilities_text(root, abilities, deleted_abs)
 
         # Write battle/field effect code changes to C source files
         try:
@@ -11141,76 +11578,185 @@ QTabBar::tab:hover:!selected {
             if effect_msgs:
                 self.log(f"Abilities: wrote effect code — "
                          + "; ".join(effect_msgs))
+            # A refused effect change the user kept for later is not saved.
+            self._record_flush_errors(
+                "Ability effects",
+                getattr(self.abilities_tab, "kept_effect_refusals", []))
         except Exception as e:
             self.log(f"Abilities: error writing effect code — {e}")
+            self._record_flush_errors("Ability effects", [str(e)])
 
-    def _write_abilities_constants(self, root: str, abilities: dict):
-        """Write include/constants/abilities.h."""
+    def _write_abilities_constants(self, root: str, abilities: dict,
+                                   deleted=()):
+        """Patch include/constants/abilities.h in place.
+
+        Only what the editor changed is touched: an ability whose number
+        differs gets its number replaced, a new ability gets a #define line,
+        a deleted one loses its line, and a plain-number ABILITIES_COUNT is
+        raised when needed. Comments, #if blocks, alias defines and every
+        other line stay byte-identical (the file used to be regenerated
+        from the editor's list, which dropped all of them).
+        """
         path = os.path.join(root, "include", "constants", "abilities.h")
         if not os.path.isfile(path):
             return
-        sorted_abs = sorted(abilities.items(), key=lambda kv: kv[1].get("id", 0))
-        max_id = max((d.get("id", 0) for d in abilities.values()), default=0)
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                text = f.read()
+        except OSError:
+            logging.getLogger(__name__).exception("reading %s failed", path)
+            _record_ability_write_failure(self, path)
+            return
+        eol = "\r\n" if "\r\n" in text else "\n"
+        define_rx = r"(?m)^([ \t]*#define[ \t]+{}[ \t]+)(\d+)\b"
 
-        lines = [
-            "#ifndef GUARD_CONSTANTS_ABILITIES_H\n",
-            "#define GUARD_CONSTANTS_ABILITIES_H\n",
-            "\n",
-        ]
-        for const, data in sorted_abs:
-            lines.append(f"#define {const} {data.get('id', 0)}\n")
-        lines.append(f"\n#define ABILITIES_COUNT {max_id + 1}\n")
-        lines.append("\n#endif  // GUARD_CONSTANTS_ABILITIES_H\n")
+        for const in deleted or ():
+            if const in abilities:
+                continue
+            text = re.sub(r"(?m)^[ \t]*#define[ \t]+" + re.escape(const)
+                          + r"[ \t]+\d+\b[^\r\n]*\r?\n", "", text, count=1)
+
+        new_lines = []
+        for const, data in sorted(abilities.items(),
+                                  key=lambda kv: (kv[1].get("id") if isinstance(kv[1].get("id"), int) else 0)):
+            aid = data.get("id", 0)
+            if not isinstance(aid, int):
+                continue        # a number the editor does not know: leave it
+            rx = re.compile(define_rx.format(re.escape(const)))
+            m = rx.search(text)
+            if m:
+                if int(m.group(2)) != aid:
+                    text = text[:m.start(2)] + str(aid) + text[m.end(2):]
+            elif not re.search(r"(?m)^[ \t]*#define[ \t]+" + re.escape(const)
+                               + r"\b", text):
+                new_lines.append(f"#define {const} {aid}{eol}")
+
+        if new_lines:
+            # After the last numeric ABILITY_ define, else before the count.
+            last = None
+            for last in re.finditer(r"(?m)^[ \t]*#define[ \t]+ABILITY_\w+[ \t]+\d+\b[^\r\n]*\r?\n",
+                                    text):
+                pass
+            if last is not None:
+                at = last.end()
+            else:
+                cm = re.search(r"(?m)^[ \t]*#define[ \t]+ABILITIES_COUNT\b", text)
+                at = cm.start() if cm else len(text)
+            text = text[:at] + "".join(new_lines) + text[at:]
+
+        ids = [d.get("id") for d in abilities.values()
+               if isinstance(d.get("id"), int)]
+        cm = re.search(r"(?m)^([ \t]*#define[ \t]+ABILITIES_COUNT[ \t]+)(\d+)\b", text)
+        if cm and ids and int(cm.group(2)) < max(ids) + 1:
+            text = text[:cm.start(2)] + str(max(ids) + 1) + text[cm.end(2):]
 
         try:
-            write_text_if_changed(path, "".join(lines))
-        except OSError as e:
-            print(f"[Abilities] Failed to write {path}: {e}")
+            write_text_if_changed(path, text)
+        except OSError:
+            logging.getLogger(__name__).exception("writing %s failed", path)
+            _record_ability_write_failure(self, path)
 
-    def _write_abilities_text(self, root: str, abilities: dict):
-        """Write src/data/text/abilities.h (names + descriptions)."""
+    def _write_abilities_text(self, root: str, abilities: dict, deleted=()):
+        """Patch src/data/text/abilities.h (names + descriptions) in place.
+
+        A name or description is rewritten only where it differs from what
+        the file holds, and only the text inside its `_("...")` changes. An
+        entry the editor cannot read (several joined strings, a macro) is
+        never matched and so never touched. New abilities get their three
+        lines; deleted ones lose them. Everything else stays byte-identical.
+        """
         path = os.path.join(root, "src", "data", "text", "abilities.h")
         if not os.path.isfile(path):
             return
-        sorted_abs = sorted(abilities.items(), key=lambda kv: kv[1].get("id", 0))
+        try:
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                text = f.read()
+        except OSError:
+            logging.getLogger(__name__).exception("reading %s failed", path)
+            _record_ability_write_failure(self, path)
+            return
+        eol = "\r\n" if "\r\n" in text else "\n"
+        lit = r'_\("((?:[^"\\\r\n]|\\.)*)"\)'
 
-        lines = []
+        def _table(name):
+            """(start, end) of the `{ ... };` body of the named table."""
+            m = re.search(re.escape(name) + r"\b[^=;]*=\s*\{", text)
+            if not m:
+                return None
+            end = text.find("};", m.end())
+            return (m.end(), end) if end != -1 else None
 
-        # Description strings
-        for const, data in sorted_abs:
-            # Generate a variable name from the constant: ABILITY_SPEED_BOOST → sSpeedBoostDescription
+        def _var_for(const):
             suffix = const.replace("ABILITY_", "")
-            parts = suffix.split("_")
-            var_name = "s" + "".join(p.capitalize() for p in parts) + "Description"
-            desc = data.get("description", "No description.")
-            lines.append(f'static const u8 {var_name}[] = _("{desc}");\n')
+            return "s" + "".join(p.capitalize() for p in suffix.split("_")) + "Description"
 
-        lines.append("\n")
+        # Deleted abilities: their pointer and name lines, and a description
+        # variable no other ability points at.
+        for const in deleted or ():
+            if const in abilities:
+                continue
+            row = r"(?m)^[ \t]*\[" + re.escape(const) + r"\][ \t]*=[^\r\n]*\r?\n"
+            pm = re.search(r"(?m)^[ \t]*\[" + re.escape(const)
+                           + r"\][ \t]*=[ \t]*(s\w+)[ \t]*,", text)
+            text = re.sub(row, "", text)
+            if pm and not re.search(r"=\s*" + re.escape(pm.group(1)) + r"\s*,", text):
+                text = re.sub(r"(?m)^[ \t]*static[ \t]+const[ \t]+u8[ \t]+"
+                              + re.escape(pm.group(1)) + r"\[\][^\r\n]*\r?\n",
+                              "", text, count=1)
 
-        # Description pointer table
-        lines.append("const u8 *const gAbilityDescriptionPointers[ABILITIES_COUNT] =\n")
-        lines.append("{\n")
-        for const, data in sorted_abs:
-            suffix = const.replace("ABILITY_", "")
-            parts = suffix.split("_")
-            var_name = "s" + "".join(p.capitalize() for p in parts) + "Description"
-            lines.append(f"    [{const}] = {var_name},\n")
-        lines.append("};\n")
-
-        lines.append("\n")
-
-        # Name table
-        lines.append("const u8 gAbilityNames[ABILITIES_COUNT][ABILITY_NAME_LENGTH + 1] =\n")
-        lines.append("{\n")
-        for const, data in sorted_abs:
+        new_desc, new_ptr, new_name = [], [], []
+        for const, data in sorted(abilities.items(),
+                                  key=lambda kv: (kv[1].get("id") if isinstance(kv[1].get("id"), int) else 0)):
             display = data.get("display_name", data.get("name", "-------"))
-            lines.append(f'    [{const}] = _("{display}"),\n')
-        lines.append("};\n")
+            desc = data.get("description")
+
+            # Name
+            names = _table("gAbilityNames")
+            if names:
+                m = re.compile(r"\[" + re.escape(const) + r"\]\s*=\s*" + lit).search(
+                    text, names[0], names[1])
+                if m and m.group(1) != display:
+                    text = text[:m.start(1)] + display + text[m.end(1):]
+                elif not m and not re.search(r"\[" + re.escape(const) + r"\]",
+                                             text[names[0]:names[1]]):
+                    new_name.append(f'    [{const}] = _("{display}"),{eol}')
+
+            # Description: the variable the pointer table names for it.
+            span = _table("gAbilityDescriptionPointers")
+            pm = None
+            if span:
+                pm = re.compile(r"\[" + re.escape(const) + r"\]\s*=\s*(s\w+)\s*,").search(
+                    text, span[0], span[1])
+            if pm:
+                vm = re.search(r"static\s+const\s+u8\s+" + re.escape(pm.group(1))
+                               + r"\[\]\s*=\s*" + lit + r"\s*;", text)
+                if vm and desc is not None and vm.group(1) != desc:
+                    text = text[:vm.start(1)] + desc + text[vm.end(1):]
+            elif span and not re.search(r"\[" + re.escape(const) + r"\]",
+                                        text[span[0]:span[1]]):
+                var = _var_for(const)
+                new_desc.append(
+                    f'static const u8 {var}[] = _("{desc or "No description."}");{eol}')
+                new_ptr.append(f"    [{const}] = {var},{eol}")
+
+        if new_desc:
+            last = None
+            for last in re.finditer(r"(?m)^[ \t]*static[ \t]+const[ \t]+u8[ \t]+s\w+Description\[\][^\r\n]*\r?\n", text):
+                pass
+            at = last.end() if last is not None else 0
+            text = text[:at] + "".join(new_desc) + text[at:]
+        for table, rows in (("gAbilityDescriptionPointers", new_ptr),
+                            ("gAbilityNames", new_name)):
+            span = _table(table) if rows else None
+            if span:
+                at = text.rfind("\n", span[0], span[1]) + 1 or span[1]
+                text = text[:at] + "".join(rows) + text[at:]
 
         try:
-            write_text_if_changed(path, "".join(lines))
-        except OSError as e:
-            print(f"[Abilities] Failed to write {path}: {e}")
+            write_text_if_changed(path, text)
+        except OSError:
+            logging.getLogger(__name__).exception("writing %s failed", path)
+            _record_ability_write_failure(self, path)
 
     def _refresh_ability_combos(self):
         """Repopulate ability dropdowns on the Pokemon tab after abilities change."""
@@ -11844,12 +12390,18 @@ QTabBar::tab:hover:!selected {
         if changed:
             self.setWindowModified(True)
 
-    def _repair_invalid_tutor_moves(self) -> None:
-        """One-time on project load: drop any per-species tutor assignment whose move
-        isn't in the engine's sTutorMoves[] table. Such entries come from the old
-        free-form Tutor editor and break the build (no TUTOR_MOVE_* constant). Cleans
-        the in-memory data and marks the project modified so the user can Save to
-        persist the repair; shows a one-time notice of what was removed."""
+    def _warn_unlisted_tutor_moves(self) -> None:
+        """On project load: list per-species tutor assignments whose move is not
+        in the project's sTutorMoves[] table (e.g. left by an older free-form
+        Tutor editor, or a table edited by hand).
+
+        Nothing is changed. The assignments stay in the project data and are
+        saved back as they are; the learnset header writers already leave them
+        out of tutor_learnsets.h (a move with no TUTOR_MOVE_* constant would
+        not build), so they are kept but not compiled. The notice is
+        non-blocking and appears once per project open. When the tutor table
+        cannot be read at all, nothing is reported -- an unreadable table is
+        not evidence that every move is invalid."""
         if not getattr(self, "source_data", None):
             return
         try:
@@ -11858,52 +12410,55 @@ QTabBar::tab:hover:!selected {
             return
         valid = set(getattr(self, "learnset_tutor_moves", []) or [])
         if not valid:
-            return  # no tutor table found in this project → nothing to validate against
+            return  # no readable tutor table in this project -> nothing to check against
         pm = getattr(self.source_data, "data", {}).get("pokemon_moves")
         species_map = getattr(pm, "data", {}).get("species_moves") if pm is not None else None
         if not isinstance(species_map, dict):
             return
-        removed = []  # (species_const, move_const)
-        for sp, entries in list(species_map.items()):
+        unlisted = []  # (species_const, move_const)
+        for sp, entries in species_map.items():
             if not isinstance(entries, list):
                 continue
-            kept = []
             for e in entries:
-                if (str(e.get("method") or "").upper() == "TUTOR"
+                if (isinstance(e, dict)
+                        and str(e.get("method") or "").upper() == "TUTOR"
                         and str(e.get("move") or "") not in valid):
-                    removed.append((sp, str(e.get("move") or "")))
-                else:
-                    kept.append(e)
-            if len(kept) != len(entries):
-                species_map[sp] = kept
-        if not removed:
+                    unlisted.append((sp, str(e.get("move") or "")))
+        if not unlisted:
             return
-        try:
-            self.source_data.pending_changes = True
-        except Exception:
-            pass
-        self.setWindowModified(True)
+        logging.getLogger(__name__).warning(
+            "%d tutor assignment(s) not in the project's tutor table (kept, not "
+            "compiled): %s", len(unlisted),
+            ", ".join(f"{sp}:{mv}" for sp, mv in unlisted))
         lines = [
-            f"• {self._move_display_name(mv)}  "
+            f"\u2022 {self._move_display_name(mv)}  "
             f"({sp[len('SPECIES_'):] if sp.startswith('SPECIES_') else sp})"
-            for sp, mv in removed[:30]
+            for sp, mv in unlisted[:30]
         ]
-        extra = len(removed) - 30
+        extra = len(unlisted) - 30
         if extra > 0:
-            lines.append(f"…and {extra} more.")
+            lines.append(f"\u2026and {extra} more.")
         text = (
-            f"Found and removed {len(removed)} invalid move-tutor assignment(s) in "
-            f"this project.\n\nThese moves aren't in the engine's tutor table, so the "
-            f"game could not build with them. They've been cleared automatically:\n\n"
+            f"{len(unlisted)} move-tutor assignment(s) in this project use a move "
+            f"that is not in the project's tutor table (sTutorMoves):\n\n"
             + "\n".join(lines)
-            + "\n\nSave the project to write the repair to disk."
+            + "\n\nThey have been KEPT in your data and nothing was changed. They are "
+            "left out when the tutor learnsets are written, because the game cannot "
+            "build a tutor move that has no entry in the tutor table. To use one, add "
+            "the move to the tutor table; to drop one, remove it from the species."
         )
 
         def _show():
             try:
-                QMessageBox.information(self, "Move Tutors repaired", text)
+                box = QMessageBox(QMessageBox.Icon.Warning,
+                                  "Move tutors not in the tutor table", text,
+                                  QMessageBox.StandardButton.Ok, self)
+                box.setWindowModality(Qt.WindowModality.NonModal)
+                box.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+                self._unlisted_tutor_notice = box
+                box.show()
             except Exception:
-                pass
+                logging.getLogger(__name__).exception("tutor notice failed")
         try:
             QTimer.singleShot(0, _show)
         except Exception:
@@ -12435,7 +12990,9 @@ QTabBar::tab:hover:!selected {
                 except Exception:
                     pass
                 spin = QSpinBox()
-                spin.setRange(0, 100)
+                # Widen for a stored level above 100 (a raised level cap)
+                # so the box can SHOW it instead of clamping it to 100.
+                spin.setRange(0, max(100, level_val))
                 spin.setValue(level_val)
                 spin.valueChanged.connect(lambda *_: self.setWindowModified(True))
                 self._learnset_set_cell_widget(table, row, 0, spin)
@@ -12529,6 +13086,72 @@ QTabBar::tab:hover:!selected {
                 self._learnset_set_cell_widget(egg_table, row, 0, combo)
                 self._guard_wheel(combo)
 
+        # What the four tabs show right now, read the way the save reads
+        # them. A tab still showing this was not edited, so its stored
+        # entries are kept exactly (extra keys, order, values the tabs
+        # cannot show — tutor moves missing from the tutor table included).
+        try:
+            self._learnset_snapshot = (species, self._read_learnset_tabs())
+        except Exception:
+            self._learnset_snapshot = None
+
+    # Which stored methods each learnset tab shows.
+    _LEARNSET_TAB_METHODS = {
+        "LEVEL": frozenset({"LEVEL"}),
+        "TMHM": frozenset({"TM", "HM"}),
+        "TUTOR": frozenset({"TUTOR"}),
+        "EGG": frozenset({"EGG"}),
+    }
+
+    def _read_learnset_tabs(self) -> dict:
+        """Read the four learnset tabs into {tab: [entry, ...]}."""
+        tabs = {k: [] for k in self._LEARNSET_TAB_METHODS}
+
+        # Level-up moves (sorted by level)
+        table = self._level_up_table
+        level_rows = []
+        for row in range(table.rowCount()):
+            spin = table.cellWidget(row, 0)
+            combo = table.cellWidget(row, 1)
+            level = spin.value() if isinstance(spin, QSpinBox) else 0
+            move = (combo.currentData() or combo.currentText()).strip() if isinstance(combo, QComboBox) else ""
+            if move and move != "MOVE_NONE":
+                level_rows.append({"move": move, "method": "LEVEL", "value": level})
+        level_rows.sort(key=lambda e: e["value"])
+        tabs["LEVEL"] = level_rows
+
+        # TM/HM moves — checked rows only; derive method from code prefix
+        tm_table = self._tmhm_table
+        for row in range(tm_table.rowCount()):
+            check_item = tm_table.item(row, 0)
+            if check_item and check_item.checkState() == Qt.CheckState.Checked:
+                code = str(check_item.data(Qt.ItemDataRole.UserRole) or "")
+                move_item = tm_table.item(row, 2)
+                move = (move_item.data(Qt.ItemDataRole.UserRole) or move_item.text()).strip() if move_item else ""
+                if code and move:
+                    method = "HM" if code.upper().startswith("HM") else "TM"
+                    tabs["TMHM"].append({"move": move, "method": method, "value": code})
+
+        # Tutor moves — checked rows only (fixed engine tutor set; can never save a
+        # move the engine has no TUTOR_MOVE_* constant for).
+        tutor_table = self._tutor_table
+        valid_tutor = set(getattr(self, "learnset_tutor_moves", []) or [])
+        for row in range(tutor_table.rowCount()):
+            check_item = tutor_table.item(row, 0)
+            if check_item and check_item.checkState() == Qt.CheckState.Checked:
+                move = str(check_item.data(Qt.ItemDataRole.UserRole) or "").strip()
+                if move and (not valid_tutor or move in valid_tutor):
+                    tabs["TUTOR"].append({"move": move, "method": "TUTOR", "value": ""})
+
+        # Egg moves
+        egg_table = self._egg_table
+        for row in range(egg_table.rowCount()):
+            combo = egg_table.cellWidget(row, 0)
+            move = (combo.currentData() or combo.currentText()).strip() if isinstance(combo, QComboBox) else ""
+            if move and move != "MOVE_NONE":
+                tabs["EGG"].append({"move": move, "method": "EGG", "value": ""})
+        return tabs
+
     def load_moves_table(self):
         """Compat wrapper for legacy call sites/tests."""
 
@@ -12545,56 +13168,56 @@ QTabBar::tab:hover:!selected {
         if not species:
             return False
 
-        moves: list = []
-
-        # Level-up moves (sorted by level)
-        table = self._level_up_table
-        level_rows = []
-        for row in range(table.rowCount()):
-            spin = table.cellWidget(row, 0)
-            combo = table.cellWidget(row, 1)
-            level = spin.value() if isinstance(spin, QSpinBox) else 0
-            move = (combo.currentData() or combo.currentText()).strip() if isinstance(combo, QComboBox) else ""
-            if move and move != "MOVE_NONE":
-                level_rows.append({"move": move, "method": "LEVEL", "value": level})
-        level_rows.sort(key=lambda e: e["value"])
-        moves.extend(level_rows)
-
-        # TM/HM moves — checked rows only; derive method from code prefix
-        tm_table = self._tmhm_table
-        for row in range(tm_table.rowCount()):
-            check_item = tm_table.item(row, 0)
-            if check_item and check_item.checkState() == Qt.CheckState.Checked:
-                code = str(check_item.data(Qt.ItemDataRole.UserRole) or "")
-                move_item = tm_table.item(row, 2)
-                move = (move_item.data(Qt.ItemDataRole.UserRole) or move_item.text()).strip() if move_item else ""
-                if code and move:
-                    method = "HM" if code.upper().startswith("HM") else "TM"
-                    moves.append({"move": move, "method": method, "value": code})
-
-        # Tutor moves — checked rows only (fixed engine tutor set; can never save a
-        # move the engine has no TUTOR_MOVE_* constant for).
-        tutor_table = self._tutor_table
-        valid_tutor = set(getattr(self, "learnset_tutor_moves", []) or [])
-        for row in range(tutor_table.rowCount()):
-            check_item = tutor_table.item(row, 0)
-            if check_item and check_item.checkState() == Qt.CheckState.Checked:
-                move = str(check_item.data(Qt.ItemDataRole.UserRole) or "").strip()
-                if move and (not valid_tutor or move in valid_tutor):
-                    moves.append({"move": move, "method": "TUTOR", "value": ""})
-
-        # Egg moves
-        egg_table = self._egg_table
-        for row in range(egg_table.rowCount()):
-            combo = egg_table.cellWidget(row, 0)
-            move = (combo.currentData() or combo.currentText()).strip() if isinstance(combo, QComboBox) else ""
-            if move and move != "MOVE_NONE":
-                moves.append({"move": move, "method": "EGG", "value": ""})
-
         try:
             current = self.source_data.get_species_moves(species) or []
         except Exception:
             current = []
+        current = [e for e in current if isinstance(e, dict)]
+
+        def _m(e):
+            return str(e.get("method") or "").upper()
+
+        def _canon_tab(lst):
+            return sorted((_m(e), str(e.get("move", "")), str(e.get("value", "")))
+                          for e in lst)
+
+        read = self._read_learnset_tabs()
+        snap = getattr(self, "_learnset_snapshot", None)
+        shown = snap[1] if snap and snap[0] == species else None
+
+        moves: list = []
+        for tab, methods in self._LEARNSET_TAB_METHODS.items():
+            stored_tab = [e for e in current if _m(e) in methods]
+            if shown is not None and _canon_tab(shown.get(tab, [])) == _canon_tab(read[tab]):
+                # Tab not edited: keep the stored entries exactly.
+                moves.extend(stored_tab)
+                continue
+            # Tab edited: take its rows, carrying over every key the tab does
+            # not show from the stored entry it came from.
+            unused = list(stored_tab)
+            for row in read[tab]:
+                key3 = (_m(row), row["move"], str(row["value"]))
+                orig = (next((e for e in unused if (_m(e), str(e.get("move", "")),
+                                                    str(e.get("value", ""))) == key3), None)
+                        or next((e for e in unused if (_m(e), str(e.get("move", "")))
+                                 == key3[:2]), None))
+                if orig is not None:
+                    unused.remove(orig)
+                    merged = dict(orig)
+                    merged.update(row)
+                    row = merged
+                moves.append(row)
+            if tab == "TUTOR":
+                # A stored tutor move the tab has no row for (not in the
+                # project's tutor table) could not be shown, so it was not
+                # unticked by anyone: keep it.
+                listed = set(getattr(self, "learnset_tutor_moves", []) or [])
+                moves.extend(e for e in unused
+                             if str(e.get("move", "")) not in listed)
+        # Entries of any method no tab shows are kept as they are.
+        known = set().union(*self._LEARNSET_TAB_METHODS.values())
+        moves.extend(e for e in current if _m(e) not in known)
+
         # Compare CANONICALLY (order-insensitive): a mon's TM/tutor/egg moves are
         # SETS, and the Tutor tab now lists them in the engine's sTutorMoves order
         # rather than the stored order — an exact list compare would flag every
@@ -12991,13 +13614,17 @@ QTabBar::tab:hover:!selected {
         try:
             root = self.project_info.get("dir", "") if self.project_info else ""
             edits = self.trainer_class_editor.flush()
-            write_trainer_class_names(root, edits.get("names", {}))
-            write_money_table(root, edits.get("money", {}))
-            write_facility_pic_mapping(
-                root,
-                edits.get("pics", {}),
-                self.trainer_class_editor.get_class_to_fac(),
-            )
+            # Each writer returns the classes it could NOT write; those
+            # edits stay pending instead of being marked saved.
+            keep = {
+                "names": write_trainer_class_names(root, edits.get("names", {})),
+                "money": write_money_table(root, edits.get("money", {})),
+                "pics": write_facility_pic_mapping(
+                    root,
+                    edits.get("pics", {}),
+                    self.trainer_class_editor.get_class_to_fac(),
+                ),
+            }
             # Class-role flag edits — install/refresh the data-driven
             # trainer-class flags system and write the full class→flagset
             # table.  This drives battle BGM, victory music, arena terrain,
@@ -13025,12 +13652,27 @@ QTabBar::tab:hover:!selected {
                     logging.getLogger(__name__).warning(
                         "_save_trainer_classes roles: %s", "; ".join(errs_f)
                     )
+                    if role_edits:
+                        keep["roles"] = list(self.trainer_class_editor._dirty_roles)
             except Exception as exc:
                 import logging
                 logging.getLogger(__name__).warning(
                     "_save_trainer_classes roles: %s", exc
                 )
-            self.trainer_class_editor.clear_dirty()
+                if role_edits:
+                    keep["roles"] = list(self.trainer_class_editor._dirty_roles)
+            self.trainer_class_editor.clear_dirty(keep)
+            unsaved = sorted({c for v in keep.values() for c in v})
+            if unsaved:
+                QMessageBox.warning(
+                    self, "Trainer Classes Not Fully Saved",
+                    "These trainer classes' changes could not be written to "
+                    "the project files and are still unsaved:\n\n"
+                    + "\n".join(unsaved[:20])
+                    + ("\n..." if len(unsaved) > 20 else "")
+                    + "\n\nA class name cannot contain a double quote; a "
+                    "class missing from the name, money or picture table "
+                    "must be added there first.")
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning("_save_trainer_classes: %s", exc)
@@ -13056,11 +13698,17 @@ QTabBar::tab:hover:!selected {
                 parties_path = os.path.join(root, "src", "data", "trainer_parties.h")
                 if os.path.isfile(parties_path):
                     try:
-                        with open(parties_path, encoding="utf-8", errors="replace") as f:
+                        # Strict UTF-8 and newline="" so a byte the decoder
+                        # does not understand is never rewritten as U+FFFD
+                        # and a CRLF file stays CRLF (a decode error is
+                        # caught below and nothing is written).
+                        with open(parties_path, encoding="utf-8", newline="") as f:
                             text = f.read()
+                        nl = "\r\n" if "\r\n" in text else "\n"
+                        text = text.replace("\r\n", "\n")
                         for symbol, new_code in pending.items():
                             text = _replace_party_declaration(text, symbol, new_code)
-                        write_text_if_changed(parties_path, text)
+                        write_text_if_changed(parties_path, text, newline=nl)
                         self.trainers_editor.clear_pending_party_writes()
                     except Exception as exc:
                         import logging
@@ -13106,26 +13754,16 @@ QTabBar::tab:hover:!selected {
         try:
             if self.trainer_back_sprite_tab.has_unsaved_changes():
                 _bok, _berrs = self.trainer_back_sprite_tab.flush_to_disk()
-                if _berrs:
-                    import logging
-                    logging.getLogger(__name__).warning(
-                        "_save_trainer_back_sprites errors: %s", _berrs)
+                self._record_flush_errors("Trainer back sprites", _berrs)
         except Exception as _bexc:
-            import logging
-            logging.getLogger(__name__).warning(
-                "_save_trainer_back_sprites: %s", _bexc)
+            self._record_flush_errors("Trainer back sprites", [str(_bexc)])
         if not self.trainer_graphics_tab.has_unsaved_changes():
             return
         try:
             ok, errs = self.trainer_graphics_tab.flush_to_disk()
-            if errs:
-                import logging
-                logging.getLogger(__name__).warning(
-                    "_save_trainer_graphics errors: %s", errs
-                )
+            self._record_flush_errors("Trainer graphics", errs)
         except Exception as exc:
-            import logging
-            logging.getLogger(__name__).warning("_save_trainer_graphics: %s", exc)
+            self._record_flush_errors("Trainer graphics", [str(exc)])
 
     def _save_overworld_graphics(self):
         """Flush OverworldGraphicsTab palette edits to .pal files on disk."""
@@ -13135,14 +13773,9 @@ QTabBar::tab:hover:!selected {
             return
         try:
             ok, errs = self.overworld_graphics_tab.flush_to_disk()
-            if errs:
-                import logging
-                logging.getLogger(__name__).warning(
-                    "_save_overworld_graphics errors: %s", errs
-                )
+            self._record_flush_errors("Overworld graphics", errs)
         except Exception as exc:
-            import logging
-            logging.getLogger(__name__).warning("_save_overworld_graphics: %s", exc)
+            self._record_flush_errors("Overworld graphics", [str(exc)])
 
     def _save_battle_anims(self):
         """Flush BattleAnimTab palette edits to .pal/.gbapal on disk."""
@@ -13152,14 +13785,24 @@ QTabBar::tab:hover:!selected {
             return
         try:
             saved, errs = self.battle_anim_tab.flush_to_disk()
-            if errs:
-                import logging
-                logging.getLogger(__name__).warning(
-                    "_save_battle_anims errors: %s", errs
-                )
+            self._record_flush_errors("Battle animations", errs)
         except Exception as exc:
-            import logging
-            logging.getLogger(__name__).warning("_save_battle_anims: %s", exc)
+            self._record_flush_errors("Battle animations", [str(exc)])
+
+    def _record_flush_errors(self, section, errs):
+        """Put a graphics / effect flush's errors and refusals (e.g. a palette
+        bake refused on a non-indexed PNG) on ``_write_failures``, so Save All
+        and the save-before-destructive check do not report a complete save.
+        They used to go only to the log file."""
+        errs = [str(e) for e in (errs or []) if e]
+        if not errs:
+            return
+        import logging
+        logging.getLogger(__name__).warning("%s: %s", section, errs)
+        failures = getattr(self, "_write_failures", None)
+        if failures is None:
+            failures = self._write_failures = []
+        failures.extend(f"{section}: {e}" for e in errs)
 
     def _on_trainer_rename_from_panel(self, old_const: str):
         """Rename a trainer: their in-game name, their constant, or both.
@@ -13864,6 +14507,13 @@ QTabBar::tab:hover:!selected {
 
         msg = "\n".join(f"{p[0]}:{p[1]}  {p[2]!r} → {p[3]!r}" for p in preview[:10])
         more = f"\n…and {len(preview) - 10} more" if len(preview) > 10 else ""
+        try:
+            kept = self.source_data.refactor_service.preview_kept_text(
+                old, new, display)
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "rename: kept-text preview failed")
+            kept = []
         proceed = maybe_exec(
             key="rename_apply_confirm",
             parent=self,
@@ -13871,7 +14521,7 @@ QTabBar::tab:hover:!selected {
             text=(
                 f"Found {len(preview)} changes in name/Pokédex/cache files.\n"
                 f"Token sweeps across src/ and include/ will also apply on Save.\n\n"
-                + msg + more
+                + msg + more + _kept_text_note(kept)
             ),
             icon=QMessageBox.Icon.Question,
             buttons=QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
@@ -14107,6 +14757,11 @@ QTabBar::tab:hover:!selected {
         # NOT call save_species_data again — by then processEvents will have
         # clobbered the widgets back to stale/fallback values.
         self._species_already_captured = True
+
+        # Form-change rules (Forms sub-tab) are written by their own path. Save
+        # must include them: they used to survive only a click on the tab's own
+        # Save button. A refusal lands on `_write_failures` (reset above).
+        self._flush_form_rules_for_save()
 
         # Open the progress dialog — this is the only visible thing during save.
         # The central widget's updates are suppressed so tree/list repopulation
@@ -14615,9 +15270,17 @@ QTabBar::tab:hover:!selected {
     # writes it back.  Same approach the evolution writer uses.
 
     def _write_species_info_header(self) -> int:
-        """Patch species_info.h with current in-memory species data.
+        """Patch species_info.h with the species fields the user CHANGED.
 
-        Returns the number of species blocks updated, or -1 on error.
+        Only fields whose in-memory value differs from the load/last-save
+        baseline are written, and only the value itself is replaced — the
+        rest of the line (comments, other fields), every untouched field,
+        every untouched species and the file's line endings stay
+        byte-identical. Rewriting every species from the editor's reading of
+        it changed values the editor cannot represent exactly (2026-12-04:
+        every PERCENT_FEMALE(25/50/75) became a different number, a third
+        ability slot was dropped). Returns the number of species blocks
+        updated, or -1 on error.
         """
         # Skip the unconditional write entirely if no edit happened in
         # species_data since the project loaded. Prevents phantom git
@@ -14637,9 +15300,10 @@ QTabBar::tab:hover:!selected {
         except Exception:
             return -1
 
-        # Read
+        # Read — newline="" keeps each line's own ending, so the write below
+        # reproduces CRLF files byte for byte.
         try:
-            with open(path, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8", newline="") as f:
                 lines = f.readlines()
         except Exception:
             return -1
@@ -14648,52 +15312,114 @@ QTabBar::tab:hover:!selected {
             return -1
 
         def _gender_ratio_str(val):
-            """Convert integer gender ratio back to C macro."""
+            """Integer gender ratio as the C the game compiles to that value."""
             if val == 255:
                 return "MON_GENDERLESS"
             if val == 0:
                 return "MON_MALE"
             if val == 254:
                 return "MON_FEMALE"
-            # Convert back to PERCENT_FEMALE(x) — reverse of
-            # int(round(x * 255 / 100))
-            pct = round(val * 100 / 255, 1)
-            # Use integer if it's a whole number
-            if pct == int(pct):
-                pct = int(pct)
-            return f"PERCENT_FEMALE({pct})"
+            # The shortest PERCENT_FEMALE(p) that the extractor reads back as
+            # exactly `val` (it stores round(p * 255 / 100)), so an edited
+            # ratio survives the next reload unchanged.
+            for places in (0, 1, 2, 3):
+                lo = val * 100 / 255
+                for cand in (round(lo, places), round(lo + 10 ** -places, places)):
+                    if int(round(cand * 255 / 100)) == val:
+                        txt = (f"{cand:.{places}f}" if places
+                               else str(int(cand)))
+                        return f"PERCENT_FEMALE({txt})"
+            return str(val)
 
-        def _set_field(block, field, value_str):
-            """Replace .field = ... in a block, or insert before closing }."""
-            pat = f".{field} ="
+        refused = []
+
+        def _set_field(block, field, value_str, sp_const):
+            """Replace the VALUE of .field in a block, or insert the field."""
+            pat = re.compile(r"\." + re.escape(field) + r"\s*=\s*")
             for i, ln in enumerate(block):
-                if pat in ln:
-                    indent = ln.split(pat)[0]
-                    block[i] = f"{indent}{pat} {value_str},\n"
+                m = pat.search(ln)
+                if not m:
+                    continue
+                end = _c_value_end(ln, m.end())
+                if end is None:
+                    refused.append(f"{sp_const}.{field}")
                     return block
+                block[i] = ln[:m.end()] + value_str + ln[end:]
+                return block
             # Not found — insert before closing brace
             for j in range(len(block) - 1, -1, -1):
                 if block[j].strip().startswith('}'):
                     indent = "        "
+                    eol = "\r\n" if block[j].endswith("\r\n") else "\n"
                     for t in range(j - 1, max(j - 10, -1), -1):
                         stripped = block[t].lstrip()
                         if stripped and stripped[0] == '.':
                             indent = block[t][: block[t].find('.')]
                             break
-                    block.insert(j, f"{indent}.{field} = {value_str},\n")
+                    block.insert(j, f"{indent}.{field} = {value_str},{eol}")
                     break
             return block
+
+        def _set_list_field(block, field, items, sp_const):
+            """Brace-list field: replace the first len(items) entries and keep
+            any further entries the editor does not show (a third ability)."""
+            pat = re.compile(r"\." + re.escape(field) + r"\s*=\s*")
+            for ln in block:
+                m = pat.search(ln)
+                if not m:
+                    continue
+                end = _c_value_end(ln, m.end())
+                old = ln[m.end():end] if end is not None else ""
+                if old.startswith("{") and old.endswith("}"):
+                    inner = old[1:-1]
+                    olds = [x.strip() for x in inner.split(",")]
+                    if olds and olds[-1] == "":
+                        olds.pop()
+                    merged = list(items) + olds[len(items):]
+                    pad = " " if inner.startswith(" ") else ""
+                    return _set_field(
+                        block, field,
+                        "{" + pad + ", ".join(merged) + pad + "}", sp_const)
+                break
+            return _set_field(block, field, "{ " + ", ".join(items) + " }",
+                              sp_const)
 
         # Flatten base species + their alternate forms into one
         # const→species_info map. A form's stats live nested under
         # data[base]["forms"][form_const], but its block in species_info.h is a
         # top-level [SPECIES_X_FORM] = entry — so without this, form stat edits
         # would never be written back.
-        info_by_const = {}
-        for _base, _rec in sp_data.data.items():
-            info_by_const[_base] = _rec.get("species_info", {})
-            for _fc, _frec in (_rec.get("forms", {}) or {}).items():
-                info_by_const[_fc] = _frec.get("species_info", {})
+        def _flatten(data):
+            out = {}
+            for _base, _rec in (data or {}).items():
+                if not isinstance(_rec, dict):
+                    continue
+                out[_base] = _rec.get("species_info", {}) or {}
+                for _fc, _frec in (_rec.get("forms", {}) or {}).items():
+                    out[_fc] = (_frec or {}).get("species_info", {}) or {}
+            return out
+
+        info_by_const = _flatten(sp_data.data)
+        baseline = _plugin_baseline(self.source_data, "species_data")
+        base_by_const = _flatten(baseline) if isinstance(baseline, dict) else None
+
+        def _changed(const, key):
+            """True when the user changed this field since load / last save.
+            A species with no baseline (or no snapshot at all) counts as
+            changed, so its data is still written."""
+            if base_by_const is None or const not in base_by_const:
+                return True
+            return (_json_norm(info_by_const[const].get(key))
+                    != _json_norm(base_by_const[const].get(key)))
+
+        _WRITTEN_FIELDS = (
+            "baseHP", "baseAttack", "baseDefense", "baseSpeed", "baseSpAttack",
+            "baseSpDefense", "catchRate", "expYield", "evYield_HP",
+            "evYield_Attack", "evYield_Defense", "evYield_Speed",
+            "evYield_SpAttack", "evYield_SpDefense", "eggCycles", "friendship",
+            "safariZoneFleeRate", "genderRatio", "growthRate", "bodyColor",
+            "itemCommon", "itemRare", "noFlip", "types", "eggGroups",
+            "abilities")
 
         # Walk through lines, find [SPECIES_XXX] = blocks, patch them
         out = []
@@ -14714,6 +15440,20 @@ QTabBar::tab:hover:!selected {
                     i += 1
                     continue
 
+                # An entry whose value is a macro or other expression on the
+                # same line — `[SPECIES_X] = SOME_SPECIES_INFO,` — has no block
+                # of its own. Collecting one would swallow the NEXT species'
+                # block and patch it with this species' data.
+                after = ln.split('] =', 1)[1].strip()
+                if after and not after.startswith('{'):
+                    if (species_const in info_by_const
+                            and any(_changed(species_const, k)
+                                    for k in _WRITTEN_FIELDS)):
+                        refused.append(f"{species_const} (its entry is the "
+                                       f"macro {after.rstrip(',').strip()})")
+                    i += 1
+                    continue
+
                 # Accumulate the block until closing },
                 block = []
                 j = i + 1
@@ -14730,6 +15470,9 @@ QTabBar::tab:hover:!selected {
                     info = info_by_const[species_const]
                     before = list(block)
 
+                    def _want(key):
+                        return _changed(species_const, key)
+
                     # Integer fields (may be stored as int or str)
                     for key in ("baseHP", "baseAttack", "baseDefense",
                                 "baseSpeed", "baseSpAttack", "baseSpDefense",
@@ -14738,49 +15481,56 @@ QTabBar::tab:hover:!selected {
                                 "evYield_Speed", "evYield_SpAttack", "evYield_SpDefense",
                                 "eggCycles", "friendship",
                                 "safariZoneFleeRate"):
+                        if not _want(key):
+                            continue
                         v = info.get(key)
                         if isinstance(v, int):
-                            block = _set_field(block, key, str(v))
+                            block = _set_field(block, key, str(v), species_const)
                         elif isinstance(v, str) and v.isdigit():
-                            block = _set_field(block, key, v)
+                            block = _set_field(block, key, v, species_const)
 
                     # genderRatio needs special handling — convert int back
                     # to C macro (PERCENT_FEMALE / MON_GENDERLESS / etc.)
                     gr = info.get("genderRatio")
-                    if isinstance(gr, int):
-                        block = _set_field(block, "genderRatio",
-                                           _gender_ratio_str(gr))
-                    elif isinstance(gr, str) and gr.isdigit():
-                        block = _set_field(block, "genderRatio",
-                                           _gender_ratio_str(int(gr)))
+                    if _want("genderRatio"):
+                        if isinstance(gr, int):
+                            block = _set_field(block, "genderRatio",
+                                               _gender_ratio_str(gr),
+                                               species_const)
+                        elif isinstance(gr, str) and gr.isdigit():
+                            block = _set_field(block, "genderRatio",
+                                               _gender_ratio_str(int(gr)),
+                                               species_const)
 
                     # String-constant fields
                     for key in ("growthRate", "bodyColor", "itemCommon", "itemRare"):
                         v = info.get(key)
-                        if isinstance(v, str) and v:
-                            block = _set_field(block, key, v)
+                        if _want(key) and isinstance(v, str) and v:
+                            block = _set_field(block, key, v, species_const)
 
                     # noFlip
                     nf = info.get("noFlip")
-                    if nf in ("TRUE", "FALSE"):
-                        block = _set_field(block, "noFlip", nf)
+                    if _want("noFlip") and nf in ("TRUE", "FALSE"):
+                        block = _set_field(block, "noFlip", nf, species_const)
 
                     # Paired fields: types, eggGroups, abilities
                     types = info.get("types")
-                    if isinstance(types, list) and len(types) >= 2:
-                        block = _set_field(block, "types",
-                                           f'{{ {types[0]}, {types[1]} }}')
+                    if (_want("types") and isinstance(types, list)
+                            and len(types) >= 2):
+                        block = _set_list_field(block, "types",
+                                                [str(t) for t in types[:2]],
+                                                species_const)
 
                     eg = info.get("eggGroups")
-                    if isinstance(eg, list) and len(eg) >= 1:
+                    if _want("eggGroups") and isinstance(eg, list) and len(eg) >= 1:
                         eg0 = eg[0] or "EGG_GROUP_NONE"
                         eg1 = eg[1] if len(eg) >= 2 else eg0
                         eg1 = eg1 or eg0
-                        block = _set_field(block, "eggGroups",
-                                           f'{{ {eg0}, {eg1} }}')
+                        block = _set_list_field(block, "eggGroups",
+                                                [eg0, eg1], species_const)
 
                     ab = info.get("abilities")
-                    if isinstance(ab, list) and len(ab) >= 2:
+                    if _want("abilities") and isinstance(ab, list) and len(ab) >= 2:
                         # save_species_data stores abilities as numeric ID
                         # strings (e.g. "65"); convert back to C constants
                         def _ability_const(val):
@@ -14793,10 +15543,9 @@ QTabBar::tab:hover:!selected {
                             except (ValueError, TypeError):
                                 # Already a constant string
                                 return val
-                        a0 = _ability_const(ab[0])
-                        a1 = _ability_const(ab[1])
-                        block = _set_field(block, "abilities",
-                                           f'{{ {a0}, {a1} }}')
+                        block = _set_list_field(
+                            block, "abilities",
+                            [_ability_const(a) for a in ab], species_const)
 
                     if block != before:
                         total += 1
@@ -14805,6 +15554,20 @@ QTabBar::tab:hover:!selected {
                 out.extend(block)
                 i = j
             i += 1
+
+        if refused:
+            logging.getLogger(__name__).warning(
+                "species_info.h: edited values not rewritten: %s",
+                ", ".join(refused))
+            failures = getattr(self, "_write_failures", None)
+            if failures is None:
+                failures = self._write_failures = []
+            failures.append(
+                "species_info.h: these edited values were NOT written, because "
+                "the file spells them in a way the editor cannot rewrite safely "
+                "(a value over several lines, or a whole entry given by a "
+                "macro). They were left exactly as they are - edit them in the "
+                "file by hand: " + ", ".join(refused))
 
         # Write
         try:
@@ -15400,16 +16163,20 @@ QTabBar::tab:hover:!selected {
     # the in-memory moves data, writes back.
 
     def _write_moves_headers(self) -> int:
-        """Patch all learnset C headers with current in-memory moves data.
+        """Patch the learnset C headers for the species whose learnsets CHANGED.
 
-        Returns total number of species updated across all files, or -1 on error.
+        Each of the four headers is touched only for species whose entries of
+        that kind (level-up, TM/HM, tutor, egg) differ from the load/last-save
+        baseline. Every other species' text — `#if FIRERED/#elif LEAFGREEN`
+        blocks, custom macros, comments, ordering — stays byte-identical.
+        An edited species whose entry the editor cannot rewrite safely (it
+        sits inside a preprocessor conditional, or holds terms other than the
+        ones the editor writes) is REFUSED: left as it is and reported.
+
+        Returns total number of species updated across all files, or -1 on
+        error (a refusal or a failed file write).
         """
         # Skip if pokemon_moves data wasn't edited since project load.
-        # The writers strip upstream's `#if defined(FIRERED) ... #endif`
-        # conditional blocks (the parser doesn't preserve them), so any
-        # round-trip without this guard produces a phantom diff in
-        # level_up_learnsets.h, tmhm_learnsets.h, tutor_learnsets.h, and
-        # egg_moves.h.
         if self._plugin_data_unchanged("pokemon_moves"):
             return 0
         self._log_save_diag(
@@ -15429,8 +16196,31 @@ QTabBar::tab:hover:!selected {
         if not species_moves:
             return 0
 
+        baseline = _plugin_baseline(self.source_data, "pokemon_moves")
+        base_sm = (baseline.get("species_moves")
+                   if isinstance(baseline, dict) else None)
+        if not isinstance(base_sm, dict):
+            base_sm = None
+
         def _method(entry):
             return str(entry.get("method") or "").upper()
+
+        def _section(entries, methods):
+            return sorted(
+                (_method(e), str(e.get("move") or ""), str(e.get("value") or ""))
+                for e in (entries or [])
+                if isinstance(e, dict) and _method(e) in methods)
+
+        def _changed_species(methods):
+            """Species whose entries of these methods changed since the
+            baseline. Without a baseline, every species counts as changed."""
+            out = []
+            for sp, entries in species_moves.items():
+                if (base_sm is None
+                        or _section(entries, methods)
+                        != _section(base_sm.get(sp), methods)):
+                    out.append(sp)
+            return out
 
         def _camel(base):
             parts = base.lower().split("_")
@@ -15439,24 +16229,30 @@ QTabBar::tab:hover:!selected {
         def _species_base(spec):
             return spec[len("SPECIES_"):] if spec.startswith("SPECIES_") else spec
 
+        def _read(path):
+            # newline="" keeps CRLF files CRLF through the rewrite.
+            with open(path, "r", encoding="utf-8", newline="") as f:
+                text = f.read()
+            return text, ("\r\n" if "\r\n" in text else "\n")
+
         total = 0
+        refused: list[str] = []
+        failed: list[str] = []
 
         # ── Level-up learnsets ──────────────────────────────────────
         lvl_path = os.path.join(root, "src", "data", "pokemon", "level_up_learnsets.h")
         ptr_path = os.path.join(root, "src", "data", "pokemon", "level_up_learnset_pointers.h")
         if os.path.isfile(lvl_path) and os.path.isfile(ptr_path):
             try:
-                with open(lvl_path, "r", encoding="utf-8") as f:
-                    lvl_text = f.read()
-                with open(ptr_path, "r", encoding="utf-8") as f:
-                    ptr_text = f.read()
+                lvl_text, eol = _read(lvl_path)
+                ptr_text, _ptr_eol = _read(ptr_path)
 
                 # Map species -> symbol from pointers
                 ptr_pat = re.compile(r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*(s\w+LevelUpLearnset)")
                 sp_to_sym = {m.group(1): m.group(2) for m in ptr_pat.finditer(ptr_text)}
 
-                for sp, entries in species_moves.items():
-                    lvl_entries = [e for e in entries if _method(e) == "LEVEL"]
+                for sp in _changed_species({"LEVEL"}):
+                    lvl_entries = [e for e in species_moves[sp] if _method(e) == "LEVEL"]
                     if not lvl_entries:
                         continue
                     sym = sp_to_sym.get(sp)
@@ -15476,37 +16272,43 @@ QTabBar::tab:hover:!selected {
                         body_lines.append(f"    LEVEL_UP_MOVE({lv}, {mv}),")
                     body_lines.append("    LEVEL_UP_END")
                     new_block = (
-                        f"static const u16 {sym}[] = {{\n"
-                        + "\n".join(body_lines) + "\n};"
+                        f"static const u16 {sym}[] = {{{eol}"
+                        + eol.join(body_lines) + f"{eol}}};"
                     )
-                    # Replace existing block
                     arr_pat = re.compile(
                         rf"static\s+const\s+(?:struct\s+LevelUpMove|u16)\s+{re.escape(sym)}\[\]\s*=\s*\{{.*?\}};",
                         re.S,
                     )
-                    if arr_pat.search(lvl_text):
-                        lvl_text = arr_pat.sub(new_block, lvl_text)
-                        total += 1
+                    found = list(arr_pat.finditer(lvl_text))
+                    # Two definitions (one per game version) or a conditional
+                    # inside the array: rewriting would collapse the versions.
+                    if len(found) > 1 or (found and re.search(
+                            r"^\s*#", found[0].group(0), re.M)):
+                        refused.append(f"{sp} (level-up moves)")
+                        continue
+                    if found:
+                        m0 = found[0]
+                        lvl_text = lvl_text[:m0.start()] + new_block + lvl_text[m0.end():]
                     else:
-                        lvl_text = lvl_text.rstrip() + "\n\n" + new_block + "\n"
-                        total += 1
+                        lvl_text = lvl_text.rstrip() + eol + eol + new_block + eol
+                    total += 1
 
                 write_text_if_changed(lvl_path, lvl_text)
                 write_text_if_changed(ptr_path, ptr_text)
             except Exception:
-                pass
+                logging.getLogger(__name__).exception(
+                    "level_up_learnsets.h write failed")
+                failed.append("level_up_learnsets.h")
 
         # ── TM/HM learnsets ─────────────────────────────────────────
         tm_path = os.path.join(root, "src", "data", "pokemon", "tmhm_learnsets.h")
-        if os.path.isfile(tm_path):
+        tm_changed = set(_changed_species({"TM", "HM"}))
+        if os.path.isfile(tm_path) and tm_changed:
             try:
-                with open(tm_path, "r", encoding="utf-8") as f:
-                    tm_text = f.read()
+                tm_text, eol = _read(tm_path)
 
                 def _rebuild_tm_expr(sp):
                     entries = [e for e in species_moves.get(sp, []) if _method(e) in ("TM", "HM")]
-                    if not entries:
-                        return None
                     tokens = []
                     for e in entries:
                         kind = str(e.get("value") or "").strip().upper()
@@ -15514,34 +16316,43 @@ QTabBar::tab:hover:!selected {
                         base = mv[len("MOVE_"):] if mv.startswith("MOVE_") else mv
                         if kind:
                             tokens.append(f"TMHM({kind}_{base})")
+                    if not tokens:
+                        return "TMHM_LEARNSET(0)"
                     return ("TMHM_LEARNSET(" +
-                            "\n                                        | ".join(sorted(tokens)) +
-                            ")") if tokens else None
+                            f"{eol}                                        | ".join(sorted(tokens)) +
+                            ")")
 
                 def _tm_sub(m):
+                    nonlocal total
                     sp = m.group(1)
-                    expr = _rebuild_tm_expr(sp)
-                    if expr:
-                        nonlocal total
-                        total += 1
-                        return f"[{sp}]        = {expr},"
-                    return m.group(0)
+                    if sp not in tm_changed:
+                        return m.group(0)
+                    inner = m.group(2)
+                    if any(t.strip() and t.strip() != "0"
+                           and not re.fullmatch(r"TMHM\(\w+\)", t.strip())
+                           for t in inner.split("|")):
+                        refused.append(f"{sp} (TM/HM)")
+                        return m.group(0)
+                    total += 1
+                    return f"[{sp}]        = {_rebuild_tm_expr(sp)},"
 
                 tm_text = re.sub(
-                    r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*TMHM_LEARNSET\((?:.|\n)*?\)\,",
+                    r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*TMHM_LEARNSET\(((?:.|\n)*?)\)\,",
                     _tm_sub,
                     tm_text,
                 )
                 write_text_if_changed(tm_path, tm_text)
             except Exception:
-                pass
+                logging.getLogger(__name__).exception(
+                    "tmhm_learnsets.h write failed")
+                failed.append("tmhm_learnsets.h")
 
         # ── Tutor learnsets ─────────────────────────────────────────
         tut_path = os.path.join(root, "src", "data", "pokemon", "tutor_learnsets.h")
-        if os.path.isfile(tut_path):
+        tut_changed = set(_changed_species({"TUTOR"}))
+        if os.path.isfile(tut_path) and tut_changed:
             try:
-                with open(tut_path, "r", encoding="utf-8") as f:
-                    tut_text = f.read()
+                tut_text, eol = _read(tut_path)
 
                 # Valid tutor moves = the RHS of the engine's sTutorMoves[] table. A
                 # move without a TUTOR_MOVE_* constant can't be written as TUTOR(<it>)
@@ -15559,31 +16370,47 @@ QTabBar::tab:hover:!selected {
                     tut_header = tut_text[:tut_arr_start]
                     tut_body = tut_text[tut_arr_start:]
 
-                    def _rebuild_tutor_line(sp):
+                    def _rebuild_tutor_line(sp, on_disk=()):
+                        # A move already written for this species stays even
+                        # when it is not in sTutorMoves: the project builds
+                        # it some other way, and dropping it would delete
+                        # the user's data. Only a NEW unlisted move is left
+                        # out (it stays in the project data).
                         entries = [e for e in species_moves.get(sp, []) if _method(e) == "TUTOR"]
                         seen = []
                         for e in entries:
                             mv = e.get("move")
-                            if mv and (not valid_tutor or mv in valid_tutor) and mv not in seen:
+                            if (mv and (not valid_tutor or mv in valid_tutor
+                                        or mv in on_disk)
+                                    and mv not in seen):
                                 seen.append(mv)
                         if not seen:
-                            return " 0"   # existing line, no valid tutors -> reset to 0
-                        return " " + "\n                         | ".join(
+                            return " 0"
+                        return " " + f"{eol}                         | ".join(
                             f"TUTOR({mv})" for mv in sorted(seen))
 
                     def _tut_sub(m):
+                        nonlocal total
                         sp = m.group(1)
-                        new_line = f"[{sp}] ={_rebuild_tutor_line(sp)},"
+                        if sp not in tut_changed:
+                            return m.group(0)
+                        value = m.group(0).split("=", 1)[1].rstrip(",")
+                        if any(t.strip() and t.strip() != "0"
+                               and not re.fullmatch(r"TUTOR\(MOVE_\w+\)", t.strip())
+                               for t in value.split("|")):
+                            refused.append(f"{sp} (tutor moves)")
+                            return m.group(0)
+                        on_disk = set(re.findall(r"TUTOR\((MOVE_\w+)\)", value))
+                        new_line = f"[{sp}] ={_rebuild_tutor_line(sp, on_disk)},"
                         if new_line != m.group(0):
-                            nonlocal total
                             total += 1
                         return new_line
 
-                    # Match EVERY species entry in the bitfield array — single-line,
-                    # multi-line (DOTALL, non-greedy to the terminating comma), AND
-                    # `= 0,` — so a newly-checked tutor on a previously-empty species
-                    # is written and an emptied species is reset to 0. tut_body starts
-                    # at sTutorLearnsets[], so this never touches the sTutorMoves table.
+                    # Match every species entry in the bitfield array —
+                    # single-line, multi-line (DOTALL, non-greedy to the
+                    # terminating comma) and `= 0,`. Only the edited species
+                    # are rewritten. tut_body starts at sTutorLearnsets[], so
+                    # this never touches the sTutorMoves table.
                     tut_body = re.sub(
                         r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*.*?,",
                         _tut_sub,
@@ -15594,47 +16421,81 @@ QTabBar::tab:hover:!selected {
 
                 write_text_if_changed(tut_path, tut_text)
             except Exception:
-                pass
+                logging.getLogger(__name__).exception(
+                    "tutor_learnsets.h write failed")
+                failed.append("tutor_learnsets.h")
 
         # ── Egg moves ───────────────────────────────────────────────
         egg_path = os.path.join(root, "src", "data", "pokemon", "egg_moves.h")
-        if os.path.isfile(egg_path):
+        egg_changed = _changed_species({"EGG"})
+        if os.path.isfile(egg_path) and egg_changed:
             try:
-                with open(egg_path, "r", encoding="utf-8") as f:
-                    egg_text = f.read()
+                egg_text, eol = _read(egg_path)
 
-                egg_map = {}
-                for sp, entries in species_moves.items():
+                for sp in egg_changed:
                     base = _species_base(sp)
-                    ml = [e.get("move") for e in entries if _method(e) == "EGG" and e.get("move")]
-                    if ml:
-                        egg_map[base] = sorted(set(ml))
-
-                for base, mv_list in egg_map.items():
+                    mv_list = sorted({e.get("move") for e in species_moves[sp]
+                                      if _method(e) == "EGG" and e.get("move")})
+                    pat = re.compile(rf"egg_moves\(\s*{re.escape(base)}\s*,[\s\S]*?\)")
+                    found = list(pat.finditer(egg_text))
+                    if len(found) > 1:
+                        refused.append(f"{sp} (egg moves)")
+                        continue
+                    if not mv_list:
+                        if found:
+                            # Every egg move removed: drop the species' entry.
+                            gone = re.compile(
+                                rf"[ \t]*egg_moves\(\s*{re.escape(base)}\s*,[^)]*\),"
+                                rf"[ \t]*\r?\n(?:[ \t]*\r?\n)?")
+                            egg_text, n = gone.subn("", egg_text, count=1)
+                            if n:
+                                total += 1
+                            else:
+                                refused.append(f"{sp} (egg moves)")
+                        continue
                     lines = [f"egg_moves({base},"]
                     for mv in mv_list:
                         lines.append(f"              {mv},")
-                    if len(lines) > 1:
-                        lines[-1] = lines[-1].rstrip(",")
+                    lines[-1] = lines[-1].rstrip(",")
                     lines.append(")")
-                    new_block = "\n".join(lines)
-                    pat = re.compile(rf"egg_moves\(\s*{re.escape(base)}\s*,[\s\S]*?\)")
-                    if pat.search(egg_text):
-                        egg_text = pat.sub(new_block, egg_text)
-                        total += 1
+                    new_block = eol.join(lines)
+                    if found:
+                        m0 = found[0]
+                        egg_text = egg_text[:m0.start()] + new_block + egg_text[m0.end():]
                     else:
                         idx = egg_text.rfind("EGG_MOVES_TERMINATOR")
                         if idx == -1:
                             idx = egg_text.rfind("};")
                         if idx != -1:
-                            egg_text = egg_text[:idx] + new_block + ",\n\n    " + egg_text[idx:]
+                            egg_text = (egg_text[:idx] + new_block + f",{eol}{eol}    "
+                                        + egg_text[idx:])
                         else:
-                            egg_text = egg_text.rstrip() + "\n" + new_block + ",\n"
-                        total += 1
+                            egg_text = egg_text.rstrip() + eol + new_block + "," + eol
+                    total += 1
 
                 write_text_if_changed(egg_path, egg_text)
             except Exception:
-                pass
+                logging.getLogger(__name__).exception(
+                    "egg_moves.h write failed")
+                failed.append("egg_moves.h")
+
+        if refused or failed:
+            failures = getattr(self, "_write_failures", None)
+            if failures is None:
+                failures = self._write_failures = []
+            if refused:
+                failures.append(
+                    "Learnsets: these edited entries were NOT written, because "
+                    "in the file they sit inside a game-version #if block or use "
+                    "terms the editor does not write. They were left exactly as "
+                    "they are — edit them in the file by hand: "
+                    + ", ".join(refused))
+            if failed:
+                failures.append(
+                    "Learnsets: writing " + ", ".join(failed)
+                    + " failed (see the log). Your edits are still in the "
+                    "editor; save again once the problem is fixed.")
+            return -1
 
         return total
 
@@ -16119,9 +16980,9 @@ QTabBar::tab:hover:!selected {
 
         KNOWN LIMIT, not papered over. `update_save()` has no success return
         value and swallows most per-editor problems in bare `except` blocks,
-        so this cannot see a write that failed QUIETLY. It reads the two
-        signals that do exist — an escaping exception, and the Items flush's
-        `_item_save_errors` — which is what the measured defect was. Giving
+        so this cannot see a write that failed QUIETLY. It reads the signals
+        that do exist — an escaping exception, the Items flush's
+        `_item_save_errors`, and the header writers' `_write_failures`. Giving
         `update_save()` a real failure channel is a separate and much larger
         change; see BUGS.md, "How update_save() reports success: it does not".
         """
@@ -16140,6 +17001,9 @@ QTabBar::tab:hover:!selected {
                 f"the problem and try again.")
             return False
         errs = list(getattr(self, "_item_save_errors", []) or [])
+        # A header write that failed or was refused is recorded here by
+        # `_note_write` and the writers; the save is not complete either.
+        errs += list(getattr(self, "_write_failures", []) or [])
         if errs:
             detail = "; ".join(errs)
             self.log_message(

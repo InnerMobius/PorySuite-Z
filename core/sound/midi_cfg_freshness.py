@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 2, 5, 6, 7, 8, 9, 15
+#   of docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional
+#   and exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern,
+#   Song Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """Keep a harmless change to midi.cfg from rebuilding every song.
 
 The game's build makes every song's ``.s`` depend on the one shared settings
@@ -79,6 +92,18 @@ def _strip_make_comments(text: str) -> str:
     return "\n".join(l for l in text.replace("\r", "").split("\n") if not l.lstrip().startswith("#"))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §8, §9, §6, §7 first. Contracts it carries: C35, C37, C38, C39,
+#   C40.
+# What: WHOLE_CFG / PER_SONG / UNKNOWN, read from the project's Makefile and audio_rules.mk on every
+#   call.
+# Why: Rule detection assumed one project's layout before 2026-11-15; a recipe-based flags rule
+#   still rebuilt all songs under devkitPro make.
+# Record: BUGS_ARCHIVE: 'FIXED - Music build protection assumed one project's layout ([project
+#   name]) instead of each project's own rules - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'FIXED (game build, authorized 2026-11-15) - A harmless midi.cfg change
+#   rebuilt every song for any `make`, PorySuite or not - 2026-11-15'
 def audio_rule_mode(project_root: str) -> str:
     """Which song build rule this project's Makefile really uses, read from
     the rule itself (never from what happens to be on disk in build/):
@@ -127,6 +152,13 @@ def audio_rule_mode(project_root: str) -> str:
     return UNKNOWN
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §15, §7 first. Contracts it carries: C27, C36.
+# What: Parses midi.cfg into {label: flags}, ignoring line endings and comments.
+# Why: Git may rewrite midi.cfg with CRLF (2026-11-15).
+# Record: BUGS.md: 'NOTE - Any change to sound/songs/midi/midi.cfg regenerates EVERY song .s from
+#   its .mid - 2026-11-15'
 def cfg_flags(text: str) -> dict:
     """{song label: tuple of flags} from midi.cfg text. Line endings and
     spacing do not matter; blank lines and comments are skipped."""
@@ -171,6 +203,13 @@ def _probe_midi() -> bytes:
     return buf.getvalue()
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §6, §15 first. Contracts it carries: C36.
+# What: The header mid2agb writes for a set of flags, from a one-note stand-in MIDI.
+# Why: Content decision for the settle.
+# Record: BUGS.md: 'FIXED (PorySuite side) / PROPOSED (game side) - A harmless midi.cfg change made
+#   the build rebuild every song - 2026-11-15'
 def header_for_flags(project_root: str, flags: tuple):
     """The header mid2agb writes for *flags*, or None if mid2agb refuses
     them. Run once per distinct set of flags."""
@@ -186,6 +225,14 @@ def header_for_flags(project_root: str, flags: tuple):
     return _HEADER_CACHE[key]
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §6, §8, §15 first. Contracts it carries: C36.
+# What: True when a .s's header and label already match what mid2agb writes for its current flags;
+#   unknown options -> False.
+# Why: -L was ignored and unknown options assumed current before 2026-11-15.
+# Record: BUGS_ARCHIVE: 'FIXED - Music build protection assumed one project's layout ([project
+#   name]) instead of each project's own rules - 2026-11-15'
 def song_reflects_cfg(project_root: str, label: str, flags: tuple) -> bool:
     """True when <label>.s already carries what its current flags give: the
     header mid2agb writes for them, and the label (-L, else the song's name).
@@ -235,6 +282,24 @@ class SettleReport:
                 f"{len(self.rebuild)} left to rebuild")
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §6, §8, §9, §15, §2, §5, §7 first. Contracts it carries: C10, C20,
+#   C25, C36, C37, C39.
+# What: Decides by content which songs a midi.cfg change affects, then moves only timestamps so make
+#   rebuilds exactly those; mode-dependent.
+# Why: Replaced every blind 'now - 1 h' backdate after a one-song sweep let make rebuild 371 songs;
+#   must check placeholders first; does nothing under PER_SONG; never moves midi.cfg under UNKNOWN.
+# Record: BUGS.md: 'NOTE - Any change to sound/songs/midi/midi.cfg regenerates EVERY song .s from
+#   its .mid - 2026-11-15'
+# Record: BUGS.md: 'FIXED (PorySuite side) / PROPOSED (game side) - A harmless midi.cfg change made
+#   the build rebuild every song - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'FIXED (caught by tests before use) - The content-aware midi.cfg settle
+#   could have sent a PorySuite-written song to the build - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'FIXED (game build, authorized 2026-11-15) - A harmless midi.cfg change
+#   rebuilt every song for any `make`, PorySuite or not - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'FIXED - Music build protection assumed one project's layout ([project
+#   name]) instead of each project's own rules - 2026-11-15'
 def settle_midi_cfg(project_root: str) -> SettleReport:
     """Make the next build rebuild only the songs a midi.cfg change really
     affects. See the module docstring. Writes only timestamps — and nothing at
@@ -293,6 +358,14 @@ def settle_midi_cfg(project_root: str) -> SettleReport:
     return report
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §6, §15 first. Contracts it carries: C37.
+# What: UNKNOWN rule: midi.cfg untouched; only PorySuite-written songs get their .s dated after
+#   their deps.
+# Why: Recorded DO-NOT: UNKNOWN must never move midi.cfg or a real song's time.
+# Record: BUGS_ARCHIVE: 'FIXED - Music build protection assumed one project's layout ([project
+#   name]) instead of each project's own rules - 2026-11-15'
 def _protect_placeholders_only(project_root: str, report: SettleReport) -> SettleReport:
     """UNKNOWN build rule: midi.cfg's time is not touched (nothing is known
     about what depends on it). The one thing done is what can never hide a
@@ -325,6 +398,13 @@ def _protect_placeholders_only(project_root: str, report: SettleReport) -> Settl
     return report
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §6, §15 first. Contracts it carries: C17, C23, C58, C64, C71.
+# What: settle_midi_cfg for the project that holds a given midi.cfg path.
+# Why: Used by every midi.cfg writer.
+# Record: BUGS.md: 'FIXED (PorySuite side) / PROPOSED (game side) - A harmless midi.cfg change made
+#   the build rebuild every song - 2026-11-15'
 def settle_for_cfg_path(cfg_path: str) -> SettleReport:
     """settle_midi_cfg for the project that holds *cfg_path*
     (<root>/sound/songs/midi/midi.cfg)."""

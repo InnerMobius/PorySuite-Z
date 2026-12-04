@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 6, 11, 16, 17 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """Refresh from MIDI — bring a song's ``.s`` up to date with a ``.mid`` that
 was changed outside PorySuite, without building the whole game.
 
@@ -86,6 +99,13 @@ def _paths(project_root: str, label: str):
     return os.path.join(md, label + ".mid"), os.path.join(md, label + ".s")
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §11, §16, §17 first. Contracts it carries: C49.
+# What: Read-only comparison of a .s with what its .mid builds to.
+# Why: Decide external edits by the ledger digest, not by timestamps (2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED - A song's .mid changed by another program could only reach PorySuite
+#   through a full game build - 2026-11-15'
 def midi_sync_status(project_root: str, label: str) -> MidiSyncStatus:
     """How *label*'s ``.s`` stands against its ``.mid``. Read-only."""
     mid_path, s_path = _paths(project_root, label)
@@ -114,6 +134,15 @@ def _backup_dir(project_root: str) -> str:
     return os.path.join(get_cache_dir(project_root), "replaced_s")
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §11, §6, §17 first. Contracts it carries: C50, C51.
+# What: Rebuilds one song's .s from its .mid as the build would; backs up the old .s; never writes
+#   the .mid or midi.cfg.
+# Why: Recorded DO-NOT: Refresh never writes the .mid or midi.cfg, never moves the .mid's time;
+#   never refresh a conflict without an explicit yes.
+# Record: BUGS_ARCHIVE: 'FIXED - A song's .mid changed by another program could only reach PorySuite
+#   through a full game build - 2026-11-15'
 def refresh_from_midi(project_root: str, label: str, *, allow_conflict: bool = False) -> MidiSyncStatus:
     """Rebuild *label*'s ``.s`` from its ``.mid``, as the game build would.
     Returns the status it acted on. Raises ``SongSaveRefused`` (nothing

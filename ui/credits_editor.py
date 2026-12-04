@@ -63,13 +63,98 @@ _RE_CREDITS_TEXT_ENTRY = re.compile(
     r'\s*(TRUE|FALSE)\s*\}'
 )
 
-# Matches script commands like CREDITS_PRINT(NAME, 300)
-_RE_SCRIPT_PRINT = re.compile(r'CREDITS_PRINT\(\s*(\w+)\s*,\s*(\d+)\s*\)')
-_RE_SCRIPT_MAPNEXT = re.compile(r'CREDITS_MAPNEXT\(\s*(\w+)\s*,\s*(\d+)\s*\)')
-_RE_SCRIPT_MAP = re.compile(r'CREDITS_MAP\(\s*(\w+)\s*,\s*(\d+)\s*\)')
+# Matches script commands like CREDITS_PRINT(NAME, 300). A duration may be a
+# number or a project's own macro.
+_RE_SCRIPT_PRINT = re.compile(r'CREDITS_PRINT\(\s*(\w+)\s*,\s*(\w+)\s*\)')
+_RE_SCRIPT_MAPNEXT = re.compile(r'CREDITS_MAPNEXT\(\s*(\w+)\s*,\s*(\w+)\s*\)')
+_RE_SCRIPT_MAP = re.compile(r'CREDITS_MAP\(\s*(\w+)\s*,\s*(\w+)\s*\)')
 _RE_SCRIPT_MON = re.compile(r'CREDITS_MON\(\s*(\w+)\s*\)')
-_RE_SCRIPT_THEEND = re.compile(r'CREDITS_THEENDGFX\(\s*(\w+)\s*,\s*(\d+)\s*\)')
-_RE_SCRIPT_WAIT = re.compile(r'CREDITS_WAITBUTTON\(\s*(\d+)\s*\)')
+_RE_SCRIPT_THEEND = re.compile(r'CREDITS_THEENDGFX\(\s*(\w+)\s*,\s*(\w+)\s*\)')
+_RE_SCRIPT_WAIT = re.compile(r'CREDITS_WAITBUTTON\(\s*(\w+)\s*\)')
+
+# Any definition of a credits string, whatever shape it is written in.
+_RE_CREDITS_STRING_DEF = re.compile(r'\b(gCreditsString_\w+)\s*\[\s*\]\s*=')
+_RE_ENUM_SLOT = re.compile(r'^\s*CREDITS_STRING_(\w+)\b')
+
+
+def _split_code_comment(line: str) -> tuple[str, str]:
+    """('    CREDITS_PRINT(X, 5),', ' // note') for one source line."""
+    i = line.find("//")
+    j = line.find("/*")
+    cut = min(k for k in (i, j, len(line)) if k >= 0)
+    code = line[:cut]
+    stripped = code.rstrip()
+    return stripped, line[len(stripped):]
+
+
+def _with_comma(line: str) -> str:
+    code, rest = _split_code_comment(line)
+    if code and not code.endswith(","):
+        return code + "," + rest
+    return line
+
+
+def _refill_slots(lines: list[str], slot_of_line: dict, keys: list,
+                  render_slot, render_new) -> list[str]:
+    """Rebuild one C array/enum body in place.
+
+    *lines* are the body's original lines, *slot_of_line* maps the index of
+    every line that holds one item to that item (its key). *keys* is the new
+    order of items. Lines that are not slots (comments, #if, blank lines,
+    things the editor does not understand) stay exactly where they are.
+    Surviving items fill the surviving slots in their new order
+    (``render_slot(line, key)``); a removed item's line is dropped; a new
+    item (one with no slot) gets a fresh line (``render_new(key, indent)``)
+    right after the item before it.
+    """
+    orig = set(slot_of_line.values())
+    present = [k for k in keys if k in orig]
+    present_set = set(present)
+    avail = [i for i in sorted(slot_of_line) if slot_of_line[i] in present_set]
+    fill = dict(zip(avail, present))
+    new_after: dict = {}
+    prev = None
+    for k in keys:
+        if k in orig:
+            prev = k
+        else:
+            new_after.setdefault(id(prev) if prev is not None else None, []).append(k)
+    indent = "    "
+    if avail:
+        first = lines[avail[0]]
+        indent = first[:len(first) - len(first.lstrip())]
+    out: list[str] = []
+
+    def _emit_new(after_key):
+        for k in new_after.get(after_key, []):
+            if out and slot_seen[0]:
+                out[last_item[0]] = _with_comma(out[last_item[0]])
+            out.append(render_new(k, indent) + ",")
+            last_item[0] = len(out) - 1
+            slot_seen[0] = True
+
+    slot_seen = [False]
+    last_item = [-1]
+    for i, line in enumerate(lines):
+        if i in slot_of_line:
+            if not slot_seen[0]:
+                _emit_new(None)
+            if i not in fill:
+                continue                    # that item was removed
+            out.append(render_slot(line, fill[i]))
+            last_item[0] = len(out) - 1
+            slot_seen[0] = True
+            _emit_new(id(fill[i]))
+        else:
+            out.append(line)
+    if not avail:
+        # No surviving slot to anchor on: new items go before the trailing
+        # (blank) line of the body.
+        tail = out.pop() if out and not out[-1].strip() else None
+        _emit_new(None)
+        if tail is not None:
+            out.append(tail)
+    return out
 
 
 def _unescape_credits(raw: str) -> str:
@@ -104,6 +189,9 @@ class CreditsEntry:
         self.title_text = title_text      # Human-readable (newlines as \n chars)
         self.names_text = names_text
         self.unused = unused
+        # The `{ title, names, FALSE }` text as it appears in sCreditsTexts[]
+        # ("" for an entry added in the editor).
+        self.table_text = ""
 
 
 class ScriptCommand:
@@ -114,6 +202,21 @@ class ScriptCommand:
         self.param = param         # The macro parameter (e.g. "DIRECTOR", "ROUTE23")
         self.duration = duration
         self.raw_line = raw_line
+        # A duration written as a macro (duration is then 0) — kept as text
+        # so an untouched command is written back exactly.
+        self.duration_text = ""
+        # (cmd_type, param, duration) as parsed; None for a command added in
+        # the editor. A command still equal to this is written back verbatim.
+        self.parsed = None
+
+    def render(self) -> str:
+        dur = (self.duration_text if self.duration_text and self.duration == 0
+               else str(self.duration))
+        if self.cmd_type == "MON":
+            return f"CREDITS_MON({self.param})"
+        if self.cmd_type == "WAITBUTTON":
+            return f"CREDITS_WAITBUTTON({dur})"
+        return f"CREDITS_{self.cmd_type}({self.param}, {dur})"
 
 
 # ── Main Widget ──────────────────────────────────────────────────────────────
@@ -139,6 +242,11 @@ class CreditsEditorWidget(QWidget):
         # mtime snapshot taken on load; checked at save to detect external
         # edits (external-tool modifications to strings.c / credits.c).
         self._loaded_mtimes: dict[str, float] = {}
+        # {"texts"|"enum"|"script": (body, lines, {line_index: item})} — the
+        # source lines each table was read from, so save rewrites in place.
+        self._layouts: dict = {}
+        # Credits strings defined in a form the editor cannot parse.
+        self._unparsed_strings: set = set()
         self._build_ui()
 
     # ═════════════════════════════════════════════════════════════════════════
@@ -345,10 +453,15 @@ class CreditsEditorWidget(QWidget):
 
         # ── Parse strings.c for gCreditsString_* definitions ─────────────────
         with open(strings_path, "r", encoding="utf-8") as f:
-            for line in f:
-                m = _RE_CREDITS_STRING.match(line.strip())
-                if m:
-                    self._strings[m.group(1)] = m.group(2)
+            strings_src = f.read()
+        for line in strings_src.split("\n"):
+            m = _RE_CREDITS_STRING.match(line.strip())
+            if m:
+                self._strings[m.group(1)] = m.group(2)
+        # Credits strings defined in a shape the editor cannot read. They are
+        # shown read-only and never get a second definition on save.
+        self._unparsed_strings = (
+            set(_RE_CREDITS_STRING_DEF.findall(strings_src)) - set(self._strings))
 
         # ── Parse credits.c for sCreditsTexts[] ─────────────────────────────
         with open(credits_path, "r", encoding="utf-8") as f:
@@ -359,19 +472,45 @@ class CreditsEditorWidget(QWidget):
             r'sCreditsTexts\[\]\s*=\s*\{(.*?)\};',
             credits_src, re.DOTALL
         )
+        self._layouts = {}
+        texts_slots: dict = {}
+        texts_lines = texts_match.group(1).split("\n") if texts_match else []
+        for li, tline in enumerate(texts_lines):
+            if tline.lstrip().startswith(("//", "/*", "#")):
+                continue
+            found = list(_RE_CREDITS_TEXT_ENTRY.finditer(tline))
+            if len(found) != 1:
+                continue
+            m = found[0]
+            title_sym = m.group(1)
+            names_sym = m.group(2)
+            unused = m.group(3) == "TRUE"
+            # The trailing dummy entry is not a credits entry; its line
+            # stays where it is.
+            if title_sym == "gString_Dummy" and names_sym == "gString_Dummy":
+                continue
+            title_text = _unescape_credits(self._strings.get(title_sym, ""))
+            names_text = _unescape_credits(self._strings.get(names_sym, ""))
+            entry = CreditsEntry(title_sym, names_sym, title_text, names_text, unused)
+            entry.table_text = m.group(0)
+            entry.parsed_texts = (title_text, names_text)
+            self._entries.append(entry)
+            texts_slots[li] = entry
         if texts_match:
-            for m in _RE_CREDITS_TEXT_ENTRY.finditer(texts_match.group(1)):
-                title_sym = m.group(1)
-                names_sym = m.group(2)
-                unused = m.group(3) == "TRUE"
-                title_text = _unescape_credits(self._strings.get(title_sym, ""))
-                names_text = _unescape_credits(self._strings.get(names_sym, ""))
-                # Skip the trailing dummy entry
-                if title_sym == "gString_Dummy" and names_sym == "gString_Dummy":
-                    continue
-                self._entries.append(CreditsEntry(
-                    title_sym, names_sym, title_text, names_text, unused
-                ))
+            self._layouts["texts"] = (texts_match.group(1), texts_lines, texts_slots)
+
+        # enum CreditsString: one slot per entry, by name
+        enum_match = re.search(r'enum\s+CreditsString\s*\{(.*?)\};',
+                               credits_src, re.DOTALL)
+        if enum_match:
+            by_name = {_enum_name(e.title_symbol): e for e in self._entries}
+            enum_lines = enum_match.group(1).split("\n")
+            enum_slots = {}
+            for li, eline in enumerate(enum_lines):
+                m = _RE_ENUM_SLOT.match(eline)
+                if m and m.group(1) in by_name and by_name[m.group(1)] not in enum_slots.values():
+                    enum_slots[li] = by_name[m.group(1)]
+            self._layouts["enum"] = (enum_match.group(1), enum_lines, enum_slots)
 
         # ── Parse the script sequence ────────────────────────────────────────
         script_match = re.search(
@@ -379,34 +518,42 @@ class CreditsEditorWidget(QWidget):
             credits_src, re.DOTALL
         )
         if script_match:
-            for line in script_match.group(1).splitlines():
-                line = line.strip().rstrip(",")
-                if not line or line.startswith("//"):
+            script_lines = script_match.group(1).split("\n")
+            script_slots: dict = {}
+            for li, raw in enumerate(script_lines):
+                line = raw.strip().rstrip(",")
+                # Comments, #if lines and anything that is not exactly one
+                # known command stay in the file untouched, in place.
+                if not line or line.startswith(("//", "/*", "#")):
                     continue
-                m = _RE_SCRIPT_PRINT.search(line)
-                if m:
-                    self._script.append(ScriptCommand("PRINT", m.group(1), int(m.group(2)), line))
+                code = _split_code_comment(raw)[0].strip().rstrip(",").strip()
+                cmd = None
+                for kind, rx in (("PRINT", _RE_SCRIPT_PRINT),
+                                 ("MAPNEXT", _RE_SCRIPT_MAPNEXT),
+                                 ("MAP", _RE_SCRIPT_MAP),
+                                 ("MON", _RE_SCRIPT_MON),
+                                 ("THEENDGFX", _RE_SCRIPT_THEEND),
+                                 ("WAITBUTTON", _RE_SCRIPT_WAIT)):
+                    m = rx.fullmatch(code)
+                    if not m:
+                        continue
+                    if kind == "MON":
+                        cmd = ScriptCommand(kind, m.group(1), 0, code)
+                    else:
+                        param = "" if kind == "WAITBUTTON" else m.group(1)
+                        dur = m.group(m.lastindex)
+                        cmd = ScriptCommand(kind, param,
+                                            int(dur) if dur.isdigit() else 0, code)
+                        if not dur.isdigit():
+                            cmd.duration_text = dur
+                    break
+                if cmd is None:
                     continue
-                m = _RE_SCRIPT_MAPNEXT.search(line)
-                if m:
-                    self._script.append(ScriptCommand("MAPNEXT", m.group(1), int(m.group(2)), line))
-                    continue
-                m = _RE_SCRIPT_MAP.search(line)
-                if m:
-                    self._script.append(ScriptCommand("MAP", m.group(1), int(m.group(2)), line))
-                    continue
-                m = _RE_SCRIPT_MON.search(line)
-                if m:
-                    self._script.append(ScriptCommand("MON", m.group(1), 0, line))
-                    continue
-                m = _RE_SCRIPT_THEEND.search(line)
-                if m:
-                    self._script.append(ScriptCommand("THEENDGFX", m.group(1), int(m.group(2)), line))
-                    continue
-                m = _RE_SCRIPT_WAIT.search(line)
-                if m:
-                    self._script.append(ScriptCommand("WAITBUTTON", "", int(m.group(1)), line))
-                    continue
+                cmd.parsed = (cmd.cmd_type, cmd.param, cmd.duration)
+                self._script.append(cmd)
+                script_slots[li] = cmd
+            self._layouts["script"] = (script_match.group(1), script_lines,
+                                       script_slots)
 
         self._dirty_symbols.clear()
         self._populate_list()
@@ -797,110 +944,121 @@ class CreditsEditorWidget(QWidget):
             QMessageBox.critical(self, "Save Error", f"Failed to save credits:\n{e}")
 
     def _write_strings(self):
-        """Update gCreditsString_* definitions in strings.c."""
-        strings_path = os.path.join(self._project_dir, "src", "strings.c")
-        with open(strings_path, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+        """Update the gCreditsString_* definitions in strings.c.
 
-        # Build a map of updated string values
+        Only a string whose text the user changed is rewritten (on its own
+        line); new entries' strings are added after the last credits string.
+        A string defined in a shape the editor cannot read is never given a
+        second definition; editing one is refused.
+        """
+        strings_path = os.path.join(self._project_dir, "src", "strings.c")
+        with open(strings_path, "r", encoding="utf-8", newline="") as f:
+            text = f.read()
+        nl = "\r\n" if "\r\n" in text else "\n"
+        lines = text.replace("\r\n", "\n").split("\n")
+
         updated = {}
         for entry in self._entries:
-            updated[entry.title_symbol] = _escape_credits(entry.title_text)
-            updated[entry.names_symbol] = _escape_credits(entry.names_text)
+            parsed = getattr(entry, "parsed_texts", None)
+            for sym, txt, idx in ((entry.title_symbol, entry.title_text, 0),
+                                  (entry.names_symbol, entry.names_text, 1)):
+                if parsed is not None and txt == parsed[idx]:
+                    continue                # untouched: leave the line alone
+                if sym in self._unparsed_strings:
+                    raise ValueError(
+                        f"{sym} is written in strings.c in a form the Credits "
+                        f"editor cannot rewrite, so its text cannot be changed "
+                        f"here. Edit it in strings.c by hand. Nothing was saved.")
+                updated[sym] = _escape_credits(txt)
 
-        # Update existing lines in-place
-        existing_symbols = set()
+        existing_symbols = set(self._unparsed_strings)
+        last_credits_line = -1
         for i, line in enumerate(lines):
             m = _RE_CREDITS_STRING.match(line.strip())
             if m:
                 sym = m.group(1)
                 existing_symbols.add(sym)
-                if sym in updated:
-                    lines[i] = f'ALIGNED(4) const u8 {sym}[] = _("{updated[sym]}");\n'
-
-        # Append new strings that don't exist yet
-        # Find the last gCreditsString line to insert after
-        last_credits_line = -1
-        for i, line in enumerate(lines):
-            if "gCreditsString_" in line and "ALIGNED(4)" in line:
                 last_credits_line = i
+                if sym in updated:
+                    lines[i] = f'ALIGNED(4) const u8 {sym}[] = _("{updated[sym]}");'
 
-        new_lines = []
-        for sym, val in updated.items():
-            if sym not in existing_symbols:
-                new_lines.append(f'ALIGNED(4) const u8 {sym}[] = _("{val}");\n')
+        new_lines = [f'ALIGNED(4) const u8 {sym}[] = _("{val}");'
+                     for sym, val in updated.items() if sym not in existing_symbols]
+        if new_lines:
+            at = last_credits_line + 1 if last_credits_line >= 0 else len(lines)
+            lines[at:at] = new_lines
 
-        if new_lines and last_credits_line >= 0:
-            for j, nl in enumerate(new_lines):
-                lines.insert(last_credits_line + 1 + j, nl)
-
-        with open(strings_path, "w", encoding="utf-8", newline="\n") as f:
-            f.writelines(lines)
+        out = "\n".join(lines).replace("\n", nl)
+        if out != text:
+            with open(strings_path, "w", encoding="utf-8", newline="") as f:
+                f.write(out)
 
     def _write_credits_c(self):
-        """Update sCreditsTexts[] and sCreditsScript[] in credits.c."""
+        """Update sCreditsTexts[], sCreditsScript[] and enum CreditsString.
+
+        Each is rebuilt in place from the lines it was loaded from: comments,
+        #if lines, blank lines and anything the editor does not understand
+        stay where they are, and every entry or command that did not change
+        keeps its line exactly. An untouched save changes nothing.
+        """
         credits_path = os.path.join(self._project_dir, "src", "credits.c")
-        with open(credits_path, "r", encoding="utf-8") as f:
-            content = f.read()
+        with open(credits_path, "r", encoding="utf-8", newline="") as f:
+            original = f.read()
+        nl = "\r\n" if "\r\n" in original else "\n"
+        content = original.replace("\r\n", "\n")
 
-        # ── Rebuild sCreditsTexts[] ──────────────────────────────────────────
-        texts_lines = []
-        for entry in self._entries:
-            unused_str = "TRUE " if entry.unused else "FALSE"
-            texts_lines.append(
-                f"    {{ {entry.title_symbol}, {entry.names_symbol}, {unused_str} }}"
-            )
-        texts_lines.append("    { gString_Dummy, gString_Dummy, FALSE }")
-        new_texts = ",\n".join(texts_lines)
+        def _texts_slot(line, entry):
+            m = _RE_CREDITS_TEXT_ENTRY.search(line)
+            return line[:m.start()] + self._table_text(entry) + line[m.end():]
 
-        content = re.sub(
-            r'(sCreditsTexts\[\]\s*=\s*\{)\s*(.*?)\s*(\};)',
-            rf'\1\n{new_texts}\n\3',
-            content, flags=re.DOTALL
+        def _enum_slot(line, entry):
+            return _RE_ENUM_SLOT.sub(
+                lambda m: m.group(0).replace(m.group(1), _enum_name(entry.title_symbol)),
+                line, count=1)
+
+        def _script_slot(line, cmd):
+            # An unchanged command keeps its own source text; the slot keeps
+            # its indentation, comma and trailing comment.
+            unchanged = cmd.parsed == (cmd.cmd_type, cmd.param, cmd.duration)
+            text = cmd.raw_line if unchanged and cmd.raw_line else cmd.render()
+            code, rest = _split_code_comment(line)
+            indent = code[:len(code) - len(code.lstrip())]
+            comma = "," if code.endswith(",") else ""
+            return indent + text + comma + rest
+
+        plans = (
+            ("texts", r'(sCreditsTexts\[\]\s*=\s*\{)(.*?)(\};)', self._entries,
+             _texts_slot, lambda e, ind: ind + self._table_text(e)),
+            ("enum", r'(enum\s+CreditsString\s*\{)(.*?)(\};)', self._entries,
+             _enum_slot, lambda e, ind: f"{ind}CREDITS_STRING_{_enum_name(e.title_symbol)}"),
+            ("script", r'(sCreditsScript\[\]\s*=\s*\{)(.*?)(\};)', self._script,
+             _script_slot, lambda c, ind: ind + c.render()),
         )
+        for name, pattern, items, render_slot, render_new in plans:
+            layout = self._layouts.get(name)
+            m = re.search(pattern, content, re.DOTALL)
+            if layout is None or m is None:
+                continue
+            body, lines, slots = layout
+            if m.group(2) != body:
+                raise ValueError(
+                    "credits.c changed on disk since it was loaded. Reload the "
+                    "Credits editor before saving. Nothing was saved.")
+            new_body = "\n".join(_refill_slots(lines, slots, list(items),
+                                               render_slot, render_new))
+            content = content[:m.start(2)] + new_body + content[m.end(2):]
 
-        # ── Rebuild sCreditsScript[] ─────────────────────────────────────────
-        script_lines = []
-        for cmd in self._script:
-            if cmd.cmd_type == "PRINT":
-                script_lines.append(f"    CREDITS_PRINT({cmd.param}, {cmd.duration})")
-            elif cmd.cmd_type == "MAPNEXT":
-                script_lines.append(f"    CREDITS_MAPNEXT({cmd.param}, {cmd.duration})")
-            elif cmd.cmd_type == "MAP":
-                script_lines.append(f"    CREDITS_MAP({cmd.param}, {cmd.duration})")
-            elif cmd.cmd_type == "MON":
-                script_lines.append(f"    CREDITS_MON({cmd.param})")
-            elif cmd.cmd_type == "THEENDGFX":
-                script_lines.append(f"    CREDITS_THEENDGFX({cmd.param}, {cmd.duration})")
-            elif cmd.cmd_type == "WAITBUTTON":
-                script_lines.append(f"    CREDITS_WAITBUTTON({cmd.duration})")
-        new_script = ",\n".join(script_lines)
+        out = content.replace("\n", nl)
+        if out != original:
+            with open(credits_path, "w", encoding="utf-8", newline="") as f:
+                f.write(out)
 
-        content = re.sub(
-            r'(sCreditsScript\[\]\s*=\s*\{)\s*(.*?)\s*(\};)',
-            rf'\1\n{new_script}\n\3',
-            content, flags=re.DOTALL
-        )
-
-        # ── Update enum CreditsString to match entries ───────────────────────
-        enum_entries = []
-        for i, entry in enumerate(self._entries):
-            name = _enum_name(entry.title_symbol)
-            if i == 0:
-                enum_entries.append(f"    CREDITS_STRING_{name} = 0")
-            else:
-                enum_entries.append(f"    CREDITS_STRING_{name}")
-        enum_entries.append("    CREDITS_STRING_DUMMY")
-        new_enum = ",\n".join(enum_entries)
-
-        content = re.sub(
-            r'(enum\s+CreditsString\s*\{)\s*(.*?)\s*(\};)',
-            rf'\1\n{new_enum}\n\3',
-            content, flags=re.DOTALL
-        )
-
-        with open(credits_path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(content)
+    @staticmethod
+    def _table_text(entry) -> str:
+        if entry.table_text:
+            return entry.table_text
+        unused_str = "TRUE" if entry.unused else "FALSE"
+        return f"{{ {entry.title_symbol}, {entry.names_symbol}, {unused_str} }}"
 
     # ═════════════════════════════════════════════════════════════════════════
     # Public API

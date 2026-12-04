@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 2, 7, 10 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """Song build protection: a guard in the project's own build, opt-in per project.
 
 Why it exists
@@ -84,6 +97,13 @@ def _sha1(data: bytes) -> str:
     return hashlib.sha1(data).hexdigest()
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C45.
+# What: Fingerprint of a .s, identical to song_guard.sh.
+# Why: Recorded: Python and script byte-identical.
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def fingerprint(s_bytes: bytes) -> str:
     """What the assembler sees of an .s — comments (``@ ...``), trailing
     spaces, blank lines and carriage returns removed — as a sha1. The script's
@@ -96,6 +116,13 @@ def fingerprint(s_bytes: bytes) -> str:
     return _sha1(b"".join(out))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C45.
+# What: Canonical flag order, identical to song_guard.sh.
+# Why: Same.
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def canon_flags(flags: Iterable[str]) -> str:
     """mid2agb's options in a fixed order (their order does not matter to
     it), unless one option appears twice — then as written."""
@@ -117,6 +144,13 @@ class Stamp:
         return self.s == SOURCE
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10, §7 first. Contracts it carries: C45, C46.
+# What: Reads the record line.
+# Why: Same.
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def parse_stamp(s_bytes: Optional[bytes]) -> Optional[Stamp]:
     if not s_bytes:
         return None
@@ -142,6 +176,15 @@ def strip_stamp(s_bytes: bytes) -> bytes:
     return b"" if nl < 0 else s_bytes[nl + 1:]
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C45, C47.
+# What: Writes/replaces the first-line record, honouring git's eol attribute.
+# Why: LF only from git check-attr (2026-11-16).
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
+# Record: BUGS_ARCHIVE: 'FIXED (protected projects) - Rebuilt song .s files showed up in git as
+#   line-ending-only changes (the 365) - 2026-11-16'
 def with_stamp(s_bytes: bytes, mid_sha: str, s_field: str, cflags: str, *, eol: str = "") -> bytes:
     """*s_bytes* with its record line replaced (or added) as the first line.
     Nothing else changes in the content. Line endings follow the same rule as
@@ -155,6 +198,13 @@ def with_stamp(s_bytes: bytes, mid_sha: str, s_field: str, cflags: str, *, eol: 
     return stamp_line(mid_sha, s_field, cflags).encode("latin-1") + nl + strip_stamp(s_bytes)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C47.
+# What: The eol attribute git reports for song files.
+# Why: Never edit .gitattributes to get it.
+# Record: BUGS_ARCHIVE: 'FIXED (protected projects) - Rebuilt song .s files showed up in git as
+#   line-ending-only changes (the 365) - 2026-11-16'
 def git_eol(project_root: str, paths) -> dict:
     """{path: "lf" / "crlf" / other} — the line ending git's attributes give each
     path (one git call). Empty when the project is not a git repository."""
@@ -184,6 +234,13 @@ REC_BOTH_MOVED = "both_moved"     # edited AND the .mid / flags changed: a confl
                                   # current .mid happens to build exactly this .s
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10, §7 first. Contracts it carries: C46.
+# What: What a song's record line says (in sync, MIDI ahead, .s ahead, both moved).
+# Why: song_sync reads records first.
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def record_verdict(s_bytes: bytes, mid_bytes: bytes, flags) -> Optional[tuple]:
     """(verdict, Stamp) from a song's record line, or None when it has none."""
     st = parse_stamp(s_bytes)
@@ -253,6 +310,13 @@ def _locate(files: dict, old: str, new: str) -> tuple:
     return o, w
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C42, C43.
+# What: Reads whether protection is installed, partly installed, absent or unsupported.
+# Why: The registry matches on its lowercase .state field (2026-11-24 note).
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def detect(project_root: str) -> GuardStatus:
     """What state the protection is in for this project. Read-only."""
     files = _rule_files(project_root)
@@ -320,6 +384,13 @@ def detect(project_root: str) -> GuardStatus:
     return st
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10, §7, §2 first. Contracts it carries: C11, C31.
+# What: True when the guard is fully installed.
+# Why: Switches apply_plan and mark_source.
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def is_installed(project_root: str) -> bool:
     try:
         return detect(project_root).installed
@@ -411,6 +482,13 @@ def _remove_line(data: bytes, text: str, *, with_comment: bool = True) -> bytes:
     return b"\n".join(out)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C42.
+# What: The exact install changes; refuses unsupported / partial / installed projects.
+# Why: Never patch build files automatically; three lines + two files.
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def plan_install(project_root: str) -> GuardPlan:
     """The exact changes ``install`` would make, in write order. Raises
     GuardRefused (nothing changed) when the project is not a supported shape or
@@ -443,6 +521,13 @@ def plan_install(project_root: str) -> GuardPlan:
     return plan
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C44.
+# What: Restores the three lines and removes the two files; .s records stay.
+# Why: Removal restores the original lines exactly.
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def plan_uninstall(project_root: str) -> GuardPlan:
     """The changes ``uninstall`` would make: the three lines put back, the two
     files removed. Works on a partly-installed project too. Song .s files are
@@ -514,6 +599,14 @@ def _backup(project_root: str, plan: GuardPlan) -> str:
     return d
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C43, C44.
+# What: Writes a guard plan after checking files are unchanged, backing up and verifying; all or
+#   nothing.
+# Why: Recorded setup write order and backup rule (2026-11-16).
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def apply(project_root: str, plan: GuardPlan) -> GuardResult:
     """Write *plan* (from ``plan_install`` / ``plan_uninstall``). Every file is
     first checked to still be exactly what the plan was made from, then backed
@@ -566,6 +659,13 @@ def _cfg(project_root: str) -> dict:
     return cfg_flags(data.decode("utf-8", "replace"))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10, §7 first. Contracts it carries: C31.
+# What: Record lines for a song_sync plan.
+# Why: Unkept CONFLICT/UNKNOWN get no line.
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def stamp_writes(project_root: str, plan, *, keep: Iterable[str] = ()) -> tuple:
     """([(path, new bytes)], {label: why not recorded}) for a song_sync plan.
 
@@ -604,6 +704,13 @@ def stamp_writes(project_root: str, plan, *, keep: Iterable[str] = ()) -> tuple:
     return writes, skipped
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C31.
+# What: Writes record lines in all-or-nothing chunks.
+# Why: Each written .s is valid on its own.
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def write_stamps(writes: list, chunk: int = 64) -> list:
     """Write record lines in all-or-nothing chunks. Each written .s is valid on
     its own, so an interruption between chunks only leaves some songs without
@@ -618,6 +725,14 @@ def write_stamps(writes: list, chunk: int = 64) -> list:
     return errors
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10, §2 first. Contracts it carries: C6, C11.
+# What: Records a .s as the song's source after the sweep rendered its .mid; protected projects
+#   only.
+# Why: Otherwise the build's guard would see both files changed and stop (2026-11-16).
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def mark_source(project_root: str, label: str) -> bool:
     """Record *label*'s .s as its source against its current .mid (after the
     integrity sweep renders a .mid from the .s). Only in protected projects.
@@ -646,6 +761,16 @@ def mark_source(project_root: str, label: str) -> bool:
 GITIGNORE_RULE = "sound/songs/midi/*.s"
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C34.
+# What: Optional .gitignore change, applied only when ticked in setup.
+# Why: The Make button's automatic .gitignore edit was removed as an unasked change to a game file
+#   (2026-11-16).
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
+# Record: BUGS_ARCHIVE: 'FIXED - Music build protection assumed one project's layout ([project
+#   name]) instead of each project's own rules - 2026-11-15'
 def plan_track_s(project_root: str) -> Optional[FileChange]:
     """The .gitignore change that stops ignoring song .s files, or None when
     there is nothing to change. Never applied without the owner's choice."""
@@ -677,6 +802,13 @@ class SetupReport:
     errors: list = field(default_factory=list)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C41, C45.
+# What: Installs, then classifies every song and writes record lines.
+# Why: CONFLICT/UNKNOWN songs get no line so the build stops on them.
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
 def install_with_records(project_root: str, plan: GuardPlan, *, progress=None) -> SetupReport:
     """Write an install *plan* (plus any optional change the owner ticked and
     appended, e.g. ``plan_track_s``), then give every song a record line from
@@ -720,6 +852,13 @@ class RiskReport:
     note: str = ""
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §10 first. Contracts it carries: C48.
+# What: Read-only: protected / safe / at risk / unchecked for the status line.
+# Why: The status line never writes to the project.
+# Record: BUGS.md: 'FINDINGS ([project name] integration check, disposable copy) + song protection
+#   status line - 2026-11-16'
 def assess_risk(project_root: str) -> RiskReport:
     """Read-only: is this project protected, and if not, would a terminal
     build or ``make clean`` lose music that only a ``.s`` holds? Writes no game

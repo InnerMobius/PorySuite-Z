@@ -56,13 +56,25 @@ class MusicOverridePatchError(RuntimeError):
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _read(path: str) -> str:
-    with open(path, "r", encoding="utf-8") as fh:
-        return fh.read()
+    """The file's text with CRLF folded to LF (the regexes below expect LF);
+    `_newline_of` tells `_write` which style to put back."""
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        return fh.read().replace("\r\n", "\n")
 
 
-def _write(path: str, content: str) -> None:
-    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+def _newline_of(path: str) -> str:
+    with open(path, "rb") as fh:
+        return "\r\n" if b"\r\n" in fh.read() else "\n"
+
+
+def _write(path: str, content: str, newline: str) -> None:
+    with open(path, "w", encoding="utf-8", newline=newline) as fh:
         fh.write(content)
+
+
+def _same_code(a: str, b: str) -> bool:
+    """True when *a* and *b* differ only in whitespace."""
+    return a.split() == b.split()
 
 
 def _scrcmd_path(project_root: str) -> str:
@@ -138,11 +150,13 @@ def describe(project_root: str) -> str:
 # ─────────────────────────────────────────────────────────────────────────────
 
 def _check_stock(content: str) -> tuple[str, str]:
-    """The two stock handler texts, or a refusal naming what is off.
+    """The two handler texts, or a refusal naming what is off.
 
-    The rewrite replaces whole functions, so it only proceeds when each
-    function is the stock shape it understands. A fork that rewrote either
-    handler for its own reasons gets told, not guessed at.
+    The rewrite replaces whole functions, so a handler it is about to
+    replace must be EXACTLY a stock shape it knows (spacing aside) — then
+    nothing but the stock text is swapped out, and removal can put that
+    same text back. A handler carrying anything else (the project's own
+    lines, a different guard) gets a refusal, never a replacement.
     """
     save = _function_body(content, SAVEBGM_NAME)
     if save is None:
@@ -164,7 +178,27 @@ def _check_stock(content: str) -> tuple[str, str]:
             "ScrCmd_fadedefaultbgm is not the stock handler this patch "
             "understands. The project has changed it for its own reasons — "
             "fix the patch rather than forcing it.")
+    if ("PlayNewMapMusic" not in save
+            and not _same_code(save, _SAVEBGM_STOCK)):
+        raise MusicOverridePatchError(
+            "ScrCmd_savebgm has lines of the project's own besides the stock "
+            "store, and installing would replace the whole function. Nothing "
+            "was changed — add the override to it by hand instead.")
+    if ("Overworld_ClearSavedMusic" not in fade
+            and _fade_variant(fade) is None):
+        raise MusicOverridePatchError(
+            "ScrCmd_fadedefaultbgm has lines of the project's own besides the "
+            "stock ones, and installing would replace the whole function. "
+            "Nothing was changed — add the override to it by hand instead.")
     return save, fade
+
+
+def _fade_variant(fade: str) -> tuple[str, str] | None:
+    """The (stock, installed) pair whose stock text *fade* is, or None."""
+    for stock, block in _FADEDEFAULT_VARIANTS:
+        if _same_code(fade, stock):
+            return stock, block
+    return None
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -190,18 +224,13 @@ bool8 ScrCmd_{SAVEBGM_NAME}(struct ScriptContext * ctx)
     return FALSE;
 }}"""
 
-_FADEDEFAULT_BLOCK = f"""\
+_FADEDEFAULT_HEADER = f"""\
 // {_FADEDEFAULT_SENTINEL}
 // Installed by PorySuite's Music Override patch. "Back to map music" also ends
 // a savebgm/playbgm-saved override; stock left it set, so the override came
 // back after the next battle even though the script asked for the map's own
 // song.
-bool8 ScrCmd_{FADEDEFAULT_NAME}(struct ScriptContext * ctx)
-{{
-    Overworld_ClearSavedMusic();
-    Overworld_ChangeMusicToDefault();
-    return FALSE;
-}}"""
+"""
 
 # What removal restores: the stock pokefirered handlers, verbatim.
 _SAVEBGM_STOCK = f"""\
@@ -211,12 +240,25 @@ bool8 ScrCmd_{SAVEBGM_NAME}(struct ScriptContext * ctx)
     return FALSE;
 }}"""
 
-_FADEDEFAULT_STOCK = f"""\
+# pokefirered's own fadedefaultbgm skips the music change while a Quest Log
+# playback runs; older trees have no such guard. Each stock shape has its own
+# installed form, so install keeps the guard and removal puts back exactly
+# the shape that was there.
+_FADEDEFAULT_VARIANTS: tuple[tuple[str, str], ...] = tuple(
+    (f"""\
 bool8 ScrCmd_{FADEDEFAULT_NAME}(struct ScriptContext * ctx)
 {{
+{guard}    Overworld_ChangeMusicToDefault();
+    return FALSE;
+}}""",
+     f"""\
+{_FADEDEFAULT_HEADER}bool8 ScrCmd_{FADEDEFAULT_NAME}(struct ScriptContext * ctx)
+{{
+{guard}    Overworld_ClearSavedMusic();
     Overworld_ChangeMusicToDefault();
     return FALSE;
-}}"""
+}}""")
+    for guard in ("    if (QL_IS_PLAYBACK_STATE)\n        return FALSE;\n", ""))
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -257,13 +299,13 @@ def ensure_music_override_support(project_root: str) -> str:
         done.append(f"`{SAVEBGM_NAME}` now starts its song at once "
                     f"(MUS_DUMMY still only clears)")
     if "Overworld_ClearSavedMusic" not in fade:
-        content = content.replace(fade, _FADEDEFAULT_BLOCK, 1)
+        content = content.replace(fade, _fade_variant(fade)[1], 1)
         done.append(f"`{FADEDEFAULT_NAME}` now ends the override before "
                     f"fading back")
 
     if not done:
         return "Music Override was already installed — nothing to do."
-    _write(path, content)
+    _write(path, content, _newline_of(path))
     return ("Installed Music Override:\n  • "
             + "\n  • ".join(done)
             + "\n\nRebuild the game for the change to take effect.")
@@ -283,18 +325,26 @@ def remove_music_override_support(project_root: str) -> str:
         return "Music Override is not installed — nothing to do."
 
     done: list[str] = []
-    for sentinel, name, stock in (
-            (_SAVEBGM_SENTINEL, SAVEBGM_NAME, _SAVEBGM_STOCK),
-            (_FADEDEFAULT_SENTINEL, FADEDEFAULT_NAME, _FADEDEFAULT_STOCK)):
+    for sentinel, name, variants in (
+            (_SAVEBGM_SENTINEL, SAVEBGM_NAME,
+             ((_SAVEBGM_STOCK, _SAVEBGM_BLOCK),)),
+            (_FADEDEFAULT_SENTINEL, FADEDEFAULT_NAME,
+             _FADEDEFAULT_VARIANTS)):
         block = _fenced_block(content, sentinel, name)
-        if block is None:
+        stock = next((st for st, written in variants
+                      if block is not None and _same_code(block, written)),
+                     None)
+        if stock is None:
+            # Missing, or changed since this module wrote it: the edits
+            # inside are the project's, so nothing is put back over them.
             raise MusicOverridePatchError(
-                f"The fenced ScrCmd_{name} block is not in the shape this "
-                f"patch wrote. Nothing was changed — remove it by hand.")
+                f"The fenced ScrCmd_{name} block is not exactly what this "
+                f"patch wrote (it was changed since). Nothing was changed — "
+                f"remove it by hand.")
         content = content.replace(block, stock, 1)
         done.append(f"restored the stock `{name}` handler")
 
-    _write(path, content)
+    _write(path, content, _newline_of(path))
     return ("Removed Music Override:\n  • "
             + "\n  • ".join(done)
             + "\n\nRebuild the game for the change to take effect.")

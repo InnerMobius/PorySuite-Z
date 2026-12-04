@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 6, 12, 13, 16 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """Song writer — converts SongData back to .s assembly format.
 
 Takes a SongData object (possibly edited in the piano roll) and writes
@@ -1003,6 +1016,17 @@ def write_song(song: SongData) -> str:
     return _uniquify_colliding_labels('\n'.join(lines), prefix)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §6, §12, §13, §16 first. Contracts it carries: C23, C24, C60, C63.
+# What: Placeholder or no .mid: .s now, placeholder .mid now-1h + ledger; real .mid: touch neither;
+#   settle midi.cfg either way.
+# Why: Gating only the .mid half brought the PoryDAW bug straight back; 'Fixing half of a two-sided
+#   constraint fixes nothing' (2026-11-12).
+# Record: BUGS_ARCHIVE: 'FIXED — an edit made in PoryDAW never reaches the ROM: PorySuite backdated
+#   the `.mid` so make skipped mid2agb — 2026-11-12'
+# Record: BUGS_ARCHIVE: 'FIXED — the external-MIDI repair was only half a fix, and the bug came
+#   straight back — 2026-11-12'
 def lock_song_timestamps(s_path: str, mid_path: str, cfg_path: str) -> None:
     """Keep ``.mid`` and ``midi.cfg`` from looking newer than the ``.s``.
 

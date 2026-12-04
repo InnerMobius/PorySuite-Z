@@ -260,7 +260,40 @@ class VoicegroupData:
 # ---------------------------------------------------------------------------
 
 _RE_VG_LABEL = re.compile(r'^(voicegroup\d+)::')
+# Any global label. A label that is not ``voicegroupNNN`` ends the current
+# voicegroup: its macros belong to that other label, not to the voicegroup
+# above it (they used to be merged into it, and the name vanished on save).
+_RE_ANY_LABEL = re.compile(r'^[A-Za-z_.$][\w.$]*::')
 _RE_VOICE_LINE = re.compile(r'(voice_\w+)\s+(.*)')
+
+
+def scan_voice_group_lines(lines):
+    """Walk the lines of voice_groups.inc the way the parser reads them.
+
+    Yields ``('label', index, name)`` for each ``voicegroupNNN::`` label,
+    ``('other_label', index, None)`` for any other ``label::`` (which ends the
+    current voicegroup), and ``('slot', index, vg_name, voice_type, args)``
+    for each voice macro the parser turns into an instrument slot. Lines the
+    parser does not understand are not yielded. The parser and the in-place
+    writer both use this, so a slot number always means the same line.
+    """
+    current = None
+    for idx, line in enumerate(lines):
+        code = line.strip().split('@')[0].strip()
+        if not code:
+            continue
+        m = _RE_VG_LABEL.match(code)
+        if m:
+            current = m.group(1)
+            yield ('label', idx, current)
+            continue
+        if _RE_ANY_LABEL.match(code):
+            current = None
+            yield ('other_label', idx, None)
+            continue
+        m = _RE_VOICE_LINE.match(code)
+        if m and current is not None and m.group(1) in VOICE_MACRO_TYPES:
+            yield ('slot', idx, current, m.group(1), m.group(2))
 
 
 def _parse_voice_args(voice_type: str, args_str: str) -> Instrument:
@@ -396,41 +429,22 @@ def _safe_int(s: str) -> int:
 def parse_voice_groups(filepath: str) -> dict[str, Voicegroup]:
     """Parse voice_groups.inc into {name: Voicegroup}."""
     voicegroups: dict[str, Voicegroup] = {}
-    current_vg: Optional[Voicegroup] = None
-    slot_index = 0
 
     with open(filepath, 'r', encoding='utf-8') as f:
-        for line in f:
-            stripped = line.strip()
-            # Remove comments
-            code = stripped.split('@')[0].strip()
-            if not code:
-                continue
+        lines = f.read().split('\n')   # universal newlines, as the writer splits
 
-            # Check for voicegroup label
-            m = _RE_VG_LABEL.match(code)
-            if m:
-                vg_name = m.group(1)
-                # Extract number from name
-                num_match = re.search(r'(\d+)$', vg_name)
-                vg_num = int(num_match.group(1)) if num_match else 0
-
-                current_vg = Voicegroup(name=vg_name, number=vg_num)
-                voicegroups[vg_name] = current_vg
-                slot_index = 0
-                continue
-
-            # Check for voice macro
-            m = _RE_VOICE_LINE.match(code)
-            if m and current_vg is not None:
-                voice_type = m.group(1)
-                args_str = m.group(2)
-
-                if voice_type in VOICE_MACRO_TYPES:
-                    inst = _parse_voice_args(voice_type, args_str)
-                    inst.slot_index = slot_index
-                    current_vg.instruments.append(inst)
-                    slot_index += 1
+    for entry in scan_voice_group_lines(lines):
+        if entry[0] == 'label':
+            vg_name = entry[2]
+            num_match = re.search(r'(\d+)$', vg_name)
+            vg_num = int(num_match.group(1)) if num_match else 0
+            voicegroups[vg_name] = Voicegroup(name=vg_name, number=vg_num)
+        elif entry[0] == 'slot':
+            _, _, vg_name, voice_type, args_str = entry
+            vg = voicegroups[vg_name]
+            inst = _parse_voice_args(voice_type, args_str)
+            inst.slot_index = len(vg.instruments)
+            vg.instruments.append(inst)
 
     return voicegroups
 

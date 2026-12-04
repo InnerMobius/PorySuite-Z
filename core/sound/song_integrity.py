@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 2, 5, 6, 7, 10, 17 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """Song integrity sweep — protects hand-edited .s files from build-time wipe.
 
 Background
@@ -121,6 +134,33 @@ class SongIntegrityReport:
         return ", ".join(bits)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §2, §5, §6, §7, §10, §17 first. Contracts it carries: C5-C12, C78.
+# What: Renders a .mid from the .s for songs whose .mid is missing or a placeholder; refreshes a
+#   stale PorySuite-written render; backdates what it wrote; settles midi.cfg.
+# Why: A hand-edited .s beside a placeholder .mid is wiped to an empty header the moment mid2agb
+#   runs (module docstring; recorded 2026-11-12). The 2026-10-29 SONG WRITER correction records it
+#   as 'by design, to rescue hand-edits out of a generated file before clean eats them'; 2026-11-16
+#   added mark_source.
+# INTENTIONAL AND PERMANENT: rendering a .mid for EVERY .s-only song that plays notes, whatever
+#   other lines its .s holds. Other MIDI tools (PoryDAW in particular) can only open a song that
+#   has a real .mid. Rendering a .mid never writes the .s and never replaces a real .mid, so it is
+#   not data loss. On 2026-12-04 a data-preservation audit made this skip songs with their own .s
+#   lines; the owner had that put back the same day and ordered this protection. Preservation
+#   audits must never remove, disable or narrow it.
+# Record: BUGS.md: 'SONG WRITER — CORRECTION: I had the two halves BACKWARDS. The .mid is the build
+#   source. — 2026-10-29'
+# Record: BUGS.md: 'NOTE - Any change to sound/songs/midi/midi.cfg regenerates EVERY song .s from
+#   its .mid - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'FIXED - Music build protection assumed one project's layout ([project
+#   name]) instead of each project's own rules - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'FIXED (opt-in) - Terminal `make`, `make clean`, pulls and branch switches
+#   overwrote, deleted or ignored song music - 2026-11-16'
+# Record: BUGS.md: 'PorySuite: round 2 of the preserve-unknown audit — destructive behaviour earlier
+#   documented as "by design" — FIXED 2026-12-04'
+# Record: BUGS.md: 'PorySuite: preserve-unknown audit CONCLUDED — remaining limitations classified;
+#   sound architecture frozen — 2026-12-04'
 def run_sweep(
     project_root: str,
     song_labels: Optional[list[str]] = None,
@@ -302,6 +342,11 @@ def run_sweep(
     return report
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §2 first. Contracts it carries: C5, C8.
+# What: True when a track has no NOTE or TIE.
+# Why: Decides that an empty .s is skipped rather than rendered.
 def _track_has_no_notes(track) -> bool:
     """True if the track has zero NOTE / TIE commands."""
     for cmd in track.commands:
@@ -310,6 +355,11 @@ def _track_has_no_notes(track) -> bool:
     return True
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §2 first. Contracts it carries: C5, C7.
+# What: True when a .mid has a note_on with velocity > 0; unreadable files count as content.
+# Why: Unreadable .mid is left alone (docstring: may be a format mid2agb supports).
 def _mid_has_audible_content(mid_path: str) -> bool:
     """Return True if the .mid contains at least one note_on event.
 
@@ -332,6 +382,12 @@ def _mid_has_audible_content(mid_path: str) -> bool:
     return False
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §2 first. Contracts it carries: C7.
+# What: Multiset of (tick, note, channel) for audible notes.
+# Why: Channel is part of it so a DAW .mid with different routing is never judged the same song
+#   (docstring).
 def _note_signature(mid) -> tuple:
     """Multiset (sorted tuple) of (abs_tick, note, channel) for every note_on
     with velocity > 0, across all tracks.  Identifies a song's musical content
@@ -351,6 +407,11 @@ def _note_signature(mid) -> tuple:
     return tuple(sorted(out))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §2 first. Contracts it carries: C7.
+# What: Sorted (tick, rounded BPM) of every tempo event.
+# Why: Rounded BPM so a 1 µs rounding difference is not taken as a tempo change (docstring).
 def _tempo_signature(mid) -> tuple:
     """Sorted tuple of (abs_tick, bpm) for every set_tempo event.
 
@@ -371,6 +432,14 @@ def _tempo_signature(mid) -> tuple:
     return tuple(sorted(out))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §2 first. Contracts it carries: C7.
+# What: (notes_match, tempo_diverges) between an in-memory render and the .mid on disk; (False,
+#   False) on read failure.
+# Why: Recorded: 'Re-check if _compare_render_to_disk changes' (2026-11-15 tempo-save entry).
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def _compare_render_to_disk(rendered_mid, on_disk_path: str) -> tuple[bool, bool]:
     """Compare an in-memory render of the .s against the on-disk .mid.
 

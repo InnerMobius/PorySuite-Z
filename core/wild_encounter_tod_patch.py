@@ -11,7 +11,10 @@ What it installs
 - `src/data/wild_encounters.json.txt` (REPLACED, guarded): the encounter
   codegen template, extended to expand a `time_of_day` array into N per-phase
   tables + N consecutive headers. Proven to produce byte-identical output to the
-  stock template for every non-time map, so replacing it is safe.
+  stock template for every non-time map, so replacing it is safe — and it is
+  only replaced while it IS the stock template. A project that changed its
+  template (extra encounter types, fields, comments) is refused with a message
+  and nothing is written.
 - `src/data/wild_encounters_tod_slots.h` (GENERATED): the phase→slot map, as
   designated initialisers keyed by the project's own phase enum, plus
   `WILD_TOD_PHASE_COUNT`. Regenerated from the capability each apply.
@@ -28,6 +31,7 @@ so the two never collide.
 
 from __future__ import annotations
 
+import hashlib
 import os
 
 from core.time_of_day import TimeOfDayCapability
@@ -40,6 +44,10 @@ _TEMPLATE_REL = os.path.join("src", "data", "wild_encounters.json.txt")
 _ENGINE_REL = os.path.join("src", "wild_encounter.c")
 
 _TOD_MARKER = "time_of_day"          # present in the patched template
+# sha256 of upstream pokefirered's stock wild_encounters.json.txt (LF newlines):
+# the only template the bundled time-of-day copy may replace.
+_STOCK_TEMPLATE_SHA256 = (
+    "3f0cf0545b0362bef7a81ebbebedd54fee58e37592d718ebf98ab7cfcfd74119")
 _INCLUDE_MARK = "wild_encounters_tod_slots.h"
 _BRANCH_MARK = "PORYSUITE-TOD-BEGIN"
 
@@ -146,6 +154,21 @@ def apply(project_dir: str, cap: TimeOfDayCapability) -> bool:
     if not cap.present:
         raise TodPatchError("project has no time-of-day system; nothing to do")
 
+    # The template is checked before anything is written: replacing a template
+    # the project changed would delete its own encounter types and fields.
+    tmpl_path = os.path.join(project_dir, _TEMPLATE_REL)
+    tmpl_text = _read(tmpl_path)
+    replace_template = _TOD_MARKER not in tmpl_text
+    if replace_template and hashlib.sha256(
+            tmpl_text.replace("\r\n", "\n").encode(
+                "utf-8", "surrogateescape")).hexdigest() != _STOCK_TEMPLATE_SHA256:
+        raise TodPatchError(
+            "src/data/wild_encounters.json.txt is not the stock encounter "
+            "template (the project has changed it), so PorySuite-Z did not "
+            "replace it with its time-of-day version and wrote nothing. Add "
+            "the time-of-day sections to the template by hand, or restore the "
+            "stock template, to use time-of-day encounters.")
+
     wrote = False
 
     # 1. slot header — always (re)written; it must match the current phases.
@@ -155,10 +178,8 @@ def apply(project_dir: str, cap: TimeOfDayCapability) -> bool:
         _write(slot_path, slot_text)
         wrote = True
 
-    # 2. template — replace with the tod-capable one, unless already patched.
-    tmpl_path = os.path.join(project_dir, _TEMPLATE_REL)
-    tmpl_text = _read(tmpl_path)
-    if _TOD_MARKER not in tmpl_text:
+    # 2. template — replace the stock one with the tod-capable one.
+    if replace_template:
         _write(tmpl_path, _read(_RES))
         wrote = True
 

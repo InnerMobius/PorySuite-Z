@@ -38,6 +38,8 @@ Game source is only ever edited through this patcher, never by hand.
 import os
 import re
 
+from core.text_coloring_patch import c_block_end
+
 
 def _read(path):
     with open(path, "r", encoding="utf-8") as f:
@@ -55,60 +57,71 @@ def _camel(const):
     return "".join(p.capitalize() for p in base.lower().split("_"))
 
 
-def _remove_ifdef_block_containing(text, needle):
-    """Delete the ``#if … #endif`` block (incl. any ``#elif`` arms) that contains
-    *needle*. Returns (new_text, changed). Index-based — robust to the two-arm
-    ``#if FIRERED / #elif LEAFGREEN / #endif`` shape that wraps the stat arrays."""
+_COND_RE = re.compile(r"^[ \t]*#[ \t]*(if|ifdef|ifndef|elif|else|endif)\b[^\n]*\n?",
+                      re.MULTILINE)
+
+
+def _remove_ifdef_block_containing(text, needle, owned_re):
+    """Delete the ``#if … #endif`` block (incl. any ``#elif`` arms) that most
+    closely ENCLOSES *needle*. Returns (new_text, changed).
+
+    Only deleted when the block holds nothing but *owned_re* matches (the
+    legacy arrays this patcher retires), comments and blank lines — so a
+    block that does not enclose the needle, or one the project also put its
+    own code in, is never touched."""
     idx = text.find(needle)
     if idx < 0:
         return text, False
-    start = text.rfind("\n#if", 0, idx)
-    if start < 0:
-        return text, False
-    start += 1  # keep the newline before #if
-    # Walk forward honouring nesting to find the matching #endif.
-    depth = 0
-    i = start
-    end = -1
-    for m in re.finditer(r"^#(if|ifdef|ifndef|endif)\b", text[start:], re.MULTILINE):
+    stack = []                       # start offsets of open #if lines
+    block = None
+    for m in _COND_RE.finditer(text):
         kind = m.group(1)
-        pos = start + m.start()
         if kind in ("if", "ifdef", "ifndef"):
-            depth += 1
-        elif kind == "endif":
-            depth -= 1
-            if depth == 0:
-                end = start + m.end()
+            stack.append(m.start())
+        elif kind == "endif" and stack:
+            start = stack.pop()
+            if start < idx < m.start() and block is None:
+                block = (start, m.end())
                 break
-    if end < 0:
-        return text, False
-    # consume one trailing newline so we don't leave a blank gap
-    if end < len(text) and text[end] == "\n":
-        end += 1
+    if block is None:
+        return text, False           # the needle is not inside any #if
+    start, end = block
+    rest = owned_re.sub("", _COND_RE.sub("", text[start:end]))
+    rest = re.sub(r"/\*.*?\*/|//[^\n]*", "", rest, flags=re.DOTALL)
+    if rest.strip():
+        return text, False           # the project's own code shares the block
     return text[:start] + text[end:], True
 
 
 def _remove_c_function(text, signature_re):
-    """Delete a C function whose signature matches *signature_re* through its
-    closing brace at column 0 (``\\n}``). Returns (new_text, changed)."""
-    m = re.search(signature_re, text)
-    if not m:
-        return text, False
-    start = m.start()
-    # find the function body's closing brace at column 0
-    body = text.find("\n{", m.end() - 1)
-    if body < 0:
-        return text, False
-    close = text.find("\n}", body + 2)
-    if close < 0:
-        return text, False
-    end = close + 2
-    if end < len(text) and text[end] == "\n":
-        end += 1
-    # also drop a leading blank line left dangling
-    while start > 0 and text[start - 1] == "\n" and (start < 2 or text[start - 2] == "\n"):
-        start -= 1
-    return text[:start] + text[end:], True
+    """Delete the C function DEFINITION whose signature matches *signature_re*
+    (a prototype ending in ``;`` is not a definition and is skipped), through
+    the brace that closes its body. Returns (new_text, changed)."""
+    for m in re.finditer(signature_re, text):
+        paren = text.find("(", m.start())
+        depth, i = 0, paren
+        while i < len(text):
+            if text[i] == "(":
+                depth += 1
+            elif text[i] == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            i += 1
+        after = re.match(r"\s*\{", text[i + 1:])
+        if not after:
+            continue                 # a prototype / call, not the definition
+        end = c_block_end(text, i + 1 + after.end() - 1)
+        if end is None:
+            return text, False
+        start = m.start()
+        if end < len(text) and text[end] == "\n":
+            end += 1
+        # also drop a leading blank line left dangling
+        while start > 0 and text[start - 1] == "\n" and (start < 2 or text[start - 2] == "\n"):
+            start -= 1
+        return text[:start] + text[end:], True
+    return text, False
 
 
 def strip_legacy_forme(project_root, species_const):
@@ -134,10 +147,13 @@ def strip_legacy_forme(project_root, species_const):
         orig = t
 
         # 1) the s<Camel>BaseStats #if/#elif/#endif block (the per-forme stats)
-        t, _ = _remove_ifdef_block_containing(t, stat_sym)
+        t, _ = _remove_ifdef_block_containing(
+            t, stat_sym, re.compile(
+                rf"static const u16 {re.escape(stat_sym)}\[\][ \t]*=\s*\{{[^}}]*\}};"))
 
         # 2) Get<Camel>Stat static prototype + definition
-        t = re.sub(rf"static u16 {re.escape(get_fn)}\([^;]*\);\n", "", t, count=1)
+        t = re.sub(rf"static u16 {re.escape(get_fn)}\([^;{{]*\);[ \t]*(?://[^\n]*)?\n",
+                   "", t, count=1)
         t, _ = _remove_c_function(t, rf"static u16 {re.escape(get_fn)}\(")
 
         # 3) the five GetMonData callers:
@@ -260,13 +276,17 @@ def _collapse_base_graphics(project_root, camel):
         return False
     t = _read(p)
     foot = rf"const u8 gMonFootprint_{re.escape(camel)}\[\][^\n]*\n"
+    # An arm body never contains a conditional line of its own, so the match
+    # cannot start at an earlier, unrelated #if and swallow it.
+    line = r"(?![ \t]*#[ \t]*(?:if|ifdef|ifndef|elif|else|endif)\b)[^\n]*\n"
     pat = re.compile(
-        r"#if(?:def)?[^\n]*\n"
-        r"((?:[^\n]*\n)*?" + foot + r")"   # arm 1 body (group 1), up to its footprint
+        r"^#if(?:def)?[^\n]*\n"
+        r"((?:" + line + r")*?" + foot + r")"   # arm 1 body (group 1), up to its footprint
         r"#endif\n+"
         r"#if(?:def)?[^\n]*\n"
-        r"(?:[^\n]*\n)*?" + foot +         # arm 2 body (discarded)
-        r"#endif\n"
+        r"(?:" + line + r")*?" + foot +         # arm 2 body (discarded)
+        r"#endif\n",
+        re.MULTILINE,
     )
     m = pat.search(t)
     if not m:

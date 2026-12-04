@@ -553,7 +553,8 @@ def _open_abilities(root):
     win.abilities_tab.data_changed.connect(win._on_ability_edited)
     _bind(win, "load_abilities_editor", "save_abilities_editor",
           "_write_abilities_constants", "_write_abilities_text",
-          "_staged_rename_for", "_cancel_staged_rename")
+          "_staged_rename_for", "_cancel_staged_rename",
+          "_record_flush_errors")
     with _quiet():
         win.load_abilities_editor()
     win.edited.clear()

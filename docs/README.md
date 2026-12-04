@@ -366,6 +366,12 @@ Move whole maps **between two pokefirered decomp projects** — something poryma
 
 ---
 
+### Project Plugins (your own editors)
+
+A project can carry editor pages of its own in a `porysuite_plugins` folder at its top level, versioned with the project. They appear as extra toolbar buttons only while that project is open, join Save All, the unsaved-changes prompt and F5 like any built-in editor, and are unloaded when the project closes. PorySuite-Z never ships or updates them, and asks before running any of them (remembered per project, asked again if the plugin's code changes unless you tick "Don't ask again"). A broken plugin is reported in **Tools → Project Plugins** and never takes the app down. A plugin can also link its editor and EVENTide both ways: a script line it lists can open in EVENTide with that command selected, and it can add entries to EVENTide's command right-click menu that jump to its own page. How to write one: `docs/PROJECT_PLUGINS.md`, with a complete example in `docs/examples/map_notes/`.
+
+---
+
 ## Menus
 
 ### File
@@ -413,6 +419,7 @@ Move whole maps **between two pokefirered decomp projects** — something poryma
 | Remove Unown Letter-Form System... | -- | Strip the Unown letter-form mechanism from the project's game source, turning the mon that used it into a normal single-sprite mon. Does nothing on a project that doesn't use the system. |
 | Export Full Dex Sheet... | -- | Write one large PNG of every species — front sprite, back sprite, menu icon, type badges, and name — into the project folder. Asks how many species to put in each row. See below. |
 | Repair Map Script Damage... | -- | Check every map's `scripts.inc` for damage left by older EVENTide builds and offer to repair it. Lists exactly what it found, and which lines, before anything is written. Safe to run twice. See below. |
+| Project Plugins... | -- | Editor plugins that belong to the open project (its `porysuite_plugins` folder): what each one is, whether it runs, why not, and your approval for each. A project's plugin never runs until you approve it for that project. See **Project Plugins** below. |
 | Open Terminal | Ctrl+T | Open a terminal in the project directory. |
 | Settings... | -- | Open the settings dialog (see **Settings** below). |
 | Install / Update Porymap... | -- | Download, patch, and build the bundled Porymap (see **Porymap Integration** below). Label changes to **Re-patch Porymap** if an existing install lost its patches. |

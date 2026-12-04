@@ -775,6 +775,8 @@ class TileAnimEditorWidget(QWidget):
 
     modified = pyqtSignal()
 
+    _DIRTY_SS = "QGroupBox { border: 1px solid #ffb74d; border-radius: 4px; }"
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self._project_dir: str = ""
@@ -800,6 +802,12 @@ class TileAnimEditorWidget(QWidget):
         # (anim, values)}. Keyed by identity rather than name so two
         # animations sharing a name cannot overwrite each other's edits.
         self._pending_props: dict = {}
+        # Palette edits staged until Save (or dropped by F5), keyed by the
+        # tileset palette file they belong to: {pal_path: {"colors": [...],
+        # "frames": [frame png paths], "ts": (type, name), "slot": n}}. A
+        # swatch edit used to write every frame PNG and the .pal at once, so
+        # neither Save nor F5 could take it back.
+        self._pending_palettes: dict = {}
 
         self._build_ui()
 
@@ -1031,6 +1039,8 @@ class TileAnimEditorWidget(QWidget):
 
         # -- Palette group --
         pal_group = QGroupBox("Palette")
+        # Amber while the shown palette has unsaved edits (Pattern C).
+        self._pal_group = pal_group
         pal_layout = QVBoxLayout(pal_group)
         pal_layout.setContentsMargins(6, 6, 6, 6)
         pal_layout.setSpacing(4)
@@ -1494,6 +1504,7 @@ class TileAnimEditorWidget(QWidget):
         ts_type = "secondary" if ts["is_secondary"] else "primary"
         self._all_palettes = load_tileset_palettes(
             self._project_dir, ts_dir, ts_type)
+        self._overlay_pending_palettes(ts_type, ts_dir)
 
         # Select first animation
         if anims:
@@ -1556,6 +1567,7 @@ class TileAnimEditorWidget(QWidget):
 
         # Re-render frames with selected palette
         self._rerender_frames_with_palette()
+        self._refresh_palette_dirty_frame()
 
         # Set property spinners. Finding 0d: a pending edit staged against
         # THIS animation earlier in the session wins over what is on disk, so
@@ -2012,9 +2024,21 @@ class TileAnimEditorWidget(QWidget):
             self._pending_props.pop(id(anim), None)
 
     def discard_pending_props(self) -> None:
-        """Drop every staged property edit (F5 / revert-to-disk)."""
+        """Drop every staged edit — properties AND palettes — and the amber
+        palette frame (F5 / revert-to-disk)."""
         self._pending_props = {}
+        self._pending_palettes = {}
         self._dirty = False
+        self._pal_group.setStyleSheet("")
+
+    def load(self, project_dir: str = "") -> None:
+        """F5 / revert-to-disk: drop every staged edit, then re-read the
+        tilesets, animations, frames and palettes from disk."""
+        self.discard_pending_props()
+        if project_dir:
+            self._project_dir = project_dir
+        if self._project_dir:
+            self._load_data()
 
     def has_unsaved_changes(self) -> bool:
         """True when any animation has property changes not yet written.
@@ -2024,7 +2048,7 @@ class TileAnimEditorWidget(QWidget):
         the one you had edited.
         """
         self._capture_pending_props()
-        return bool(self._pending_props)
+        return bool(self._pending_props) or bool(self._pending_palettes)
 
     def flush_to_disk(self) -> tuple:
         """Write pending property changes to C source.
@@ -2049,6 +2073,15 @@ class TileAnimEditorWidget(QWidget):
             errors.extend(errs)
             if not errs:
                 self._pending_props.pop(id(staged_anim), None)
+
+        # Staged palette edits: the slot .pal + the frames they were made for.
+        for pal_path in list(self._pending_palettes):
+            errs = self._write_staged_palette(pal_path)
+            if errs:
+                errors.extend(errs)
+            else:
+                ok += 1
+        self._refresh_palette_dirty_frame()
 
         if ok > 0 or not errors:
             self._dirty = False
@@ -2147,6 +2180,7 @@ class TileAnimEditorWidget(QWidget):
         # Re-render frames with new palette
         self._rerender_frames_with_palette()
         self._refresh_display()
+        self._refresh_palette_dirty_frame()
 
     def _apply_display_palette(self, colors: List[Color]) -> None:
         """Set the working palette and re-render the previews WITHOUT writing to
@@ -2262,66 +2296,126 @@ class TileAnimEditorWidget(QWidget):
         self._apply_display_palette(list(pals[s]))
 
     def _on_palette_changed(self):
-        """User edited a palette swatch -- apply to all frame PNGs."""
+        """User edited a palette swatch -- stage it until Save."""
         if self._loading or not self._current_anim:
             return
         new_colors = self._pal_row.colors()
         self._palette_colors = new_colors
-        self._apply_palette_to_frames(new_colors)
+        self._stage_palette(new_colors)
 
-    def _apply_palette_to_frames(self, colors: List[Color]):
-        """Write the palette into all frame PNGs for this animation."""
-        if not self._current_anim:
-            return
+    def _palette_file_for(self, ts_type: str, ts_name: str, slot: int) -> str:
+        return os.path.join(
+            self._project_dir, "data", "tilesets", ts_type, ts_name,
+            "palettes", f"{slot:02d}.pal")
 
-        # Build Qt color table
-        ct = []
-        for i, (r, g, b) in enumerate(colors[:16]):
-            if i == 0:
-                ct.append(qRgba(r, g, b, 0))  # index 0 = transparent
-            else:
-                ct.append(qRgba(r, g, b, 255))
-
+    def _current_palette_file(self) -> str:
         anim = self._current_anim
-
-        for i, frame in enumerate(anim.frames):
-            if not os.path.isfile(frame.png_path):
-                continue
-            img = QImage(frame.png_path)
-            if img.isNull():
-                continue
-            if img.format() != QImage.Format.Format_Indexed8:
-                continue
-            img.setColorTable(ct)
-            img.save(frame.png_path, "PNG")
-            if i < len(self._frame_images):
-                self._frame_images[i] = img
-                self._frame_pixmaps[i] = QPixmap.fromImage(img)
-
-        # Also update the palette slot .pal file
         slot = self._palette_slot_combo.currentIndex()
-        if slot >= 0 and self._current_anim:
-            ts = self._current_anim
-            pal_dir = os.path.join(
-                self._project_dir, "data", "tilesets",
-                ts.tileset_type, ts.tileset_name, "palettes")
-            pal_path = os.path.join(pal_dir, f"{slot:02d}.pal")
-            if os.path.isdir(pal_dir):
-                write_jasc_pal(pal_path, colors)
-                # Update cached palette
-                if slot < len(self._all_palettes):
-                    self._all_palettes[slot] = list(colors)
+        if anim is None or slot < 0 or not self._project_dir:
+            return ""
+        return self._palette_file_for(
+            anim.tileset_type, anim.tileset_name, slot)
 
+    def _stage_palette(self, colors: List[Color]) -> None:
+        """Hold a palette edit in memory for the current animation's slot.
+
+        Nothing is written: the preview shows it at once, Save writes the
+        tileset's slot .pal and bakes the colours into this animation's frame
+        PNGs (``_write_staged_palette``), and F5 (``load``) drops it.
+        """
+        anim = self._current_anim
+        pal_path = self._current_palette_file()
+        if anim is None or not pal_path:
+            return
+        slot = self._palette_slot_combo.currentIndex()
+        staged = self._pending_palettes.setdefault(pal_path, {
+            "colors": [], "frames": [],
+            "ts": (anim.tileset_type, anim.tileset_name), "slot": slot,
+        })
+        staged["colors"] = list(colors)
+        for frame in anim.frames:
+            if frame.png_path not in staged["frames"]:
+                staged["frames"].append(frame.png_path)
+        if slot < len(self._all_palettes):
+            self._all_palettes[slot] = list(colors)
+        self._rerender_frames_with_palette()
         self._refresh_display()
+        self._refresh_palette_dirty_frame()
         self._dirty = True
         self.modified.emit()
+
+    def _refresh_palette_dirty_frame(self) -> None:
+        """Amber palette group while the palette shown has unsaved edits."""
+        dirty = self._current_palette_file() in self._pending_palettes
+        self._pal_group.setStyleSheet(self._DIRTY_SS if dirty else "")
+
+    def _overlay_pending_palettes(self, ts_type: str, ts_name: str) -> None:
+        """Show staged edits for this tileset in place of the disk palettes
+        (switching tilesets re-reads them from disk)."""
+        for staged in self._pending_palettes.values():
+            if staged["ts"] == (ts_type, ts_name) \
+                    and 0 <= staged["slot"] < len(self._all_palettes):
+                self._all_palettes[staged["slot"]] = list(staged["colors"])
+
+    def _write_staged_palette(self, pal_path: str) -> List[str]:
+        """Write one staged palette: the slot .pal and the colour table of
+        each frame PNG it was edited for. Returns error strings.
+
+        Only the entries the palette row shows change. A frame whose colour
+        table is longer than 16 keeps the rest (cutting it to 16 left pixels
+        pointing past the end), a shorter one keeps its length, a frame whose
+        colours already match is not rewritten, and a frame that is not an
+        indexed PNG is left alone (there is no colour table to bake into).
+        """
+        staged = self._pending_palettes.get(pal_path)
+        if not staged:
+            return []
+        colors = staged["colors"]
+        errors: List[str] = []
+        ct = [qRgba(r, g, b, 0 if i == 0 else 255)
+              for i, (r, g, b) in enumerate(colors[:16])]
+        written: Dict[str, QImage] = {}
+        for png_path in staged["frames"]:
+            if not os.path.isfile(png_path):
+                continue
+            img = QImage(png_path)
+            if img.isNull() or img.format() != QImage.Format.Format_Indexed8:
+                continue
+            orig = list(img.colorTable())
+            new_ct = list(orig)
+            for k in range(min(len(ct), len(orig))):
+                new_ct[k] = ct[k]
+            if all((a & 0xFFFFFF) == (b & 0xFFFFFF)
+                   for a, b in zip(orig, new_ct)):
+                continue
+            img.setColorTable(new_ct)
+            if img.save(png_path, "PNG"):
+                written[os.path.normcase(png_path)] = img
+            else:
+                errors.append(f"palette: could not write "
+                              f"{os.path.basename(png_path)}")
+        if os.path.isdir(os.path.dirname(pal_path)):
+            if not write_jasc_pal(pal_path, colors):
+                errors.append(
+                    f"palette: could not write {os.path.basename(pal_path)}")
+        # Frames on screen now carry the written colour table.
+        anim = self._current_anim
+        if anim is not None and written:
+            for i, frame in enumerate(anim.frames):
+                img = written.get(os.path.normcase(frame.png_path))
+                if img is not None and i < len(self._frame_images):
+                    self._frame_images[i] = img
+        if not errors:
+            self._pending_palettes.pop(pal_path, None)
+        return errors
 
     def _bake_palette_to_frames(self):
         """Explicitly write the current palette into every frame image on disk.
 
         The preview renders the live/edited palette, but each frame PNG keeps
         the palette last baked into it, so an external editor shows stale
-        colours. This forces them into sync.
+        colours. This forces them into sync now (it is the one palette action
+        that writes immediately; plain swatch edits wait for Save).
         """
         if not self._current_anim:
             QMessageBox.information(self, "Bake Palette",
@@ -2340,9 +2434,13 @@ class TileAnimEditorWidget(QWidget):
                 indexed += 1
             else:
                 non_indexed += 1
-        # _apply_palette_to_frames writes the color table into each indexed frame
-        # PNG (and the slot .pal), then refreshes + marks dirty.
-        self._apply_palette_to_frames(colors)
+        self._palette_colors = list(colors)
+        self._stage_palette(colors)
+        errors = self._write_staged_palette(self._current_palette_file())
+        self._refresh_palette_dirty_frame()
+        if errors:
+            QMessageBox.warning(self, "Bake Palette", "\n".join(errors))
+            return
         msg = (f"Baked the current palette into {indexed} frame image(s).\n\n"
                f"Opening them in an external editor (e.g. GIMP) now shows these "
                f"colours.")
@@ -2462,7 +2560,7 @@ class TileAnimEditorWidget(QWidget):
         return True
 
     def _import_pal(self):
-        """Import a JASC .pal file and apply to all frames."""
+        """Import a JASC .pal file; staged for all frames until Save."""
         if not self._current_anim:
             return
         start_dir = self._current_anim.anim_dir or ""
@@ -2482,13 +2580,14 @@ class TileAnimEditorWidget(QWidget):
         self._loading = False
 
         self._palette_colors = colors
-        self._apply_palette_to_frames(colors)
+        self._stage_palette(colors)
 
         QMessageBox.information(
             self, "Palette Imported",
             f"Loaded {min(16, len(colors))} colors from:\n"
             f"{os.path.basename(path)}\n\n"
-            f"Applied to {self._current_anim.frame_count} frames.")
+            f"Shown on {self._current_anim.frame_count} frames now; Save "
+            f"writes it to the frames and the tileset palette.")
 
     def _export_pal(self):
         """Export the current palette as a JASC .pal file."""
@@ -2502,7 +2601,7 @@ class TileAnimEditorWidget(QWidget):
         if not path:
             return
 
-        ok = write_jasc_pal(path, self._palette_colors)
+        ok = write_jasc_pal(path, self._palette_colors, merge=False)
         if ok:
             QMessageBox.information(
                 self, "Palette Exported",
@@ -2576,13 +2675,14 @@ class TileAnimEditorWidget(QWidget):
         self._loading = False
 
         self._palette_colors = colors
-        self._apply_palette_to_frames(colors)
+        self._stage_palette(colors)
 
         QMessageBox.information(
             self, "Palette Imported",
             f"Extracted {n_used} colors from:\n"
             f"{os.path.basename(path)}\n\n"
-            f"Applied to {self._current_anim.frame_count} frames.")
+            f"Shown on {self._current_anim.frame_count} frames now; Save "
+            f"writes it to the frames and the tileset palette.")
 
     # ------------------------------------------------------------------
     #  Add / Remove Animation
@@ -3310,10 +3410,13 @@ class TileAnimEditorWidget(QWidget):
             return
 
         frame = anim.frames[frame_idx]
+        uses = list(getattr(anim, 'frame_order', [])).count(frame_idx)
         reply = QMessageBox.question(
             self, "Delete Frame",
             f"Remove frame {frame_idx} from tileset_anims.c?\n\n"
             f"File: {os.path.basename(frame.png_path)}\n\n"
+            + (f"The animation plays this frame {uses} times; every one of "
+               f"them is removed.\n\n" if uses > 1 else "") +
             f"The PNG file will NOT be deleted -- only the C source\n"
             f"references are removed.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)

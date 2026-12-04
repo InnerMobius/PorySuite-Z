@@ -506,7 +506,9 @@ def add_frame_to_anim(project_dir: str, anim: TileAnimation,
 
 def remove_frame_from_anim(project_dir: str, anim: TileAnimation,
                            frame_idx: int) -> bool:
-    """Remove a frame from an animation in tileset_anims.c.
+    """Remove a frame (``anim.frames[frame_idx]``, a unique frame) from an
+    animation in tileset_anims.c: every slot of the animation's sequence that
+    plays it, and its INCBIN line when nothing else uses it.
 
     Does NOT delete the PNG file — only removes the C references.
     The user can delete the file manually from Explorer.
@@ -523,28 +525,51 @@ def remove_frame_from_anim(project_dir: str, anim: TileAnimation,
     if not os.path.isfile(src_path):
         return False
 
-    with open(src_path, "r", encoding="utf-8", errors="replace") as f:
+    # newline='' keeps the file's own line endings on the rewrite.
+    with open(src_path, "r", encoding="utf-8", errors="replace", newline="") as f:
         source = f.read()
 
-    # 1. Remove the INCBIN_U16 line for this frame
-    incbin_pattern = re.compile(
-        r'^static\s+const\s+u16\s+' + re.escape(frame.var_name)
-        + r'\[\].*?;\s*\n',
-        re.MULTILINE
-    )
-    source = incbin_pattern.sub('', source, count=1)
-
-    # 2. Remove from frame array (handle trailing/leading commas)
+    # 1. Remove EVERY use of this frame from THIS animation's array -- a
+    # frame can be listed more than once (vanilla CeladonGym_Flowers is
+    # {F0, F1, F2, F1}). `frame_idx` is a unique frame, not a sequence slot.
+    # Only this array is edited; a search over the whole file used to remove
+    # the frame's first mention anywhere.
+    var = frame.var_name
     arr_name = f"sTilesetAnims_{anim.anim_id}"
-    # Remove the var from the array, handling commas
-    # Pattern: var_name followed by comma, or comma followed by var_name
-    source = re.sub(
-        re.escape(frame.var_name) + r'\s*,\s*', '', source, count=1
-    ) if frame_idx < len(anim.frames) - 1 else re.sub(
-        r',\s*' + re.escape(frame.var_name), '', source, count=1
-    )
+    arr_re = re.compile(
+        r'(static\s+const\s+u16\s+\*\s*const\s+' + re.escape(arr_name)
+        + r'\[\]\s*=\s*\{)(.*?)(\}\s*;)', re.DOTALL)
+    m = arr_re.search(source)
+    if not m:
+        return False
+    elems = re.split(r',', m.group(2))
 
-    with open(src_path, "w", encoding="utf-8", newline="\n") as f:
+    def _is_var(text: str) -> bool:
+        bare = re.sub(r'//[^\r\n]*|/\*.*?\*/', '', text, flags=re.DOTALL)
+        return bare.strip() == var
+
+    removed = [_is_var(e) for e in elems]
+    kept = [e for e, rm in zip(elems, removed) if not rm]
+    if not any(removed) or not any(re.search(r'\w', e) for e in kept):
+        return False
+    body = ','.join(kept)
+    if removed[-1]:
+        # The last element had no comma after it: keep the line break that
+        # followed it, and drop the comma that now ends the list instead.
+        body += elems[-1][len(elems[-1].rstrip()):]
+    source = source[:m.start(2)] + body + source[m.end(2):]
+
+    # 2. Remove the frame's INCBIN_U16 only when nothing else uses it any
+    # more -- another animation may share the graphic, and a dangling
+    # reference does not build.
+    incbin_pattern = re.compile(
+        r'^static\s+const\s+u16\s+' + re.escape(var) + r'\[\].*?;[ \t]*\r?\n',
+        re.MULTILINE)
+    without = incbin_pattern.sub('', source, count=1)
+    if not re.search(r'\b' + re.escape(var) + r'\b', without):
+        source = without
+
+    with open(src_path, "w", encoding="utf-8", newline="") as f:
         f.write(source)
     return True
 

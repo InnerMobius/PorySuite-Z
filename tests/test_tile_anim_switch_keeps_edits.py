@@ -65,6 +65,10 @@ def _viewer():
             self._loading = False
             self._dirty = False
             self._pending_props = {}
+            # Staged palette edits (round 2) are part of the same state.
+            self._pending_palettes = {}
+            self._pal_group = type(
+                "_Group", (), {"setStyleSheet": lambda _s, _ss: None})()
             self._current_anim = None
             self._divisor_spin = _Spin()
             self._start_tile_spin = _Spin()

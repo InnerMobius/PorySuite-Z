@@ -148,6 +148,24 @@ function handleCommand(cmd) {
         utility.log("[PorySuite-Z Bridge] openMap result: " + ok);
         if (!ok) {
             utility.warn("PorySuite-Z: Could not open map '" + cmd.map + "'");
+        } else if (cmd.select) {
+            selectEvent(cmd.select);
         }
+    } else if (cmd.action === "selectEvent" && cmd.select) {
+        selectEvent(cmd.select);
     }
+}
+
+// Select the event PorySuite-Z is showing: cmd.select = {group, index}, the
+// map.json list ("object_events", "coord_events", ...) and its row. Needs a
+// Porymap built with PorySuite-Z's selectEvent patch; an older build just
+// keeps the map open (reinstall from PorySuite-Z's Tools menu to update).
+function selectEvent(sel) {
+    if (typeof map.selectEvent !== "function") {
+        utility.log("[PorySuite-Z Bridge] selectEvent not in this Porymap build");
+        return;
+    }
+    let ok = map.selectEvent(String(sel.group), Number(sel.index));
+    utility.log("[PorySuite-Z Bridge] selectEvent " + sel.group + " #"
+                + sel.index + " result: " + ok);
 }

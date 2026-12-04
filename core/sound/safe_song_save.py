@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 1, 2, 4, 6, 7, 10, 11,
+#   12, 13, 14, 15, 16, 17 of docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or
+#   backwards is intentional and exists for recorded reasons: stock and per-song build rules, git
+#   pulls, Make / Make Modern, Song Build Protection and other MIDI editors (such as PoryDAW) depend
+#   on it. A general bug-fix, audit, data-preservation, compatibility or clean-up request does NOT
+#   authorize changing it. Each protected function below carries its own warning, and
+#   tests/test_music_architecture_contract.py checks both the behaviour and these warnings. If
+#   something here looks wrong, report it to the project owner with evidence and change nothing.
+# ==================================================================================================
 """Validated, all-or-nothing saves for songs that have a real ``.mid`` source.
 
 Why this module exists
@@ -82,6 +95,13 @@ def _read_vlq(data: bytes, i: int) -> tuple[int, int]:
     raise ValueError("variable-length quantity longer than 4 bytes")
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §13 first. Contracts it carries: C62.
+# What: Locates tempo events' 3-byte payloads in a .mid.
+# Why: Patch only the tempo bytes.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def find_tempo_events(data: bytes) -> list[TempoEvent]:
     """Every Set Tempo meta event in a Standard MIDI File, with its byte offset.
 
@@ -144,6 +164,13 @@ def displayed_bpm(usec_per_beat: int) -> int:
     return int(round(60_000_000 / usec_per_beat))
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §13 first. Contracts it carries: C62.
+# What: Scales every tempo by the same factor.
+# Why: Owner's choice: a slow-down stays a slow-down.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def scale_tempos(data: bytes, new_first_bpm: int) -> tuple[bytes, list[tuple[int, int]]]:
     """Return a copy of *data* with every tempo scaled so the FIRST tempo is
     *new_first_bpm* and every later tempo keeps its proportion to it.
@@ -175,6 +202,13 @@ def scale_tempos(data: bytes, new_first_bpm: int) -> tuple[bytes, list[tuple[int
     return bytes(buf), changes
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §13 first. Contracts it carries: C62.
+# What: Proves a tempo edit changed nothing but tempo bytes.
+# Why: Same.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def midi_differences_except_tempo(old: bytes, new: bytes) -> list[str]:
     """Every difference between two MIDI files other than tempo values.
 
@@ -212,11 +246,26 @@ def _no_window() -> dict:
     return {"creationflags": flags} if flags else {}
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §4, §15 first. Contracts it carries: C16.
+# What: The song's mid2agb flags from midi.cfg.
+# Why: The editor must produce exactly what the build would.
 def mid2agb_flags(project_root: str, label: str) -> Optional[list[str]]:
     from core.sound.song_compiler import _flags_for
     return _flags_for(project_root, label)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §4, §2, §7, §11, §12, §13, §14, §15 first. Contracts it carries:
+#   C16, C27, C36, C49-C50, C54, C62, C64, C70.
+# What: Runs the project's own mid2agb with the song's flags in a temp folder and returns the .s
+#   text; never touches the project.
+# Why: Recorded DO-NOT: never write a song file before mid2agb (in a temp folder) and the comparison
+#   have passed; never fall back to PorySuite's own .s writer (2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def render_s_with_mid2agb(project_root: str, label: str, mid_bytes: bytes,
                           flags: Optional[list[str]] = None) -> str:
     """Run the project's own mid2agb on *mid_bytes* in a temporary folder and
@@ -295,7 +344,20 @@ class _HeldEvent:
         self.cmd, self.tick, self.pitch, self.velocity = cmd, tick, pitch, velocity
 
 
-def audible_signature(song, expanded=None) -> dict:
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12, §7, §13 first. Contracts it carries: C54, C27.
+# What: What a song plays, per track, for the save checks and song_sync's music key.
+# Why: The save must refuse if the build does not play what the editor shows.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'Piano Roll: [song] could not be saved — three different TIE/EOT pairings
+#   disagreed — FIXED 2026-11-18'
+# Record: 2026-12-04 protection review: after the audit made the song reader keep values it cannot
+#   work out as UNRESOLVED, the Make check stopped seeing them; count_unresolved=True (used only by
+#   song_sync.music_key) restores Make's earlier result. Proved by
+#   tests/test_preserve_round3_songs.py::test_make_check_still_sees_an_s_with_unresolved_values_as_its_own.
+def audible_signature(song, expanded=None, *, count_unresolved: bool = False) -> dict:
     """Everything the engine plays, per track, grouped by kind.
 
     Built on the same playback walk the MIDI exporter uses (or on *expanded*,
@@ -354,6 +416,17 @@ def audible_signature(song, expanded=None) -> dict:
                 if t == 0 and kind in _STARTING:
                     group = 'starting ' + group
                 put(group, (kind, t, value, getattr(c, 'sub', None), getattr(c, 'arg1', None)))
+            elif kind == 'UNRESOLVED' and count_unresolved:
+                # Only for the Make button's song check (song_sync.music_key).
+                # Before 2026-12-04 the reader turned a value it could not
+                # work out into 0, so an .s holding one never matched a
+                # mid2agb build of its .mid, and Make kept that .s as the
+                # song's own work. The reader now keeps such values as
+                # UNRESOLVED; counting them here keeps Make's established
+                # result exactly. The editor's save checks do NOT count them:
+                # both sides of those comparisons hold the same unresolved
+                # text, and counting it there refuses good saves.
+                put('unresolved', (t, getattr(c, 'sub', None)))
         end = ex.goto_time if ex.goto_time is not None else ex.end_time
         for t0, pitch, vel, t1 in tie_spans(held, end_tick=end):
             put('notes', (t0, pitch, _clamp_velocity(vel), t1 - t0))
@@ -392,6 +465,13 @@ def _signature_before(track_sig: dict, cutoff: int) -> dict:
     return out
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C54.
+# What: Differences between two audible signatures, with per-track allowances.
+# Why: Same.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def signature_differences(before: dict, after: dict, ignore=(),
                           ignore_by_track: Optional[dict] = None) -> list[str]:
     """Plain-English list of what differs between two audible signatures.
@@ -477,6 +557,13 @@ _EQU_PREFIX = re.compile(r"^\s*\.equ\s+(\w+?)_grp\s*,", re.M)
 TEMPO_LINE = re.compile(r"^\s*\.byte\s+TEMPO\s*,")
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12, §7 first. Contracts it carries: C27, C54.
+# What: Assembler-relevant lines (comments/blank lines dropped, internal names normalised).
+# Why: Clone songs whose internal names differ assemble to the same bytes.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def semantic_lines(s_text: str, label: str) -> list[str]:
     """The lines of a song ``.s`` that matter to the assembler.
 
@@ -513,6 +600,14 @@ class SDiff:
         return "; ".join(bits) + (f"; and {more} more" if more > 0 else "")
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12, §11, §13, §14 first. Contracts it carries: C49, C56, C62,
+#   C64.
+# What: Compares the assembler-relevant lines of two .s texts.
+# Why: Used by every staleness check.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def compare_s(old_text: str, new_text: str, label: str) -> SDiff:
     a, b = semantic_lines(old_text, label), semantic_lines(new_text, label)
     d = SDiff(same_length=len(a) == len(b))
@@ -522,10 +617,102 @@ def compare_s(old_text: str, new_text: str, label: str) -> SDiff:
     return d
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §14 first. Contracts it carries: C70.
+# What: (audit) Carries mid2agb's line changes into the disk .s; None when out of step.
+# Why: Round 3.
+# Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+#   and standing rules — FIXED 2026-12-04'
+def carry_changes(disk_text: str, base_text: str, new_text: str, label: str) -> Optional[str]:
+    """What mid2agb changed between two builds (*base_text* -> *new_text*,
+    e.g. before and after a renumbering of the .mid) written into *disk_text*
+    line for line, keeping every line of *disk_text* mid2agb never writes
+    (comments, custom labels and equates, macros) and each changed line's
+    own comment.
+
+    None when that cannot be done exactly: the builds differ in structure, or
+    *disk_text* -- leaving out its own lines -- is not what *base_text*
+    builds (it holds other edits)."""
+    def code_lines(text, own=()):
+        out = []
+        norm = text.replace("\r\n", "\n")
+        for prefix in set(_EQU_PREFIX.findall(norm)):
+            if prefix != label:
+                norm = re.sub(r"\b" + re.escape(prefix) + r"(?=_)", label, norm)
+        for i, line in enumerate(norm.split("\n")):
+            code = line.split("@", 1)[0].rstrip()
+            if code.strip() and i + 1 not in own:
+                out.append((i, code))
+        return out
+    own = {n for n, _t in s_only_lines(disk_text)}
+    disk = code_lines(disk_text, own)
+    base, new = code_lines(base_text), code_lines(new_text)
+    if len(base) != len(new) or [c for _i, c in disk] != [c for _i, c in base]:
+        return None
+    _song, stem = _s_names(disk_text)
+    lines = disk_text.split("\n")
+    for (i, _c), (_j, a), (_k, b) in zip(disk, base, new):
+        if a == b:
+            continue
+        raw = lines[i]
+        cr = "\r" if raw.endswith("\r") else ""
+        body = raw[:-1] if cr else raw
+        code, at, comment = body.partition("@")
+        new_code = b if stem == label else re.sub(r"\b" + re.escape(label) + r"(?=_)", stem, b)
+        gap = code[len(code.rstrip()):] if at else ""
+        lines[i] = new_code + (gap + at + comment if at else "") + cr
+    return "\n".join(lines)
+
+
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §13 first. Contracts it carries: C66.
+# What: (audit) Carries only changed lines into the old .s.
+# Why: Round 3: tempo save dropped comments.
+# Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+#   and standing rules — FIXED 2026-12-04'
+def keep_own_lines(old_text: str, new_text: str, label: str) -> str:
+    """*new_text*'s changes carried into *old_text* line for line, when the two
+    differ only in some of the lines the assembler reads (``compare_s``): each
+    changed line takes the new code and keeps its own comment, and every other
+    line -- comments, blank lines, layout, line endings -- stays as it was.
+
+    For a save that checked the rebuilt .s changes only certain lines (tempo,
+    header) of an .s that holds lines mid2agb never writes: writing mid2agb's
+    whole output would silently drop them.
+    """
+    diff = compare_s(old_text, new_text, label)
+    if not diff.same_length:
+        raise SongSaveRefused("the song's structure changed (different number of commands)")
+    if not diff.changed:
+        return old_text
+    _song, stem = _s_names(old_text)
+    lines = old_text.split("\n")
+    physical = [i for i, l in enumerate(lines) if l.split("@", 1)[0].rstrip("\r").rstrip().strip()]
+    for n, _a, b in diff.changed:
+        i = physical[n - 1]
+        raw = lines[i]
+        cr = "\r" if raw.endswith("\r") else ""
+        body = raw[:-1] if cr else raw
+        code, at, comment = body.partition("@")
+        new_code = b if stem == label else re.sub(r"\b" + re.escape(label) + r"(?=_)", stem, b)
+        gap = code[len(code.rstrip()):] if at else ""
+        lines[i] = new_code + (gap + at + comment if at else "") + cr
+    return "\n".join(lines)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # All-or-nothing commit of several files
 # ─────────────────────────────────────────────────────────────────────────────
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C58.
+# What: os.replace retried on PermissionError.
+# Why: Same.
+# Record: BUGS_ARCHIVE: 'FIXED - A save could fail on Windows when another program held a song file
+#   for a moment - 2026-11-15'
 def _replace(src: str, dst: str, tries: int = 10, wait: float = 0.05) -> None:
     """os.replace, retried briefly on "access denied / in use". On Windows a
     file another program has open for a moment (a virus scanner reading the
@@ -541,6 +728,15 @@ def _replace(src: str, dst: str, tries: int = 10, wait: float = 0.05) -> None:
             time.sleep(wait)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12, §13, §11, §10 first. Contracts it carries: C43, C50, C58.
+# What: Writes several files all or nothing, retrying brief Windows locks and rolling back.
+# Why: A save could fail on Windows when another program held a file for a moment (2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED - A save could fail on Windows when another program held a song file
+#   for a moment - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def commit_files(writes: list[tuple[str, bytes]]) -> None:
     """Write every (path, bytes) pair, or none of them.
 
@@ -600,6 +796,17 @@ class TempoSaveResult:
     message: str = ""
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §13, §6, §16 first. Contracts it carries: C62, C66.
+# What: Tempo edit on a MIDI-sourced song: patch tempo bytes in place, verify with mid2agb, write
+#   .mid + .s.
+# Why: The old path re-drew the .mid and damaged 355 of 380 songs; a slow-down stays a slow-down
+#   (owner's choice) (2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
+# Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+#   and standing rules — FIXED 2026-12-04'
 def save_tempo_change(project_root: str, label: str, new_bpm: int) -> TempoSaveResult:
     """Change a song's tempo by editing its ``.mid`` in place.
 
@@ -664,6 +871,9 @@ def save_tempo_change(project_root: str, label: str, new_bpm: int) -> TempoSaveR
     if not re.search(rf"TEMPO\s*,\s*{int(new_bpm)}\*", first_tempo):
         raise SongSaveRefused(f"the rebuilt song does not start at {new_bpm} BPM "
                               f"('{first_tempo.strip()}')")
+    if s_only_lines(old_s):
+        # Lines mid2agb never writes (comments, custom names) stay put.
+        new_s = keep_own_lines(old_s, new_s, label)
 
     commit_files([(mid_path, new_mid), (s_path, new_s.encode("latin-1"))])
     # .s must stay newer than its .mid, or make would regenerate it needlessly.
@@ -688,6 +898,18 @@ def save_tempo_change(project_root: str, label: str, new_bpm: int) -> TempoSaveR
 # Songs whose .s is the only source (no .mid, or a placeholder one)
 # ─────────────────────────────────────────────────────────────────────────────
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §1, §12, §13, §14 first. Contracts it carries: C2, C55, C60,
+#   C62-C65, C70.
+# What: A song is MIDI-sourced when its .mid exists and is not a placeholder.
+# Why: Chooses between the MIDI path (edit the .mid, rebuild the .s with mid2agb) and the .s-only
+#   path. Round 3 recorded that 'any .mid as the source' was a root cause, now narrowed by
+#   mid_is_render_of in the editor save.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
+# Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+#   and standing rules — FIXED 2026-12-04'
 def is_midi_sourced(project_root: str, label: str) -> bool:
     """True when the song's ``.mid`` holds real music, i.e. it is the build
     source and the ``.s`` is what mid2agb makes from it."""
@@ -701,6 +923,13 @@ def is_midi_sourced(project_root: str, label: str) -> bool:
 _S_TEMPO = re.compile(r"(\.byte\s+TEMPO\s*,\s*)(\d+)(\s*\*\s*\w+_tbs\s*/\s*2)")
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §13 first. Contracts it carries: C63.
+# What: Scales only the numbers on TEMPO lines of a .s.
+# Why: .s-only songs get only TEMPO numbers edited (2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def retempo_s_text(s_text: str, new_first_bpm: int) -> tuple[str, int]:
     """Scale every ``TEMPO , N*x_tbs/2`` line of an ``.s`` so the first becomes
     *new_first_bpm* and the rest keep their proportion. Only the numbers on
@@ -723,6 +952,13 @@ def retempo_s_text(s_text: str, new_first_bpm: int) -> tuple[str, int]:
     return "".join(pieces), n
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §13, §6 first. Contracts it carries: C63, C65.
+# What: Writes an .s-only edit after checking only allowed lines changed, then locks timestamps.
+# Why: Same.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def _commit_s_only(project_root: str, label: str, old_s: str, new_s: str,
                    allowed: Callable[[str, str], bool], what: str) -> None:
     diff = compare_s(old_s, new_s, label)
@@ -743,6 +979,13 @@ def _commit_s_only(project_root: str, label: str, old_s: str, new_s: str,
         _log.warning("Could not lock timestamps for %s: %s", label, exc)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §13 first. Contracts it carries: C62, C63.
+# What: Routes the Sound Editor tempo save to the MIDI or .s-only path.
+# Why: Same.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def save_song_tempo(project_root: str, label: str, new_bpm: int) -> TempoSaveResult:
     """The Sound Editor's tempo save, for either kind of song."""
     if is_midi_sourced(project_root, label):
@@ -780,6 +1023,13 @@ def _equ_value(kind: str, value: int) -> str:
     return str(value)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §13 first. Contracts it carries: C65.
+# What: Rewrites only the _pri/_rev/_mvl/_grp .equ lines.
+# Why: Same.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
 def set_s_header(s_text: str, *, priority=None, reverb=None, volume=None,
                  voicegroup=None) -> str:
     """Rewrite only the ``.equ <label>_pri/_rev/_mvl/_grp`` lines of an ``.s``,
@@ -796,6 +1046,16 @@ def set_s_header(s_text: str, *, priority=None, reverb=None, volume=None,
                   sub, s_text, flags=re.M)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §13, §15 first. Contracts it carries: C64, C65, C66.
+# What: Header edit: MIDI songs change only their midi.cfg line and rebuild the .s from the
+#   unchanged .mid; .s-only songs edit the .equ lines.
+# Why: Recorded 2026-11-15 fix of the lossy-converter entry.
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
+# Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+#   and standing rules — FIXED 2026-12-04'
 def save_song_header(project_root: str, label: str, *, priority=None, reverb=None,
                      volume=None, voicegroup=None) -> bool:
     """Save a header edit. Returns False when nothing needed to change.
@@ -850,6 +1110,9 @@ def save_song_header(project_root: str, label: str, *, priority=None, reverb=Non
     if not diff.only(lambda a, b: bool(HEADER_EQU.match(a) and HEADER_EQU.match(b))):
         raise SongSaveRefused("the header edit would have changed more than the header: "
                               + diff.describe())
+    if s_only_lines(old_s):
+        # Lines mid2agb never writes (comments, custom names) stay put.
+        new_s = keep_own_lines(old_s, new_s, label)
     commit_files([(s_path, new_s.encode("latin-1")), (cfg_path, new_cfg.encode("utf-8"))])
     from core.sound.midi_cfg_freshness import settle_for_cfg_path
     settle_for_cfg_path(cfg_path)
@@ -871,6 +1134,13 @@ def save_song_header(project_root: str, label: str, *, priority=None, reverb=Non
 from core.sound.song_parser import is_value_command
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C53.
+# What: Replays the editor's value edits onto the freshly read track by origin.
+# Why: Do not drop or loosen the parsed_value / cmd comparison (2026-11-18).
+# Record: BUGS_ARCHIVE: 'Piano Roll: a save is refused as "changed on disk" after anything rewrites
+#   the .s — FIXED 2026-11-18'
 def apply_command_edits(base_track, live_track) -> set:
     """Replay the value edits an editor made to *live_track*'s commands onto
     *base_track* (the same track freshly read from disk), in place.
@@ -945,6 +1215,13 @@ def apply_command_edits(base_track, live_track) -> set:
     return changed
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12, §16 first. Contracts it carries: C55, C77.
+# What: What a full export would drop from an existing .mid (for the refusal message).
+# Why: Part of the 'never re-export a .mid PorySuite did not write' refusal.
+# Record: BUGS_ARCHIVE: 'FIXED - A Piano Roll edit replaced the song's .mid with a fresh export,
+#   losing what only the .mid held - 2026-11-15'
 def midi_export_would_lose(original: bytes, exported: bytes) -> list:
     """What replacing *original* with *exported* would drop, in plain words:
     events of a kind the export has fewer of (by type / controller / meta
@@ -976,6 +1253,13 @@ def midi_export_would_lose(original: bytes, exported: bytes) -> list:
     return out
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12, §15 first. Contracts it carries: C59.
+# What: Whether the song's midi.cfg line makes patterns (-N).
+# Why: Pattern removal must stay real saved data (2026-11-16).
+# Record: BUGS_ARCHIVE: 'FIXED - Song Structure list: the pattern lines (and everything but the
+#   loop) still could not be removed; no Clear All - 2026-11-16'
 def song_makes_patterns(project_root: str, label: str):
     """Whether the build makes patterns of the song's repeats: True, False
     (its midi.cfg line has -N), or None when the song has no midi.cfg line."""
@@ -990,8 +1274,477 @@ def song_makes_patterns(project_root: str, label: str):
     return not any(f.upper() == '-N' for f in flags)
 
 
+# ── Songs whose .s is their only source ──────────────────────────────────────
+#
+# A hand-written or imported .s whose .mid is missing or a placeholder holds
+# its music nowhere else. mid2agb only ever writes a small, fixed vocabulary;
+# anything else in such an .s (a comment, a custom label or .equ, a macro, a
+# line the song reader skips) exists only in that file, and a .s rebuilt by
+# mid2agb would not have it. So an editor save of such a song replaces only
+# the tracks the edit touched, keeps every other line byte for byte, and
+# refuses when a touched track holds a line a rebuild would drop.
+
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C61.
+# What: (audit) The refusal raised when a save would drop .s-only lines.
+# Why: Round 2.
+# Record: BUGS.md: 'PorySuite: round 2 of the preserve-unknown audit — destructive behaviour earlier
+#   documented as "by design" — FIXED 2026-12-04'
+class SongSaveWouldLoseLines(SongSaveRefused):
+    """The save would drop lines that exist only in the song's .s.
+
+    ``lines`` lists them as (line number, text). The caller may offer to save
+    anyway with ``allow_rebuild=True``, which first copies the .s to
+    ``song_backup_dir``.
+    """
+
+    def __init__(self, message: str, lines: list):
+        super().__init__(message)
+        self.lines = lines
+
+
+_S_LABEL = re.compile(r"^(\w+):")
+_S_BAR = re.compile(r"^@\s*\d{3,}\s+-{4,}\s*$")
+_S_BANNER = re.compile(r"^@\*+(?:\s*Track\s+\d+\s+\(Midi-Chn\.\d+\)\s*\*+)?@$")
+_S_FIXED = frozenset(('.include "MPlayDef.s"', '.section .rodata', '.align 2', '.end'))
+_S_HEADER_KINDS = ('grp', 'pri', 'rev', 'mvl', 'key', 'tbs', 'exg', 'cmp')
+_S_EXPR = re.compile(r"^[\w\s+\-*/()]+$")
+_S_NAME = re.compile(r"[A-Za-z_]\w*")
+
+
+def _s_names(s_text: str) -> tuple[str, str]:
+    """(song label, the stem its tracks and equates are named with)."""
+    glob = re.search(r"^\s*\.global\s+(\w+)", s_text, re.M)
+    song = glob.group(1) if glob else ''
+    grp = _EQU_PREFIX.search(s_text)
+    return song, (grp.group(1) if grp else song)
+
+
+def _s_token_known(tok: str, stem: str) -> bool:
+    """Whether mid2agb could write this ``.byte`` operand."""
+    from core.sound.sound_constants import WAIT_TICKS, NOTE_TICKS, NOTE_NAMES, COMMAND_NAMES
+    if (tok in WAIT_TICKS or tok in NOTE_TICKS or tok in NOTE_NAMES or tok in COMMAND_NAMES
+            or tok in ('gtp1', 'gtp2', 'gtp3', 'xIECV', 'xIECL')
+            or re.fullmatch(r"v\d{1,3}|mem_[a-z_]+|0[xX][0-9A-Fa-f]+", tok)):
+        return True
+    if not _S_EXPR.match(tok):
+        return False
+    allowed = {'mxv', 'c_v', f'{stem}_key', f'{stem}_tbs', f'{stem}_mvl'}
+    return all(n in allowed for n in _S_NAME.findall(tok))
+
+
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12, §13, §14 first. Contracts it carries: C60, C61, C66.
+# What: (audit) Lines of a .s that mid2agb never writes.
+# Why: Round 2/3: saves must not silently drop them.
+# Record: BUGS.md: 'PorySuite: round 2 of the preserve-unknown audit — destructive behaviour earlier
+#   documented as "by design" — FIXED 2026-12-04'
+# Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+#   and standing rules — FIXED 2026-12-04'
+def s_only_lines(s_text: str, start: int = 0, end: Optional[int] = None) -> list:
+    """Lines of a song ``.s`` that mid2agb would never write, as (1-based line
+    number, text) — lines that exist only in this file and that a rebuild from
+    a MIDI would drop. *start* / *end* limit the check to a range of line
+    indexes. PorySuite's own Song Build Protection record line counts as
+    known; layout (tabs vs spaces) does not matter, content does."""
+    song, stem = _s_names(s_text)
+    lines = s_text.split("\n")
+    regen_label = re.compile(re.escape(stem) + r"_\d+(?:_B\d+|_\d+)?$")
+    out = []
+    for idx in range(start, len(lines) if end is None else end):
+        raw = lines[idx].rstrip("\r")
+        text = raw.strip()
+        if not text:
+            continue
+        if idx == 0:
+            from core.sound.song_guard import parse_stamp
+            if parse_stamp(raw.encode("latin-1", "replace")) is not None:
+                continue
+        code, _, comment = text.partition("@")
+        code = code.strip()
+        if not code:
+            if not (_S_BAR.match(text) or _S_BANNER.match(text)):
+                out.append((idx + 1, raw))
+            continue
+        norm = " ".join(code.replace(",", " , ").split())
+        m = _S_LABEL.match(code)
+        if m:
+            name = m.group(1)
+            ok = (name == song or regen_label.match(name)) and code == name + ":" and not comment
+            if not ok:
+                out.append((idx + 1, raw))
+            continue
+        if norm in _S_FIXED or (norm.startswith(".global ") and norm == f".global {song}"):
+            ok = not comment
+        elif norm.startswith(".equ "):
+            em = re.match(r"\.equ (\w+) ,", norm)
+            ok = (not comment and em is not None
+                  and em.group(1) in {f"{stem}_{k}" for k in _S_HEADER_KINDS})
+        elif norm.startswith(".word "):
+            target = norm[6:].strip()
+            ok = (not comment and (target == f"{stem}_grp" or bool(regen_label.match(target))))
+        elif norm.startswith(".byte "):
+            operand = norm[6:]
+            if comment:
+                c = comment.strip()
+                ok = ((c in ('NumTrks', 'NumBlks') and operand.isdigit())
+                      or (c == 'Priority' and operand == f"{stem}_pri")
+                      or (c == 'Reverb.' and operand == f"{stem}_rev"))
+            else:
+                ok = all(_s_token_known(t.strip(), stem)
+                         for t in operand.split(",") if t.strip())
+        else:
+            ok = False
+        if not ok:
+            out.append((idx + 1, raw))
+    return out
+
+
+def _s_track_spans(lines: list, song: str, stem: str) -> list:
+    """[(label, first line index, end line index)] of each track's code in file
+    order: from its label line through its last code line. Lines between
+    tracks (the banners mid2agb writes) belong to no track."""
+    track_label = re.compile(re.escape(stem) + r"_\d+$")
+    starts, footer = [], len(lines)
+    for i, raw in enumerate(lines):
+        m = _S_LABEL.match(raw.split("@", 1)[0].strip())
+        if not m:
+            continue
+        if m.group(1) == song and starts:
+            footer = i
+            break
+        if track_label.match(m.group(1)):
+            starts.append((m.group(1), i))
+    spans = []
+    for k, (name, s) in enumerate(starts):
+        stop = starts[k + 1][1] if k + 1 < len(starts) else footer
+        e = s + 1
+        for j in range(s, stop):
+            if lines[j].split("@", 1)[0].strip():
+                e = j + 1
+        spans.append((name, s, e))
+    return spans
+
+
+def _retarget_block(block: list, label: str, new_track: str, old_track: str,
+                    stem: str) -> list:
+    """A track block mid2agb wrote, renamed to the names of the file it goes
+    into: its track label to *old_track*, other ``<label>_`` names to *stem*."""
+    def name(m):
+        w = m.group(0)
+        if w == new_track or w.startswith(new_track + "_"):
+            return old_track + w[len(new_track):]
+        if w.startswith(label + "_"):
+            return stem + w[len(label):]
+        return w
+    return [re.sub(r"\b\w+\b", name, line) for line in block]
+
+
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C60.
+# What: (audit) Replaces only touched tracks of a .s with mid2agb's build of them.
+# Why: Round 2.
+# Record: BUGS.md: 'PorySuite: round 2 of the preserve-unknown audit — destructive behaviour earlier
+#   documented as "by design" — FIXED 2026-12-04'
+def splice_s_source(old_s: str, new_s: str, label: str, touched: set) -> Optional[tuple]:
+    """Put the tracks in *touched* (file-order indexes) of mid2agb's *new_s*
+    into *old_s* in place of the old ones, leaving every other line of
+    *old_s* exactly as it is. Returns (text, lines the replaced tracks held
+    that only exist in the old file), or None when the two files do not have
+    the same tracks (then no track-by-track splice is possible)."""
+    song, stem = _s_names(old_s)
+    old_lines = old_s.split("\n")
+    new_lines = new_s.replace("\r\n", "\n").split("\n")
+    old_spans = _s_track_spans(old_lines, song, stem)
+    new_spans = _s_track_spans(new_lines, label, label)
+    if not old_spans or len(old_spans) != len(new_spans):
+        return None
+    crlf = "\r\n" in old_s
+    lost = []
+    out = list(old_lines)
+    for ti in sorted(touched, reverse=True):
+        if ti >= len(old_spans):
+            return None
+        old_name, os_, oe = old_spans[ti]
+        new_name, ns, ne = new_spans[ti]
+        lost[:0] = s_only_lines(old_s, os_, oe)
+        block = _retarget_block(new_lines[ns:ne], label, new_name, old_name, stem)
+        if crlf:
+            block = [b + "\r" for b in block]
+        out[os_:oe] = block
+    text = "\n".join(out)
+    defined = [m.group(1) for m in (_S_LABEL.match(l.split("@", 1)[0].strip()) for l in out) if m]
+    if len(defined) != len(set(defined)):
+        raise SongSaveRefused(
+            f"the edited tracks of {label}.s would reuse a label another part of the file "
+            f"already has, so the song could not be built. Nothing was written.")
+    return text, sorted(lost)
+
+
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §1, §12 first. Contracts it carries: C4, C56, C60.
+# What: (audit) True when a .mid is only a render of the .s (same notes/tempos, nothing more).
+# Why: Round 3 (2026-12-04): a .mid an older sweep rendered was treated as the source and the next
+#   save dropped the .s's own lines.
+# Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+#   and standing rules — FIXED 2026-12-04'
+def mid_is_render_of(mid_bytes: bytes, song) -> bool:
+    """True when *mid_bytes* holds nothing a MIDI render of *song* (read from
+    its .s) does not: the same bytes, or the same notes and tempos with no
+    event of a kind the render lacks. Older integrity sweeps rendered such a
+    .mid from songs that only had an .s; it is not a newer version of the song
+    but a copy of the .s, so the .s stays the song's source."""
+    import io
+    from core.sound.midi_exporter import song_to_midi
+    buf = io.BytesIO()
+    try:
+        song_to_midi(song).save(file=buf)
+    except Exception:
+        return False
+    render = buf.getvalue()
+    if render == mid_bytes:
+        return True
+    try:
+        import mido
+        from core.sound.song_integrity import _note_signature, _tempo_signature
+        disk = mido.MidiFile(file=io.BytesIO(mid_bytes))
+        ours = mido.MidiFile(file=io.BytesIO(render))
+        return (_note_signature(disk) == _note_signature(ours)
+                and _tempo_signature(disk) == _tempo_signature(ours)
+                and not midi_export_would_lose(mid_bytes, render))
+    except Exception:
+        return False
+
+
+_BYTE_OPERANDS = re.compile(r"^(\s*\.byte\s+)([^@\r]*)(.*)$", re.S)
+
+
+def _operand(line: str, k: int) -> Optional[str]:
+    m = _BYTE_OPERANDS.match(line)
+    if not m:
+        return None
+    parts = m.group(2).split(",")
+    return parts[k].strip() if k < len(parts) else None
+
+
+def _with_operand(line: str, k: int, text: str) -> str:
+    """*line* with its k-th ``.byte`` operand replaced; spacing, the comment
+    and the line ending stay as they were."""
+    m = _BYTE_OPERANDS.match(line)
+    parts = m.group(2).split(",")
+    p = parts[k]
+    lead, trail = p[:len(p) - len(p.lstrip())], p[len(p.rstrip()):]
+    parts[k] = lead + text + trail
+    return m.group(1) + ",".join(parts) + m.group(3)
+
+
+def _value_text(kind: str, token: str, value: int, song) -> Optional[str]:
+    """*token* rewritten in its own form so the song reader reads *value* from
+    it, or None when that form is not one this knows how to write."""
+    if value is None:
+        return None
+    value = int(value)
+    m = re.fullmatch(r"(\d+)(\s*\*\s*\w+_tbs\s*/\s*2)", token)
+    if m and kind == 'TEMPO':
+        tbs = max(1, int(getattr(song, 'tempo_base', 1) or 1))
+        n = round(value * 2 / tbs)
+        return f"{n}{m.group(2)}" if n >= 0 and int(n * tbs / 2) == value else None
+    m = re.fullmatch(r"(\d+)(\s*\*\s*\w+_mvl\s*/\s*mxv)", token)
+    if m and kind == 'VOL':
+        mvl = int(getattr(song, 'master_volume', 127) or 0)
+        fits = [n for n in range(128) if mvl and int(n * mvl / 127) == value]
+        if not fits:
+            return None
+        return f"{min(fits, key=lambda n: abs(n - value * 127 / mvl))}{m.group(2)}"
+    if re.fullmatch(r"-?\d+", token):
+        return str(value)
+    if re.fullmatch(r"c_v\s*(?:[+-]\s*\d+)?", token):
+        return f"c_v{value - 64:+d}"
+    return None
+
+
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C60.
+# What: (audit) Writes a value edit into its own token in the .s.
+# Why: Round 3: BPM change on .s-only songs was refused.
+# Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+#   and standing rules — FIXED 2026-12-04'
+def patch_values_in_place(s_text: str, pristine, edited, edit, track_indexes) -> tuple:
+    """Write the value edits (tempo, instrument, pan, ...) of the tracks in
+    *track_indexes* straight into their own lines of *s_text*, leaving every
+    other character alone. A track qualifies when its only change is new
+    values for commands the file already has: no note edit, no command added
+    or removed, and a drawn-controls edit that plays exactly like the command
+    edit (the Piano Roll's BPM box changes both). Returns (text, the track
+    indexes written this way); the others need their track rebuilt."""
+    import dataclasses
+    from core.sound.midi_exporter import expand_song
+    lines = s_text.split("\n")
+    done = set()
+    edits_by_track = getattr(edit, 'tracks', None) or {}
+    for ti in sorted(track_indexes):
+        if ti >= len(pristine.tracks) or ti >= len(edited.tracks):
+            continue
+        te = edits_by_track.get(ti)
+        if te is not None and te.notes is not None:
+            continue
+        if te is not None and te.controls is not None:
+            plain = dataclasses.replace(edit, tracks={k: v for k, v in edits_by_track.items()
+                                                      if k != ti})
+            if audible_signature(edited, expand_song(edited, edit)).get(ti) != \
+                    audible_signature(edited, expand_song(edited, plain)).get(ti):
+                continue
+        new_lines = _track_value_lines(lines, pristine.tracks[ti], edited.tracks[ti], pristine,
+                                       edited)
+        if new_lines is None:
+            continue
+        for i, text in new_lines.items():
+            lines[i] = text
+        done.add(ti)
+    return "\n".join(lines), done
+
+
+def _track_value_lines(lines, before, after, song_before, song_after) -> Optional[dict]:
+    """{line index: new text} for one track's value edits, or None when the
+    track changed in any other way or a value cannot be written in place."""
+    from core.sound.song_parser import is_value_command
+    if len(before.commands) != len(after.commands):
+        return None
+    out: dict = {}
+    for p, e in zip(before.commands, after.commands):
+        if p.cmd != e.cmd:
+            return None
+        if not is_value_command(p.cmd):
+            if (p.tick, p.duration, p.pitch, p.velocity, p.gate_time, p.target_label) != \
+                    (e.tick, e.duration, e.pitch, e.velocity, e.gate_time, e.target_label):
+                return None
+            continue
+        if getattr(p, 'sub', None) != getattr(e, 'sub', None) or \
+                getattr(p, 'arg1', None) != getattr(e, 'arg1', None):
+            return None
+        if e.value == p.value:
+            continue
+        if p.cmd == 'VOL' and getattr(song_before, 'master_volume', None) != \
+                getattr(song_after, 'master_volume', None):
+            return None
+        src = getattr(p, 'src', None)
+        if src is None or src[0] >= len(lines):
+            return None
+        i, k = src
+        if lines[i].strip() != p.raw_line:
+            return None
+        line = out.get(i, lines[i])
+        token = _operand(line, k)
+        text = _value_text(p.cmd, token, e.value, song_after) if token is not None else None
+        if text is None:
+            return None
+        out[i] = _with_operand(line, k, text)
+    return out
+
+
+def song_backup_dir(project_root: str) -> str:
+    """Where a song's .s is copied before a save that the owner allowed to
+    drop lines from it (PorySuite's own state folder, never the project)."""
+    from core.app_info import state_path
+    name = os.path.basename(os.path.normpath(project_root)) or "project"
+    return state_path("song_backups", name)
+
+
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C61.
+# What: (audit) Verified backup of the .s before an allowed rebuild.
+# Why: Round 2.
+# Record: BUGS.md: 'PorySuite: round 2 of the preserve-unknown audit — destructive behaviour earlier
+#   documented as "by design" — FIXED 2026-12-04'
+def _backup_s(project_root: str, label: str, data: bytes) -> str:
+    folder = song_backup_dir(project_root)
+    os.makedirs(folder, exist_ok=True)
+    stamp = time.strftime('%Y%m%d-%H%M%S')
+    path = os.path.join(folder, f"{label}_{stamp}.s")
+    n = 1
+    while os.path.exists(path):
+        n += 1
+        path = os.path.join(folder, f"{label}_{stamp}_{n}.s")
+    with open(path, "wb") as fh:
+        fh.write(data)
+    with open(path, "rb") as fh:
+        if fh.read() != data:
+            raise SongSaveRefused(f"the backup copy of {label}.s could not be verified "
+                                  f"({path}). Nothing was written.")
+    return path
+
+
+def _lose_lines_refusal(project_root: str, label: str, lost: list,
+                        where: str) -> SongSaveWouldLoseLines:
+    folder = song_backup_dir(project_root)
+    shown = "; ".join(f"line {n}: '{t.strip()}'" for n, t in lost[:5])
+    more = f"; and {len(lost) - 5} more" if len(lost) > 5 else ""
+    return SongSaveWouldLoseLines(
+        f"{label}.s is this song's source (its .mid is missing, a placeholder or only a "
+        f"render of this .s), and "
+        f"{where} holds {len(lost)} line(s) PorySuite cannot rebuild: {shown}{more}. "
+        f"Saving the edit would delete them, so nothing was written.\n\n"
+        f"To keep them, make this change by hand in {label}.s with a text editor, or undo "
+        f"the edit. Or choose \"Rebuild from my edits\": the current {label}.s is first "
+        f"copied to {folder}, then the edited song is written without those lines.",
+        lost)
+
+
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12, §2, §16, §17 first. Contracts it carries: C60, C78.
+# What: After a Piano Roll save that wrote only the .s, runs the existing one-song integrity sweep
+#   (which renders the .mid other MIDI tools need) and records that .mid as PorySuite's own.
+# Why: Without it the folder watcher's sweep wrote the .mid AFTER the Piano Roll noted the files, so
+#   PorySuite reported its own .mid as an outside change, marked the window modified, and the
+#   ledger no longer matched the .mid (owner's correction, 2026-12-04).
+# Record: BUGS.md: 'PorySuite: owner-authorized correction of three music regressions from the
+#   preserve-unknown audit — FIXED 2026-12-04'
+def _sync_s_only_mid(project_root: str, label: str) -> None:
+    """The .s-only save leaves the .mid alone; the integrity sweep then gives
+    the song the rendered .mid it gives every .s-only song (C5, C78). Running
+    it here, before the editor records how the files look, keeps the .mid,
+    its ledger entry and its time consistent with what PorySuite wrote."""
+    try:
+        from core.sound.song_integrity import run_sweep
+        report = run_sweep(project_root, song_labels=[label])
+    except Exception as exc:
+        _log.warning("Editor save %s: integrity sweep failed: %s", label, exc)
+        return
+    if label in report.regenerated or label in report.refreshed_stale:
+        try:
+            from core.sound.midi_ownership import record_own_write
+            record_own_write(project_root, label)
+        except Exception as exc:
+            _log.warning("Editor save %s: could not record the rendered .mid: %s", label, exc)
+
+
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12, §1, §4, §6, §15, §16, §17 first. Contracts it carries:
+#   C53-C61, C18, C80.
+# What: The Piano Roll save: replay edits by origin onto the re-read song, edit the .mid in place or
+#   the .s, check with mid2agb, write all or nothing.
+# Why: A fresh export lost what only the .mid held; edits must be measured against the file on disk;
+#   a no-op writes nothing (2026-11-15). Round 2/3 added the .s-only splice path.
+# Record: BUGS_ARCHIVE: 'FIXED - A Piano Roll edit replaced the song's .mid with a fresh export,
+#   losing what only the .mid held - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'FIXED - Sound Editor tempo save rewrites the song's .mid through a lossy
+#   converter and destroys music - 2026-11-15'
+# Record: BUGS_ARCHIVE: 'Piano Roll: a save is refused as "changed on disk" after anything rewrites
+#   the .s — FIXED 2026-11-18'
+# Record: BUGS.md: 'PorySuite: round 2 of the preserve-unknown audit — destructive behaviour earlier
+#   documented as "by design" — FIXED 2026-12-04'
+# Record: BUGS.md: 'PorySuite: round 3 of the preserve-unknown audit — the last silent-loss paths,
+#   and standing rules — FIXED 2026-12-04'
 def save_editor_song(project_root: str, live_song, edit, *, voicegroup=None,
-                     patterns=None) -> str:
+                     patterns=None, allow_rebuild: bool = False) -> str:
     """Save an editor's version of a song — validated, all files or none.
 
     *live_song* is the editor's in-memory song (its header and its non-note
@@ -1009,6 +1762,19 @@ def save_editor_song(project_root: str, live_song, edit, *, voicegroup=None,
     *patterns* (True / False / None = leave it) is whether the build makes
     patterns of the song's repeats (midi.cfg's -N). It changes how the song
     is stored, never what plays, so the checks below hold it to that.
+
+    A song whose ``.s`` is its only source (no ``.mid``, a placeholder, or a
+    ``.mid`` that is only a render of the ``.s`` -- ``mid_is_render_of``), and
+    any song whose ``.s`` holds lines mid2agb never writes (``s_only_lines``),
+    is edited in its ``.s``: value edits (tempo, instrument, pan, ...) are
+    written into their own lines (``patch_values_in_place``), other touched
+    tracks are replaced by mid2agb's build of them, and every other line stays
+    byte for byte. A placeholder ``.mid`` is left alone; a real or rendered
+    one gets the edit too. When a rebuilt track (or, for an edit that changes
+    the track list, the file) holds lines mid2agb cannot write, the save
+    raises ``SongSaveWouldLoseLines`` and writes nothing — unless
+    *allow_rebuild* is set, in which case the ``.s`` is copied to
+    ``song_backup_dir`` first.
     """
     import copy
     import tempfile
@@ -1087,10 +1853,47 @@ def save_editor_song(project_root: str, live_song, edit, *, voicegroup=None,
 
     expected = expand_song(edited, edit)
     cfg_text = open(cfg_path, "rb").read().decode("utf-8") if os.path.isfile(cfg_path) else ""
+    # A header value the .s names by a symbol nothing defines shows as a
+    # default. Unless the user changed it, midi.cfg keeps its own flag for it
+    # exactly as written, and a flag the line does not have stays absent.
+    unknown = getattr(pristine, 'unresolved_header', set())
+    _same, current, _ = midi_cfg_with_flags(cfg_text, label)
+    kept = {}                    # generated flag -> the line's own spelling
+
+    def header_value(attr, kind, prefix):
+        value = getattr(edited, attr, None)
+        if kind not in unknown or value != getattr(pristine, attr, None):
+            return value
+        token = next((f for f in current or () if f.upper().startswith(prefix)), None)
+        if token is None:
+            return None          # absent: passing nothing leaves it absent
+        try:
+            value = int(token[2:])
+        except ValueError:
+            pass                 # spelled some other way: put back below
+        kept[prefix] = token
+        return value
     new_cfg, old_flags, new_flags = midi_cfg_with_flags(
-        cfg_text, label, priority=getattr(edited, 'priority', None),
-        reverb=getattr(edited, 'reverb', None), volume=getattr(edited, 'master_volume', None),
+        cfg_text, label, priority=header_value('priority', 'pri', '-P'),
+        reverb=header_value('reverb', 'rev', '-R'),
+        volume=header_value('master_volume', 'mvl', '-V'),
         voicegroup=voicegroup, patterns=patterns)
+    if kept and new_cfg is not cfg_text:
+        new_flags = [kept.get(f[:2].upper(), f) for f in new_flags]
+        new_flags += [t for p, t in kept.items()
+                      if not any(f[:2].upper() == p for f in new_flags)]
+        if sorted(f.upper() for f in new_flags) == sorted(f.upper() for f in old_flags):
+            new_cfg, new_flags = cfg_text, old_flags
+        else:                    # other flags changed: the same line, rewritten
+            lines = cfg_text.splitlines(keepends=True)
+            for i, line in enumerate(lines):
+                head, sep, _rest = line.partition(':')
+                if sep and head.strip() == label + '.mid':
+                    body = line.rstrip('\r\n')
+                    lines[i] = (f"{(label + '.mid:').ljust(30)}{' '.join(new_flags)}"
+                                f"{line[len(body):] or chr(10)}")
+                    break
+            new_cfg = ''.join(lines)
     if old_flags is None:
         raise SongSaveRefused(f"{label}.mid has no line in midi.cfg")
     import io
@@ -1102,22 +1905,43 @@ def save_editor_song(project_root: str, live_song, edit, *, voicegroup=None,
     # ignores, a DAW's own events). A full export is only used when the song
     # has no real .mid, or when it would lose nothing from the one there.
     mid_bytes = exported
-    if is_midi_sourced(project_root, label):
+    old_s = open(s_path, "rb").read().decode("latin-1")
+    own_lines = s_only_lines(old_s)
+    midi_sourced = is_midi_sourced(project_root, label)
+    rendered = False             # the .mid is only a render of this .s
+    if midi_sourced:
         from core.sound.midi_patch import patch_midi, MidiPatchUnavailable
         original_mid = open(mid_path, "rb").read()
         # The editor shows the .s. If the .mid was changed since that .s was
         # built (PoryDAW writes only the .mid), the .s no longer describes it
         # and an edit measured against the .s cannot be placed in the .mid.
-        disk_s = open(s_path, "rb").read().decode("latin-1")
         built = render_s_with_mid2agb(project_root, label, original_mid, old_flags)
-        stale = compare_s(disk_s, built, label)
+        stale = compare_s(old_s, built, label)
         if stale.changed or not stale.same_length:
-            raise SongSaveRefused(
-                f"{label}.mid was changed after {label}.s was built (another editor such "
-                f"as PoryDAW writes only the .mid), so what this editor shows is out of "
-                f"date. Use Refresh from MIDI in the Sound Editor (or build the project), "
-                f"reopen the song and make the edit again. "
-                f"Differences: {stale.describe(3)}")
+            if mid_is_render_of(original_mid, pristine):
+                # Not a newer .mid: one rendered FROM this .s (older integrity
+                # sweeps did that for songs with only an .s). The .s is the
+                # source; the .mid is rendered again from the edited song.
+                rendered = True
+            else:
+                note = ""
+                if own_lines:
+                    note = (f" Note: {label}.s also holds {len(own_lines)} line(s) no MIDI "
+                            f"can carry (first: line {own_lines[0][0]}: "
+                            f"'{own_lines[0][1].strip()}'); rebuilding it from the .mid "
+                            f"removes them, so copy them somewhere first.")
+                raise SongSaveRefused(
+                    f"{label}.mid was changed after {label}.s was built (another editor such "
+                    f"as PoryDAW writes only the .mid), so what this editor shows is out of "
+                    f"date. Use Refresh from MIDI in the Sound Editor (or build the project), "
+                    f"reopen the song and make the edit again. "
+                    f"Differences: {stale.describe(3)}." + note)
+    if midi_sourced and not rendered and own_lines and mid_is_render_of(original_mid, pristine):
+        # In step, but the .mid is only a render of this .s (an older or the
+        # current integrity sweep wrote it from the .s): the .s, with lines no
+        # MIDI carries, stays the source (C4), so its lines are kept below.
+        rendered = True
+    if midi_sourced and not rendered:
         try:
             mid_bytes = patch_midi(original_mid, pristine, edited, edit, mapped)
         except MidiPatchUnavailable as exc:
@@ -1138,12 +1962,63 @@ def save_editor_song(project_root: str, live_song, edit, *, voicegroup=None,
 
     new_s = render_s_with_mid2agb(project_root, label, mid_bytes, new_flags)
 
+    # The .s is the song's source (no real .mid, or the .mid is only a render
+    # of it): keep every line the edit does not touch. Value changes (tempo,
+    # instrument, pan, ...) are written into their own lines; other edited
+    # tracks are replaced by mid2agb's build of them.
+    # A song whose real .mid holds its music is NOT handled here: its .s is
+    # what the build makes from that .mid, so it is rebuilt by mid2agb exactly
+    # as before the 2026-12-04 audit (owner's correction, 2026-12-04, C61).
+    s_only_save = False          # True: write the .s (and midi.cfg) only
+    lost: list = []
+    if not midi_sourced or rendered:
+        same_tracks = (len(tracks) == len(pristine.tracks) and patterns is None
+                       and all(li == bi for li, bi in mapped.items())
+                       and len(mapped) == len(tracks))
+        spliced = None
+        if same_tracks:
+            whole_song = (getattr(edit, 'loop', None) is not None
+                          or getattr(edit, 'time_signatures', None) is not None)
+            if whole_song:
+                touched = set(range(len(tracks)))
+            else:
+                touched = {li for li in mapped if changed.get(li)}
+                for li, te in (getattr(edit, 'tracks', None) or {}).items():
+                    if te is not None and (te.notes is not None or te.controls is not None):
+                        touched.add(li)
+            base, rest = old_s, set(touched)
+            if not whole_song:
+                base, done = patch_values_in_place(old_s, pristine, edited, edit, touched)
+                rest -= done
+            spliced = (base, []) if not rest else splice_s_source(base, new_s, label, rest)
+        if spliced is not None:
+            new_s, lost = spliced
+            from core.sound.song_table_manager import voicegroup_index_from_name
+            header = {}
+            for key, attr in (('priority', 'priority'), ('reverb', 'reverb'),
+                              ('volume', 'master_volume')):
+                if getattr(edited, attr, None) != getattr(pristine, attr, None):
+                    header[key] = getattr(edited, attr)
+            if voicegroup is not None and \
+                    voicegroup != voicegroup_index_from_name(pristine.voicegroup):
+                header['voicegroup'] = voicegroup
+            if header:
+                new_s = set_s_header(new_s, **header)
+            s_only_save = not midi_sourced
+            where = "the part of it this edit changes"
+        else:
+            # The track list changes: only a whole rebuild can hold the edit.
+            lost = s_only_lines(old_s)
+            where = "this edit rebuilds the whole file, which"
+        if lost and not allow_rebuild:
+            raise _lose_lines_refusal(project_root, label, lost, where)
+
     tmp = tempfile.mkdtemp(prefix="porysuite_check_")
     try:
         p = os.path.join(tmp, label + ".s")
         with open(p, "w", encoding="latin-1", newline="\n") as fh:
             fh.write(new_s)
-        result = parse_song_file(p)
+        result = parse_song_file(p, constants_from=s_path)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1196,12 +2071,36 @@ def save_editor_song(project_root: str, live_song, edit, *, voicegroup=None,
     # carry things only the DAW reads.
     # A time-signature edit only moves bar comments in the .s, which the
     # comparison ignores — it is an edit all the same, so it is written.
-    old_s = open(s_path, "rb").read().decode("latin-1")
     same = compare_s(old_s, new_s, label)
     bars_edited = getattr(edit, 'time_signatures', None) is not None and old_s != new_s
     if (new_cfg == cfg_text and same.same_length and not same.changed and not bars_edited
-            and os.path.isfile(mid_path)):
+            and (s_only_save or os.path.isfile(mid_path))):
         _log.info("Editor save %s: nothing changed — no file written", label)
+        return s_path
+
+    if lost:
+        # The owner chose to rebuild anyway (allow_rebuild): keep the old .s.
+        backup = _backup_s(project_root, label, old_s.encode("latin-1"))
+        _log.info("Editor save %s: %d .s-only line(s) dropped by choice; old .s copied to %s",
+                  label, len(lost), backup)
+
+    if s_only_save:
+        # The .s is the source: the .mid beside it (none, or a placeholder) is
+        # not touched, and make is kept from rebuilding the .s from it.
+        writes = [(s_path, new_s.encode("latin-1"))]
+        if new_cfg != cfg_text:
+            writes.append((cfg_path, new_cfg.encode("utf-8")))
+        commit_files(writes)
+        from core.sound.song_writer import lock_song_timestamps
+        try:
+            lock_song_timestamps(s_path, mid_path, cfg_path)
+        except Exception as exc:
+            _log.warning("Could not lock timestamps for %s: %s", label, exc)
+        if new_cfg != cfg_text:
+            settle_for_cfg_path(cfg_path)
+        _sync_s_only_mid(project_root, label)
+        _log.info("Editor save %s (.s is the source): %d track(s), %d edited",
+                  label, len(tracks), len(edits))
         return s_path
 
     writes = [(mid_path, mid_bytes), (s_path, new_s.encode("latin-1"))]

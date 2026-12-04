@@ -276,107 +276,105 @@ def _parse_trainer_pic_paths(root: str) -> dict[str, str]:
 
 # ── Header writers ───────────────────────────────────────────────────────────
 
-def write_trainer_class_names(root: str, edits: dict[str, str]) -> bool:
+def _patch_entries(path: str, edits: dict, pattern_for, render) -> list:
+    """Apply *edits* {key: value} to the one line each key's pattern finds.
+
+    Reads strict UTF-8 and keeps the file's own line endings, so a byte the
+    decoder does not understand is never rewritten as U+FFFD. Replacements
+    are passed as functions, so a backslash in a value is written as typed
+    rather than read as a regex template escape. Returns the keys that could
+    NOT be written (no such line, or the file could not be read/written) —
+    the caller must keep those edits pending."""
+    try:
+        with open(path, encoding="utf-8", newline="") as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        log.warning("reading %s: %s", path, exc)
+        return list(edits)
+    failed = []
+    new_text = text
+    for key, value in edits.items():
+        new_text, n = pattern_for(key).subn(
+            lambda m, v=value: render(m, v), new_text, count=1)
+        if not n:
+            failed.append(key)
+    if new_text != text:
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                f.write(new_text)
+        except OSError as exc:
+            log.warning("writing %s: %s", path, exc)
+            return list(edits)
+    return failed
+
+
+def write_trainer_class_names(root: str, edits: dict[str, str]) -> list[str]:
     """Patch trainer_class_names.h with updated display names.
-    Returns True if file was modified."""
+
+    Returns the class constants that could NOT be written (empty when every
+    edit landed). A name containing a double quote would end the C string
+    early and break the build, so it is refused rather than written."""
     if not edits:
-        return False
+        return []
     path = os.path.join(root, "src", "data", "text", "trainer_class_names.h")
     if not os.path.isfile(path):
-        return False
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        changed = False
-        for const, new_name in edits.items():
-            pat = re.compile(
-                r'(\[' + re.escape(const) + r'\]\s*=\s*_\(")([^"]*)("\))'
-            )
-            new_text, n = pat.subn(rf"\g<1>{new_name}\3", text)
-            if n:
-                text = new_text
-                changed = True
-        if changed:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(text)
-        return changed
-    except Exception as exc:
-        log.warning("write_trainer_class_names: %s", exc)
-        return False
+        return list(edits)
+    bad = [c for c, n in edits.items() if '"' in n]
+    ok = {c: n for c, n in edits.items() if c not in bad}
+    return bad + _patch_entries(
+        path, ok,
+        lambda c: re.compile(r'(\[' + re.escape(c) + r'\]\s*=\s*_\(")([^"]*)("\))'),
+        lambda m, v: m.group(1) + v + m.group(3))
 
 
-def write_money_table(root: str, edits: dict[str, int]) -> bool:
+def write_money_table(root: str, edits: dict[str, int]) -> list[str]:
     """Patch gTrainerMoneyTable in battle_main.c with updated multipliers.
-    Returns True if file was modified."""
+
+    Returns the class constants that could NOT be written. A value the
+    project wrote as a macro is replaced only because the user changed it."""
     if not edits:
-        return False
+        return []
     path = os.path.join(root, "src", "battle_main.c")
     if not os.path.isfile(path):
-        return False
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        changed = False
-        for const, new_val in edits.items():
-            pat = re.compile(
-                r"(\{\s*" + re.escape(const) + r"\s*,\s*)\d+(\s*\})"
-            )
-            new_text, n = pat.subn(rf"\g<1>{new_val}\2", text)
-            if n:
-                text = new_text
-                changed = True
-        if changed:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(text)
-        return changed
-    except Exception as exc:
-        log.warning("write_money_table: %s", exc)
-        return False
+        return list(edits)
+    return _patch_entries(
+        path, edits,
+        lambda c: re.compile(r"(\{\s*" + re.escape(c) + r"\s*,\s*)([^,{}\s][^,{}]*?)(\s*\})"),
+        lambda m, v: m.group(1) + str(v) + m.group(3))
 
 
 def write_facility_pic_mapping(
     root: str, edits: dict[str, str], class_to_fac: dict[str, list[str]]
-) -> bool:
+) -> list[str]:
     """Patch gFacilityClassToPicIndex in trainer_class_lookups.h.
     *edits* is {TRAINER_CLASS_CONST: new_TRAINER_PIC_CONST}.
-    Updates ALL facility classes that map to each edited trainer class."""
+    Updates ALL facility classes that map to each edited trainer class.
+    Returns the trainer classes whose mapping could NOT be written."""
     if not edits:
-        return False
+        return []
     path = os.path.join(root, "src", "data", "pokemon", "trainer_class_lookups.h")
     if not os.path.isfile(path):
-        return False
+        return [tc for tc, pic in edits.items() if pic]
     # Build {FACILITY_CLASS: new_PIC} from edits.
     # Skip entries whose new_pic is empty ("" from the "(none)" option in
     # the combo) — otherwise the writer would emit "[FAC_X] = ," which is
     # a C syntax error and breaks the build. Empty == "don't change this
     # class's pic mapping".
     fac_edits: dict[str, str] = {}
+    fac_owner: dict[str, str] = {}
     for tc, new_pic in edits.items():
         if not new_pic:
             continue
         for fac in class_to_fac.get(tc, []):
             fac_edits[fac] = new_pic
+            fac_owner[fac] = tc
     if not fac_edits:
-        return False
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
-        changed = False
-        for fac_const, new_pic in fac_edits.items():
-            pat = re.compile(
-                r"(\[" + re.escape(fac_const) + r"\]\s*=\s*)(\w+)"
-            )
-            new_text, n = pat.subn(rf"\g<1>{new_pic}", text)
-            if n:
-                text = new_text
-                changed = True
-        if changed:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
-                f.write(text)
-        return changed
-    except Exception as exc:
-        log.warning("write_facility_pic_mapping: %s", exc)
-        return False
+        return []
+    failed_facs = _patch_entries(
+        path, fac_edits,
+        lambda f: re.compile(r"(\[" + re.escape(f) + r"\]\s*=\s*)(\w+)"),
+        lambda m, v: m.group(1) + v)
+    return sorted({fac_owner[f] for f in failed_facs})
 
 
 def add_new_trainer_class(
@@ -1027,20 +1025,21 @@ class TrainerClassEditor(QWidget):
         """Return the class→facility mapping (needed by pic writer)."""
         return self._class_to_fac
 
-    def clear_dirty(self):
-        """Call after a successful save to reset the dirty tracking."""
-        for k, v in self._dirty_names.items():
-            self._names[k] = v
-        for k, v in self._dirty_money.items():
-            self._money[k] = v
-        for k, v in self._dirty_pics.items():
-            self._class_to_pic[k] = v
-        for k, v in self._dirty_roles.items():
-            self._class_flags[k] = v
-        self._dirty_names.clear()
-        self._dirty_money.clear()
-        self._dirty_pics.clear()
-        self._dirty_roles.clear()
+    def clear_dirty(self, keep: dict | None = None):
+        """Call after a save to reset the dirty tracking.
+
+        *keep* is {"names"|"money"|"pics"|"roles": iterable of class consts}
+        whose edits did NOT reach disk; those stay pending (and on screen) so
+        the user can see them and save again."""
+        keep = keep or {}
+        for kind, dirty, saved in (
+                ("names", self._dirty_names, self._names),
+                ("money", self._dirty_money, self._money),
+                ("pics", self._dirty_pics, self._class_to_pic),
+                ("roles", self._dirty_roles, self._class_flags)):
+            still = set(keep.get(kind, ()))
+            for k in [k for k in dirty if k not in still]:
+                saved[k] = dirty.pop(k)
 
     # ── Pic combo ──────────────────────────────────────────────────────────
 

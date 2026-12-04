@@ -362,6 +362,9 @@ class MoveDetailPanel(QWidget):
         super().__init__(parent)
         self._loading = False
         self._current_move: str | None = None
+        # (data, description) as last loaded into the fields; None when no
+        # move is shown.
+        self._shown: tuple | None = None
         self._build_ui()
         # Prevent scroll-wheel from changing combos/spins unless clicked
         try:
@@ -685,18 +688,32 @@ class MoveDetailPanel(QWidget):
             move_id = data.get("id", "")
             self.f_id.setText(f"(#{move_id})" if move_id else "—")
 
-            self.f_power.setValue(int(data.get("power", 0) or 0))
-            self.f_accuracy.setValue(int(data.get("accuracy", 0) or 0))
-            pp_val = int(data.get("pp", 0) or 0)
-            self.f_pp.setValue(pp_val)
-            self._update_pp_max(pp_val)
-            self.f_priority.setValue(int(data.get("priority", 0) or 0))
-            self.f_secondary.setValue(int(data.get("secondaryEffectChance", 0) or 0))
+            # Each box's range is widened to the stored value, so a value
+            # outside the usual range is SHOWN rather than clamped.
+            def _num(key):
+                try:
+                    return int(data.get(key, 0) or 0)
+                except (TypeError, ValueError):
+                    return 0
+            for box, key, lo, hi in (
+                    (self.f_power, "power", 0, 255),
+                    (self.f_accuracy, "accuracy", 0, 100),
+                    (self.f_pp, "pp", 0, 40),
+                    (self.f_priority, "priority", -7, 7),
+                    (self.f_secondary, "secondaryEffectChance", 0, 100)):
+                v = _num(key)
+                box.setRange(min(lo, v), max(hi, v))
+                box.setValue(v)
+            self._update_pp_max(self.f_pp.value())
 
-            # Type
+            # Type — a type the list lacks is added, never swapped for the
+            # first entry.
             t = str(data.get("type", "TYPE_NORMAL"))
             idx = self.f_type.findText(t)
-            self.f_type.setCurrentIndex(idx if idx >= 0 else 0)
+            if idx < 0:
+                self.f_type.addItem(t)
+                idx = self.f_type.count() - 1
+            self.f_type.setCurrentIndex(idx)
 
             # Effect
             effect = str(data.get("effect", ""))
@@ -709,11 +726,14 @@ class MoveDetailPanel(QWidget):
                 self.f_effect.setCurrentIndex(self.f_effect.count() - 1)
 
             # Target
+            # (a target the list lacks is added, not left showing the
+            # previous move's target).
             target = str(data.get("target", "MOVE_TARGET_SELECTED"))
-            for i, (_, val) in enumerate(TARGET_CHOICES):
-                if val == target:
-                    self.f_target.setCurrentIndex(i)
-                    break
+            idx = self.f_target.findData(target)
+            if idx < 0:
+                self.f_target.addItem(target, target)
+                idx = self.f_target.count() - 1
+            self.f_target.setCurrentIndex(idx)
 
             # Animation
             anim = str(data.get("animation", ""))
@@ -739,6 +759,10 @@ class MoveDetailPanel(QWidget):
             # Update derived displays
             self._update_category()
             self.btn_rename.setEnabled(True)
+
+            # What the fields show now, read the way a save reads them. A
+            # field still showing this was not edited (see save_current).
+            self._shown = self.collect()[1:]
 
         finally:
             self._loading = False
@@ -767,6 +791,7 @@ class MoveDetailPanel(QWidget):
     def clear(self):
         self._loading = True
         self._current_move = None
+        self._shown = None
         try:
             self.f_display_name.setText("—")
             self.f_constant.setText("MOVE_…")
@@ -988,13 +1013,23 @@ class MovesTabWidget(QWidget):
         move, data, desc = self._detail.collect()
         if move and move in self._moves_data:
             existing = dict(self._moves_data[move])
-            data = dict(data)
+            # Only fields the user changed are written. A field still showing
+            # what was loaded keeps its stored value, even one the field
+            # cannot show exactly.
+            shown = getattr(self._detail, "_shown", None)
+            shown_data, shown_desc = shown if shown else ({}, None)
+            # What is on screen now is what the next flush compares with, so
+            # a later change back to the loaded value is still written.
+            self._detail._shown = (dict(data), desc)
+            data = {k: v for k, v in data.items()
+                    if k not in shown_data or shown_data[k] != v}
             if "flags" in data:
                 data["flags"] = self._merge_flags(
                     existing.get("flags"), data.get("flags"))
             existing.update(data)
             self._moves_data[move] = existing
-            self._move_descriptions[move] = desc
+            if shown is None or desc != shown_desc:
+                self._move_descriptions[move] = desc
         self._dirty = False
 
     def get_moves_data(self) -> dict:

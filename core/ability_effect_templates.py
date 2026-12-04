@@ -2651,10 +2651,8 @@ def generate_field_code(template_id: str, ability_const: str,
         # the build.  Emit a self-contained `if (...) return BATTLE_RUN_SUCCESS;`
         # block instead — the new apply-site places it right after the
         # existing `return BATTLE_RUN_SUCCESS;` so control-flow is preserved.
-        # Wrap the body in `{ }` so `_remove_marker_block` can find its
-        # matching closing brace and remove the whole thing cleanly on
-        # edit/remove — a brace-less `if (...) <stmt>;` leaves the single
-        # statement orphaned when the marker comment is stripped.
+        # The body is braced so the block stays one self-contained
+        # statement wherever it is inserted.
         code = (
             f"    // {ability_const}: guaranteed escape\n"
             f"    if (gBattleMons[gActiveBattler].ability == {ability_const})\n"
@@ -2935,6 +2933,7 @@ def apply_battle_effect(project_root: str, template_id: str,
             _ensure_snow_warning_battle_script(project_root)
 
     code_blocks = generate_battle_code(template_id, ability_const, params)
+    _precheck_apply(project_root, ability_const, code_blocks)
     written = 0
 
     for rel_path, snippet in code_blocks:
@@ -2942,18 +2941,20 @@ def apply_battle_effect(project_root: str, template_id: str,
         if not os.path.isfile(filepath):
             continue
 
-        with open(filepath, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+        lines = _read_lines(filepath)
+        nl = _line_ending(lines)
 
-        # Remove existing code for this ability first
-        _remove_ability_from_lines(lines, ability_const)
+        # Replace this ability's earlier PorySuite-written block, if any.
+        # Code PorySuite did not write is never deleted (_precheck_apply
+        # refused above when it would clash).
+        _remove_own_blocks(lines, ability_const)
 
         # Find insertion point
         if rel_path == "src/battle_util.c" and "case " in snippet:
             insert_at = _find_insertion_point_battle_util(lines, template_id)
             if insert_at is not None:
                 # Insert the new case block
-                new_lines = [ln + "\n" for ln in snippet.split("\n")]
+                new_lines = [ln + nl for ln in _fenced(snippet, ability_const).split("\n")]
                 for idx, ln in enumerate(new_lines):
                     lines.insert(insert_at + idx, ln)
                 written += 1
@@ -2970,7 +2971,7 @@ def apply_battle_effect(project_root: str, template_id: str,
                             insert_at = j + 1
                             break
             if insert_at:
-                new_lines = [ln + "\n" for ln in snippet.split("\n")]
+                new_lines = [ln + nl for ln in _fenced(snippet, ability_const).split("\n")]
                 for idx, ln in enumerate(new_lines):
                     lines.insert(insert_at + idx, ln)
                 written += 1
@@ -2989,7 +2990,7 @@ def apply_battle_effect(project_root: str, template_id: str,
                             break
                     break
             if insert_at:
-                new_lines = [ln + "\n" for ln in snippet.split("\n")]
+                new_lines = [ln + nl for ln in _fenced(snippet, ability_const).split("\n")]
                 for idx, ln in enumerate(new_lines):
                     lines.insert(insert_at + idx, ln)
                 written += 1
@@ -3006,15 +3007,39 @@ def apply_battle_effect(project_root: str, template_id: str,
                             break
                     break
             if insert_at:
-                new_lines = [ln + "\n" for ln in snippet.split("\n")]
+                new_lines = [ln + nl for ln in _fenced(snippet, ability_const).split("\n")]
                 for idx, ln in enumerate(new_lines):
                     lines.insert(insert_at + idx, ln)
                 written += 1
 
-        with open(filepath, "w", encoding="utf-8", newline='\n') as f:
-            f.writelines(lines)
+        _write_lines(filepath, lines)
 
     return written
+
+
+def precheck_battle_effect(project_root: str, template_id: str,
+                           ability_const: str, params: Dict[str, Any]) -> None:
+    """Raise AbilityEffectRefused if apply_battle_effect would refuse."""
+    _precheck_apply(project_root, ability_const,
+                    generate_battle_code(template_id, ability_const, params))
+
+
+def precheck_field_effect(project_root: str, template_id: str,
+                          ability_const: str, params: Dict[str, Any]) -> None:
+    """Raise AbilityEffectRefused if apply_field_effect would refuse."""
+    _precheck_apply(project_root, ability_const,
+                    generate_field_code(template_id, ability_const, params))
+
+
+def _precheck_apply(project_root: str, ability_const: str,
+                    code_blocks: list) -> None:
+    """Refuse (before any file is written) when inserting a block would
+    clash with code PorySuite did not write."""
+    for rel_path, snippet in code_blocks:
+        filepath = os.path.join(project_root, rel_path)
+        if os.path.isfile(filepath):
+            _check_no_duplicate_case(_read_lines(filepath), ability_const,
+                                     snippet, rel_path)
 
 
 def apply_field_effect(project_root: str, template_id: str,
@@ -3024,6 +3049,7 @@ def apply_field_effect(project_root: str, template_id: str,
     Returns the number of code blocks written.
     """
     code_blocks = generate_field_code(template_id, ability_const, params)
+    _precheck_apply(project_root, ability_const, code_blocks)
     written = 0
 
     for rel_path, snippet in code_blocks:
@@ -3031,15 +3057,11 @@ def apply_field_effect(project_root: str, template_id: str,
         if not os.path.isfile(filepath):
             continue
 
-        with open(filepath, "r", encoding="utf-8") as f:
-            lines = f.readlines()
+        lines = _read_lines(filepath)
+        nl = _line_ending(lines)
 
-        # Remove existing code for this ability in this file.
-        # Marker-block remover handles the `// ABILITY_*: description`
-        # + `{ ... }` pattern that field templates emit; the case/inline
-        # remover is a fallback for any legacy shape that may still exist.
-        _remove_marker_block(lines, ability_const)
-        _remove_ability_from_lines(lines, ability_const)
+        # Replace this ability's earlier PorySuite-written block, if any.
+        _remove_own_blocks(lines, ability_const)
 
         # Find insertion point based on which file and template
         insert_at = None
@@ -3152,168 +3174,395 @@ def apply_field_effect(project_root: str, template_id: str,
                     break
 
         if insert_at is not None:
-            new_lines = [ln + "\n" for ln in snippet.split("\n")]
+            new_lines = [ln + nl for ln in _fenced(snippet, ability_const).split("\n")]
             for idx, ln in enumerate(new_lines):
                 lines.insert(insert_at + idx, ln)
             written += 1
 
-            with open(filepath, "w", encoding="utf-8", newline='\n') as f:
-                f.writelines(lines)
+            _write_lines(filepath, lines)
 
     return written
 
 
-def remove_battle_effect(project_root: str, ability_const: str) -> int:
-    """Remove all battle effect code for an ability from C files.
+class AbilityEffectRefused(Exception):
+    """Changing an ability's effect would delete code PorySuite did not write
+    (the game's own implementation, or a project's). Nothing was changed;
+    the message says what to do instead, and ``locations`` lists every
+    ``file:line`` that would need editing by hand."""
 
-    Returns the number of blocks removed.
-    """
-    removed = 0
-    for rel_path in ["src/battle_util.c", "src/pokemon.c",
-                     "src/battle_script_commands.c", "src/battle_main.c"]:
+    def __init__(self, message: str, ability_const: str = "",
+                 locations: tuple = ()):
+        super().__init__(message)
+        self.ability_const = ability_const
+        self.locations = list(locations)
+
+
+# Every block PorySuite inserts is wrapped in these two comment lines, and
+# removal deletes what sits between a matching pair (plus bare blocks from
+# before the fences that are provably PorySuite's, see below). The name in
+# the fence is the constant WITHOUT its ABILITY_ prefix, so the fence lines
+# never look like code naming the ability to the effect detectors.
+_FENCE_BEGIN = "// porysuite-ability-effect begin {}"
+_FENCE_END = "// porysuite-ability-effect end {}"
+
+
+def _fence_lines(ability_const: str) -> Tuple[str, str]:
+    short = ability_const[len("ABILITY_"):] if ability_const.startswith("ABILITY_") else ability_const
+    return _FENCE_BEGIN.format(short), _FENCE_END.format(short)
+
+
+def _fenced(snippet: str, ability_const: str) -> str:
+    """Wrap a generated snippet in this ability's fence lines, indented like
+    the snippet's first line."""
+    first = snippet.split("\n", 1)[0]
+    indent = first[:len(first) - len(first.lstrip())]
+    begin, end = _fence_lines(ability_const)
+    return f"{indent}{begin}\n{snippet}\n{indent}{end}"
+
+
+def _fenced_ranges(lines: list[str], ability_const: str) -> list[Tuple[int, int]]:
+    """(first, last) line index of every fenced block for this ability."""
+    begin, end = _fence_lines(ability_const)
+    ranges: list[Tuple[int, int]] = []
+    start = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s == begin:
+            start = i
+        elif s == end and start is not None:
+            ranges.append((start, i))
+            start = None
+    return ranges
+
+
+# ── Blocks written before the fences existed ──
+# Before fences, PorySuite inserted each generated snippet bare. Such a block
+# is still recognised as PorySuite's when its lines are EXACTLY a snippet some
+# PorySuite version generated for this ability (any template, any params),
+# compared with the ability's name replaced by a token. Current templates are
+# generated live; earlier releases' outputs are kept as hashes below (taken
+# from every committed version of this file). Shapes that also occur in stock
+# pokefirered's own source are never claimed — several templates copy the
+# game's code verbatim, so a match there proves nothing (and a renamed stock
+# ability would match too).
+_SHAPE_TOKEN = "<ABILITY>"
+
+_EARLIER_SHAPES = frozenset((
+    "00cadb2325db85dd", "021afebed2d96db4", "02bcc1f7b6f566ef", "02c2b4b14816be09",
+    "033e7ad868744e3b", "049ef2f3d24ed765", "05219c18de73913c", "052c767f06c0b1ee",
+    "053b08f22d237b8b", "05f849ec5f5d41c9", "062e53918c267871", "06eabc840e9db19c",
+    "0717325a89052dcb", "07a5eac3a17aabeb", "081e92c72453ec06", "083101b44812b358",
+    "089f3201641ad19f", "0ad99b1a191be87e", "0b73df6f6db263db", "0d7f8e8c749c5dfa",
+    "0da244038cd7da62", "0de0f78b05c5d8cb", "0e92a89332b3b623", "0fa593de0ddf4f24",
+    "110e9066c1bd136e", "1173ad4e033aca41", "11ca9e56eb60cfa7", "12098725d5bdd673",
+    "1235257676be4031", "128657afc9c2dd0e", "1442e807909b37d2", "14a3a05b7cee8b20",
+    "14ec289ff38b7f09", "1630f0e5df2e3170", "1632de8d7af5282c", "165ca83894af9b4a",
+    "1982eadecea3737e", "19b01bd1baf203de", "19ee69ffde36b483", "1a845d2e0236221a",
+    "1bbe01cae7495255", "1bdd20946178cd28", "1eeebce709c80bb3", "1f093ef880383c78",
+    "1f63dedae8e220d3", "213ac1bda81d4812", "213f61c5ff237862", "21a89e42c1450728",
+    "229a2f01bb6dda5d", "2319f8f99e5328b9", "23b7b2744d9e0644", "245adf826069582c",
+    "252fce91ede077ef", "253652c78c73cd15", "262935d882dbb4fd", "26b52ed9dc78c39d",
+    "26fd5041586172ac", "287aa4f573ee6ba4", "29cd43cda3daedee", "2c1308814be9835c",
+    "2cfa114c10c7bfec", "2d09be64e7c4db6d", "2d1bb0b58a0c9bd6", "2d1dac90df861280",
+    "2d2a6edf2e2c762d", "2d2ab3de3d04f34e", "2d8030f7a6674cfd", "2f17d79ec14cacb3",
+    "2fa9d9efcff6dc3e", "30c65d50f0ee5b6b", "31b9a28b0d8a83d4", "322d9850461d081a",
+    "326a5b2f819c7413", "32cf8594affc3802", "34b9919256eb8bcc", "353fcbc902b554c6",
+    "355d98b2cc891985", "36a385fef75eef95", "39999c51b08634ae", "39b89109ecf064d8",
+    "3a38cbdb61990cbb", "3ac6fcd6027997d5", "3bf05a4ad04baa32", "3c7c779eee0f5a6e",
+    "3cc46fa496d7b11e", "3d876025096bd8cf", "3e900fb4ac683be9", "3ed6e93d837239a1",
+    "3f1c1065e4dcef2a", "416f9b864f8094f2", "418828d78a4b7339", "4193ca8b76998c37",
+    "421539da69947b80", "4231fa119c1d6441", "4303d75312b09a93", "4336654e6a23682c",
+    "447dd9dc8bc9abb3", "45a8006c3291c2cc", "45d3912c324c1613", "46dd55e6eb90a3c5",
+    "475e54f4ed0c8948", "4820686c19cb8e1b", "484cea54aa42d61d", "48f4920dfb136ae3",
+    "49617828c3de218b", "4971174608dbdd03", "4a53d3798bf3b2dd", "4cd5bcba3077ee2f",
+    "4dfec5ee5eed635a", "4e8e9e240d577d63", "4e9a398f1f548105", "4edbe83dead855ac",
+    "4fe990a69823b2be", "5084eb06dab549d8", "51b067d63bf6125f", "52bcbd3578a3cbd2",
+    "5301aad9f3200f67", "541c45d5d578426d", "54761b5a3465535f", "54d97ca7eaa286bb",
+    "55c3a050be552224", "55d099dcd81c46d7", "56442988a442a83b", "567045c736df49f4",
+    "5967d099169c6e65", "5c162eea9ebd6d88", "5dcb09ae1dfd1f7c", "5df525da101aed50",
+    "5f01d3c61800db3e", "5f72550dc4d81506", "60924c9b15a44abd", "60b4b3a67e234e27",
+    "60da33ab91783941", "6112ab629321beeb", "61226705b4902f74", "63056a5bf5a8f513",
+    "64b8e0857bb6d1af", "651e29f82e2f8d17", "65e83f3d8de9905f", "669ead14e8860cc2",
+    "674eebe34851a0cc", "678a37e03770793e", "699b411f1ebef313", "6b1b57603231d51e",
+    "6bce108b74f30a9e", "6cf7eed1f56c589f", "6d149c893e66a2ca", "712b70fef97c2c04",
+    "7289692c66c327ba", "73ae013a91fd9550", "73d10e723a09c91a", "745b1e94264056b8",
+    "75ab4c7e63825505", "75ea076bf0e85ee6", "765bd34962eadafa", "775ef4050fba9620",
+    "78f298601c12e310", "79217868ab0483c5", "79b7d152ea8b0130", "7cf2477fb75e4569",
+    "7d643d9c3f085637", "7d88a65af7a2ac2a", "7dec193a1f276b0a", "7e0ff164c8a2afe6",
+    "7e3894fea94e30fc", "7e676144330d0f38", "7eff2e51b6fa084b", "801f11ac5b2a9fae",
+    "804b7e7d67df7e42", "8183da4e58d86f94", "82d57172e28dd3d9", "8388950aabeb8269",
+    "8399d087c5b444bb", "840090358c0a7bf7", "84bedf9823b6c90f", "84d23b69115f05a7",
+    "85acebeba1ffd7ff", "85be673d25460638", "85eb98362269c3b2", "885247632c1bf00d",
+    "88ade3a2c5e06ebc", "8a5ae699cad3fb83", "8a5f78ac842eca11", "8aca480b257698bd",
+    "8b5a411d524caa1b", "8bb6a8daef4ffcca", "8d78e4c2040ba8e8", "8f295b9796ef3ef9",
+    "8f37d4ad7024baa6", "90b0ef3eb030d73c", "914bceed33005280", "91c1bd689eeafef5",
+    "9282ffddd9175d68", "9579653c38f6dd9b", "95c33c161a7d10bd", "96cb4503542bb9a9",
+    "97c77504bc94cc5c", "9a2bbcb0db2ccd7d", "9ac53d83ed6ed31f", "9e5051d785793104",
+    "9e93df59ff7b87aa", "9e94063b21cf3fae", "9f60786085e43a7c", "a0e235e24bda22d5",
+    "a1e7620b5205d550", "a1e7daf9c7465ade", "a2f3134d5b292e57", "a49119fa2695a4ef",
+    "a73ad4cc898a1c4e", "a908ff49ddb127aa", "a9256d8a6177e81b", "a959e6b223ad3961",
+    "a9dcfe424d5a37c6", "aaac06f9a7d9af85", "aac9f11d96be0501", "aaed6ef2bac7bba8",
+    "aeb6782aeca84561", "aed227478d15c708", "af16ec6af0fac3b0", "af6788ad82130d85",
+    "afb40cdac6668749", "b010c98dae0f8d9f", "b082ba6f038ece5c", "b085ccb222ac1bde",
+    "b1c039956512b1ec", "b21758948b375c56", "b2ae695fed684525", "b394e75d52944f83",
+    "b4e9f6ddd66a254f", "b67d0cbded0c71e7", "b77edecf373c369d", "b7a04754770ee746",
+    "b7e467623faf9191", "b8fd47d4efdba9a7", "baac6604358db918", "bb5b2ef53e0f4343",
+    "bb6020f4e0bdfa10", "bba7dd7e39e0054e", "bc7e8f5964386dfd", "bcc333bea1744647",
+    "bd45503b8bdcab05", "bd9f083d00b0e52e", "be3007644cc78098", "bead8019a641b530",
+    "c0d3de808ee7536e", "c0e0b0a7d50f53d1", "c15f3f2435317895", "c37e681589910117",
+    "c3af980ff97ae636", "c52385587f661262", "c6b359b55fac706e", "c86553aa2e8ddd5c",
+    "c88025df5bb4f59e", "c8abb03ca20b717a", "c8cff28a05726332", "c8f02d6ea3a83805",
+    "cc8175a365fbebbe", "cce240db323745f6", "cdc1accc86c25508", "cdf1cfa96b96b7e5",
+    "ce84ed28299fd539", "cf1623c3fbb3ca6e", "cf3d3be2d0a5f786", "cf523a2a81726b39",
+    "cf6e48d866aafba5", "cfff9321fb59b557", "d193c163fe2ee8f6", "d1b12b87d5cecc65",
+    "d250516a752e8596", "d331a019297ed42e", "d35e008ac29fd3b0", "d4687335f21bb4b7",
+    "d4d4bf0eaeb6eaa7", "d500ac62080a994c", "d50d8143c771cf99", "d5308ab2b7562fb6",
+    "d5cf756ea7cfd2e5", "d5d876c75659785c", "d7645abcb389b66a", "d9075cac4b3744f6",
+    "d91e8e5e2b1ff90f", "d9b32abe879ff92c", "d9b5ec77ad1936f1", "da59e34c08ffae5e",
+    "da66e51297ce15b8", "dafbdcf917568440", "db74ae31ddd671d4", "dbda668407df5958",
+    "dd33045c65b19b97", "ddc2cae9769277fc", "de196aa55763f011", "df5a43c822d2e0fe",
+    "df95a05bf088faca", "e3f10dbb3483cf19", "e400769025483bf0", "e46e672b1300f1dc",
+    "e55073a93caa44ad", "e6abeca2fd588228", "e93e519a5779b30e", "ea533b9bec652683",
+    "ebce3ce36ce3aea4", "ebd18c18abf7e3d3", "ee21ce019204d636", "eec98d18dd0af33b",
+    "ef0d625f8f8039ee", "ef9c5f87b1384f17", "f0375e2262b2eaa3", "f152d38369c7839e",
+    "f1db8e4615628f21", "f246eb4ca46a9831", "f2953dcadb607944", "f2a0bb68da24960a",
+    "f3100fdc32183cda", "f34274cb1225e6b0", "f43787474bf8dec7", "f4c9e78101b464fe",
+    "f5c322f60a8c1837", "f899c4835befd550", "f8a600963a2f94dd", "f96c015768a36560",
+    "f9a544493e7f5ab0", "f9d3ed73a3a92d18", "fc9314e7d1fffd50", "fd8bc29188e2c582",
+    "fda6d62174f75af0", "fdf64169033c3371", "ff8723e3b31cdb44", "ffc48a1e98c7918d",
+    "ffd86dea2665b33e", "ffda5baa7b6c895b",
+))
+_STOCK_CODE_SHAPES = frozenset((
+    "0e3bf470fc78db3e", "2ee61aa57ebbb946", "34aab4a61c94676b", "49099e1e6fab652a",
+    "8069b976e76eaf45", "84b8486c079adcdf", "b25fc80ffd18c1e0", "bdd09ec5e24e7c52",
+    "c205b5400c82fc19", "c354f3d1643805cd", "c96e341310351f4b", "d7a2437ce489c41b",
+    "f603bc8d23bfbef5", "f84b037d93732c5d", "fa5dc8859903011a", "fdc2f310e4f13d77",
+))
+
+
+_shape_index = None
+
+
+def _shape_hash(text: str) -> str:
+    import hashlib
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def _known_shapes() -> Tuple[frozenset, list]:
+    """(hashes of every snippet shape PorySuite generated and may claim,
+    block lengths to try, longest first). Built once."""
+    global _shape_index
+    if _shape_index is None:
+        import itertools
+        placeholder = "ABILITY_PORYSUITE_SHAPE_PLACEHOLDER"
+        current = {}
+        for gen, templates in ((generate_battle_code, BATTLE_TEMPLATES),
+                               (generate_field_code, FIELD_TEMPLATES)):
+            for t in templates:
+                for combo in itertools.product(
+                        *[[v for _l, v in p.choices] for p in t.params]):
+                    params = {p.id: v for p, v in zip(t.params, combo)}
+                    try:
+                        blocks = gen(t.id, placeholder, params)
+                    except Exception:
+                        continue
+                    for _rel, snippet in blocks:
+                        shape = snippet.replace(placeholder, _SHAPE_TOKEN)
+                        current[_shape_hash(shape)] = shape.count("\n") + 1
+        hashes = (set(current) | _EARLIER_SHAPES) - _STOCK_CODE_SHAPES
+        # Earlier shapes' line counts are not stored; try every count up to
+        # the longest snippet ever generated (38 lines when they were taken).
+        longest = max([38, *current.values()])
+        _shape_index = (frozenset(hashes), list(range(longest, 0, -1)))
+    return _shape_index
+
+
+def _code_of(line: str) -> str:
+    return line.split("//", 1)[0].strip()
+
+
+def _removal_is_self_contained(lines: list[str], a: int, b: int) -> bool:
+    """Deleting lines a..b leaves the surrounding code meaning what it did:
+    the block balances its own braces and parentheses, is not the tail of a
+    condition or an else-chain, is not the body of a brace-less if/else/loop
+    above it, and a removed `case` does not change what falls through."""
+    code = [_code_of(ln) for ln in lines[a:b + 1]]
+    joined = "\n".join(code)
+    if joined.count("{") != joined.count("}") or joined.count("(") != joined.count(")"):
+        return False
+    first = next((c for c in code if c), "")
+    if not first or first.startswith(("else", "||", "&&")):
+        return False
+    after = next((_code_of(ln) for ln in lines[b + 1:] if _code_of(ln)), "")
+    if after.startswith("else"):
+        return False
+    before = next((_code_of(ln) for ln in reversed(lines[:a]) if _code_of(ln)), "")
+    if (before in ("else", "do")
+            or re.match(r'(?:else\s+)?(?:if|for|while)\b.*\)$', before)):
+        return False
+    if first.startswith("case "):
+        last = next((c for c in reversed(code) if c), "")
+        if not last.endswith("break;"):
+            return False
+        if not (before.endswith(("break;", "{")) or before.startswith("return")):
+            return False
+    return True
+
+
+def _legacy_ranges(lines: list[str], ability_const: str,
+                   skip: set) -> list[Tuple[int, int]]:
+    """(first, last) line index of every unfenced block that is exactly a
+    snippet PorySuite generated for this ability, and safe to delete alone."""
+    hashes, lengths = _known_shapes()
+    pat = re.compile(r'\b' + re.escape(ability_const) + r'\b')
+    refs = [i for i, ln in enumerate(lines) if i not in skip and pat.search(ln)]
+    found: list[Tuple[int, int]] = []
+    taken = set(skip)
+    for i in refs:
+        if i in taken:
+            continue
+        hit = None
+        for n in lengths:
+            for a in range(max(0, i - n + 1), i + 1):
+                b = a + n - 1
+                if b >= len(lines) or any(k in taken for k in range(a, b + 1)):
+                    continue
+                text = "\n".join(ln.rstrip("\r\n") for ln in lines[a:b + 1])
+                if (_shape_hash(pat.sub(_SHAPE_TOKEN, text)) in hashes
+                        and _removal_is_self_contained(lines, a, b)):
+                    hit = (a, b)
+                    break
+            if hit:
+                break
+        if hit:
+            found.append(hit)
+            taken.update(range(hit[0], hit[1] + 1))
+    return found
+
+
+def _own_ranges(lines: list[str], ability_const: str) -> list[Tuple[int, int]]:
+    """Every block of this ability PorySuite can prove it wrote: fenced ones,
+    and bare ones written before fences existed."""
+    fenced = _fenced_ranges(lines, ability_const)
+    inside = {k for a, b in fenced for k in range(a, b + 1)}
+    return sorted(fenced + _legacy_ranges(lines, ability_const, inside))
+
+
+def _remove_own_blocks(lines: list[str], ability_const: str) -> int:
+    """Delete this ability's PorySuite-written blocks (in place)."""
+    ranges = _own_ranges(lines, ability_const)
+    for a, b in reversed(ranges):
+        del lines[a:b + 1]
+    return len(ranges)
+
+
+def _unfenced_refs(lines: list[str], ability_const: str) -> list[int]:
+    """Line indices naming the ability outside every block PorySuite can
+    prove it wrote — code the game or the project wrote, which this module
+    never deletes."""
+    inside = set()
+    for a, b in _own_ranges(lines, ability_const):
+        inside.update(range(a, b + 1))
+    pat = re.compile(r'\b' + re.escape(ability_const) + r'\b')
+    return [i for i, line in enumerate(lines)
+            if i not in inside and pat.search(line)]
+
+
+def _read_lines(filepath: str) -> list[str]:
+    with open(filepath, "r", encoding="utf-8", newline="") as f:
+        return f.read().splitlines(keepends=True)
+
+
+def _write_lines(filepath: str, lines: list[str]) -> None:
+    with open(filepath, "w", encoding="utf-8", newline="") as f:
+        f.writelines(lines)
+
+
+def _line_ending(lines: list[str]) -> str:
+    return "\r\n" if lines and lines[0].endswith("\r\n") else "\n"
+
+
+def _refuse_unfenced(ability_const: str, where: list[str], action: str) -> None:
+    raise AbilityEffectRefused(
+        f"{ability_const}: its current effect is code PorySuite did not write, "
+        f"so PorySuite will not {action} it — that could delete the game's or "
+        f"the project's own code. Nothing was changed. To change the effect, "
+        f"remove the ability's code by hand from these lines, then save "
+        "again:\n  " + "\n  ".join(where)
+        + "\nOr leave it: the ability keeps its current effect.",
+        ability_const, where)
+
+
+def _remove_effect(project_root: str, ability_const: str,
+                   rel_paths: list[str], dry_run: bool = False) -> int:
+    files = {}
+    own = 0
+    unfenced: list[str] = []
+    for rel_path in rel_paths:
         filepath = os.path.join(project_root, rel_path)
         if not os.path.isfile(filepath):
             continue
-
-        with open(filepath, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-
-        count = _remove_ability_from_lines(lines, ability_const)
-        if count > 0:
-            with open(filepath, "w", encoding="utf-8", newline='\n') as f:
-                f.writelines(lines)
-            removed += count
-
-    return removed
-
-
-def remove_field_effect(project_root: str, ability_const: str) -> int:
-    """Remove field effect code for an ability from all field-effect files."""
+        lines = _read_lines(filepath)
+        files[filepath] = lines
+        own += len(_own_ranges(lines, ability_const))
+        unfenced += [f"{rel_path}:{i + 1}"
+                     for i in _unfenced_refs(lines, ability_const)]
+    if not own:
+        if unfenced:
+            _refuse_unfenced(ability_const, unfenced, "remove")
+        return 0
+    if dry_run:
+        return own
     removed = 0
-    for rel_path in ["src/wild_encounter.c", "src/battle_script_commands.c",
-                     "src/battle_main.c", "src/daycare.c"]:
-        filepath = os.path.join(project_root, rel_path)
-        if not os.path.isfile(filepath):
-            continue
-
-        with open(filepath, "r", encoding="utf-8") as f:
-            lines = f.readlines()
-
-        # Marker-block remover first (handles the `// ABILITY_*:` + braced
-        # block pattern used by field templates), then the generic remover
-        # as a fallback for any case/inline-style references.
-        count = _remove_marker_block(lines, ability_const)
-        count += _remove_ability_from_lines(lines, ability_const)
-        if count > 0:
-            with open(filepath, "w", encoding="utf-8", newline='\n') as f:
-                f.writelines(lines)
-            removed += count
-
+    for filepath, lines in files.items():
+        n = _remove_own_blocks(lines, ability_const)
+        if n:
+            _write_lines(filepath, lines)
+            removed += n
     return removed
 
 
-def _remove_marker_block(lines: list[str], ability_const: str) -> int:
-    """Remove a field-effect marker block for an ability (in-place).
+_BATTLE_EFFECT_FILES = ["src/battle_util.c", "src/pokemon.c",
+                        "src/battle_script_commands.c", "src/battle_main.c"]
+_FIELD_EFFECT_FILES = ["src/wild_encounter.c", "src/battle_script_commands.c",
+                       "src/battle_main.c", "src/daycare.c"]
 
-    Field-effect templates emit a marker comment line of the form
-    `// ABILITY_CONST: <description>` immediately above a single
-    braced statement (either a bare `{ ... }` block or an `if (...)`
-    / `for (...)` whose body is braced). This helper finds the
-    marker, then removes from the marker line through the matching
-    closing `}` that terminates the following block.
 
-    Returns the number of marker blocks removed.
+def remove_battle_effect(project_root: str, ability_const: str,
+                         dry_run: bool = False) -> int:
+    """Remove the battle effect code PorySuite wrote for an ability.
+
+    Only blocks PorySuite can prove it wrote are removed: fenced ones, and
+    bare ones that are exactly an earlier PorySuite snippet. When the
+    ability's effect exists only as other code, raises AbilityEffectRefused
+    (listing the lines) and changes nothing. Returns the number of blocks
+    removed. With *dry_run* nothing is written: it only raises (or not) and
+    counts what would be removed, so a caller can check every step first.
     """
-    import re as _re
-    marker_pat = _re.compile(
-        r'^\s*//\s*' + _re.escape(ability_const) + r'\s*:'
-    )
-    removed = 0
-    i = 0
-    while i < len(lines):
-        if marker_pat.match(lines[i]):
-            # Find the first `{` on this or subsequent non-empty lines.
-            # Must be on the same line or within the next few lines so we
-            # don't accidentally swallow unrelated code after a lone comment.
-            brace_line = None
-            for j in range(i, min(i + 5, len(lines))):
-                if '{' in lines[j]:
-                    brace_line = j
-                    break
-            if brace_line is None:
-                # Lone marker comment with no following block: remove
-                # just the comment line so it doesn't confuse detectors.
-                del lines[i]
-                removed += 1
-                continue
-
-            # Walk braces starting at brace_line. Some blocks have the
-            # opening `{` on a dedicated line; others have it inline
-            # with `if (...)`. Either way we start counting at brace_line.
-            depth = 0
-            end = brace_line
-            for j in range(brace_line, len(lines)):
-                depth += lines[j].count('{') - lines[j].count('}')
-                if depth <= 0 and j >= brace_line:
-                    end = j
-                    break
-            del lines[i:end + 1]
-            removed += 1
-            continue
-        i += 1
-    return removed
+    return _remove_effect(project_root, ability_const, _BATTLE_EFFECT_FILES,
+                          dry_run)
 
 
-def _remove_ability_from_lines(lines: list[str], ability_const: str) -> int:
-    """Remove case blocks and inline references for an ability (in-place).
+def remove_field_effect(project_root: str, ability_const: str,
+                        dry_run: bool = False) -> int:
+    """Remove the field effect code PorySuite wrote for an ability (same
+    rules as remove_battle_effect, *dry_run* included)."""
+    return _remove_effect(project_root, ability_const, _FIELD_EFFECT_FILES,
+                          dry_run)
 
-    Returns number of blocks removed.
-    """
-    removed = 0
 
-    # Remove case blocks
-    while True:
-        rng = _find_case_block_range(lines, ability_const)
-        if not rng:
-            break
-        del lines[rng[0]:rng[1] + 1]
-        removed += 1
-
-    # Remove inline references (single-line or multi-line if blocks)
-    i = 0
-    while i < len(lines):
-        if ability_const in lines[i] and 'case ' not in lines[i]:
-            # Check if it's part of a small if-block
-            stripped = lines[i].strip()
-            if stripped.startswith('if ') or stripped.startswith('else if '):
-                # Remove the if-block (look for matching brace or single-line)
-                if '{' in lines[i]:
-                    depth = lines[i].count('{') - lines[i].count('}')
-                    end = i
-                    while depth > 0 and end + 1 < len(lines):
-                        end += 1
-                        depth += lines[end].count('{') - lines[end].count('}')
-                    del lines[i:end + 1]
-                elif i + 1 < len(lines) and '{' in lines[i + 1]:
-                    depth = 0
-                    end = i
-                    for j in range(i, len(lines)):
-                        depth += lines[j].count('{') - lines[j].count('}')
-                        if depth <= 0 and j > i:
-                            end = j
-                            break
-                    del lines[i:end + 1]
-                else:
-                    # Single-line if + next statement line
-                    if i + 1 < len(lines) and lines[i + 1].strip().startswith('g'):
-                        del lines[i:i + 2]
-                    else:
-                        del lines[i]
-                removed += 1
-                continue
-        i += 1
-
-    return removed
+def _check_no_duplicate_case(lines: list[str], ability_const: str,
+                             snippet: str, rel_path: str) -> None:
+    """A second `case ABILITY_X:` in the same switch does not compile. If the
+    file already has one PorySuite did not write, refuse instead of
+    deleting it."""
+    if f"case {ability_const}:" not in snippet:
+        return
+    pat = re.compile(r'^\s*case\s+' + re.escape(ability_const) + r'\s*:')
+    hits = [i for i in _unfenced_refs(lines, ability_const) if pat.match(lines[i])]
+    if hits:
+        _refuse_unfenced(ability_const, [f"{rel_path}:{i + 1}" for i in hits],
+                         "replace")
 
 
 # ═══════════════════════════════════════════════════════════════════════════════

@@ -252,31 +252,33 @@ def test_unsupported_methods_are_labelled_not_removed(src):
 
 # ── the writer must no longer be able to emit non-numeric params ─────────────
 
-def test_fmt_param_never_emits_the_word_None_for_a_valid_row():
-    """End-to-end on the real writer helper: every param the validator now
-    allows for a level method must format as a number."""
-    import importlib.util as ilu
-    s = ilu.spec_from_file_location(
-        "pd", os.path.join(_ROOT, "core", "pokemon_data.py"))
+def test_writer_never_emits_the_word_None_for_an_evolution_row():
+    """End-to-end on the real row renderer: every param the validator allows
+    for a level method formats as a number, and a row whose param is missing
+    is REFUSED (ValueError) instead of being written as the text "None".
+    Strict since the 2026-12-04 preserve-unknown-data audit, as the R1 repair
+    plan's step 2 asked; a refused species keeps its previous rows."""
     # pokemon_data pulls in the whole core package; extract just the helper.
     with open(os.path.join(_ROOT, "core", "pokemon_data.py"),
               encoding="utf-8") as fh:
         text = fh.read()
-    m = re.search(r"            def _fmt_param\(p\):.*?(?=\n            for )",
-                  text, re.S)
-    assert m, "_fmt_param not found"
-    body = "\n".join(l[12:] if l.startswith("            ") else l
+    m = re.search(r"    def _render_evo_row\(const: str, e\) -> str:.*?"
+                  r"(?=\n\n\S|\n\n    \S)", text, re.S)
+    assert m, "_render_evo_row not found"
+    body = "\n".join(l[4:] if l.startswith("    ") else l
                      for l in m.group(0).splitlines())
     ns = {}
     exec(body, ns)
-    fmt = ns["_fmt_param"]
+    render = ns["_render_evo_row"]
     for ok in (1, 16, 36, 100, "16", " 36 "):
-        out = fmt(ok)
-        assert out.strip().lstrip("-").isdigit(), f"{ok!r} -> {out!r}"
-    # And the shapes the validator now blocks are exactly the ones that used
-    # to produce broken C, which is why they must never reach the writer.
-    assert fmt(None) == "None"
-    assert fmt("abc") == "abc"
+        out = render("SPECIES_X", {"method": "EVO_LEVEL", "param": ok,
+                                   "targetSpecies": "SPECIES_Y"})
+        param = out.strip("{}").split(",")[1].strip()
+        assert param.lstrip("-").isdigit(), f"{ok!r} -> {out!r}"
+    for bad in (None, "", "   "):
+        with pytest.raises(ValueError):
+            render("SPECIES_X", {"method": "EVO_LEVEL", "param": bad,
+                                 "targetSpecies": "SPECIES_Y"})
 
 
 # ── the three unsupported methods must be VISIBLY flagged, not silent ───────

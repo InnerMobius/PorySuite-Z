@@ -399,20 +399,26 @@ def _remove_voicegroup_block(inc_path: str, vg_name: str) -> None:
     Block layout in voice_groups.inc is ``.align 2`` then ``voicegroupNNN::``
     then voice macros, repeated — there is NO ``.end`` / ``voicegroup_end``
     terminator. A block therefore runs from its (optional) leading ``.align``
-    through the line right before the NEXT voicegroup's leading ``.align`` /
-    label, or to EOF for the last block.
+    through its LAST data line (voice macro or ``.byte``-style data) before
+    the next voicegroup label, or EOF. What follows that last data line —
+    blank lines, an ``.include`` (vanilla includes ``sound/cry_tables.inc``
+    between two voicegroups), a comment heading the next block — is not part
+    of the block and stays.
 
     If ``vg_name`` is not found the file is left UNTOUCHED — this must never
     truncate to EOF (the old "scan for a non-existent .end marker" bug deleted
     from the target to the end of the file)."""
     import os
 
-    with open(inc_path, 'r', encoding='utf-8') as f:
+    # newline='' keeps each line's own ending; the rewrite must not convert
+    # a CRLF file to LF.
+    with open(inc_path, 'r', encoding='utf-8', newline='') as f:
         lines = f.readlines()
 
     label_re = re.compile(r'^\s*\w*voicegroup\w*\s*::')
     align_re = re.compile(r'^\s*\.align\b')
     target_re = re.compile(rf'^\s*{re.escape(vg_name)}\s*::')
+    data_re = re.compile(r'^\s*(voice_\w+|\.(?:byte|2byte|hword|4byte|word|int|long)\b)')
 
     label_idx = [i for i, ln in enumerate(lines) if label_re.match(ln)]
     target = next((i for i in label_idx if target_re.match(lines[i])), None)
@@ -426,13 +432,13 @@ def _remove_voicegroup_block(inc_path: str, vg_name: str) -> None:
     if start > 0 and align_re.match(lines[start - 1]):
         start -= 1
 
-    # End right before the NEXT voicegroup's leading .align / label, or EOF.
+    # End after the block's last data line before the next voicegroup label.
     later = [i for i in label_idx if i > target]
-    if later:
-        nxt = later[0]
-        end = nxt - 1 if (nxt > 0 and align_re.match(lines[nxt - 1])) else nxt
-    else:
-        end = len(lines)
+    limit = later[0] if later else len(lines)
+    end = target + 1
+    for i in range(target + 1, limit):
+        if data_re.match(lines[i].split('@')[0]):
+            end = i + 1
 
     del lines[start:end]
 

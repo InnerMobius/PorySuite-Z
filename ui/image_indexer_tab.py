@@ -1663,6 +1663,19 @@ class ImageIndexerWidget(QWidget):
             base = os.path.splitext(os.path.basename(self._source_path))[0]
         png_path = os.path.join(dir_path, f"{base}_indexed.png")
         pal_path = os.path.join(dir_path, f"{base}.pal")
+        # The default folder is the source image's own, where a sprite's
+        # palette (<name>.pal next to <name>.png) usually already lives. A
+        # folder picker gives no overwrite warning, so ask here.
+        existing = [p for p in (png_path, pal_path) if os.path.exists(p)]
+        if existing:
+            names = "\n".join(os.path.basename(p) for p in existing)
+            if QMessageBox.question(
+                    self, "Replace existing files?",
+                    f"These files already exist in that folder and would be "
+                    f"replaced:\n\n{names}\n\nReplace them?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+                return
         ok_png = export_indexed_png(self._indexed_img, self._palette, png_path)
         ok_pal = export_palette(self._palette, pal_path)
         if ok_png and ok_pal:

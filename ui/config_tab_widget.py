@@ -97,35 +97,58 @@ def _read_file(path: str) -> str:
 
 
 def _write_file(path: str, content: str) -> None:
-    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as fh:
+    # Keep the file's own line endings (a CRLF file stays CRLF).
+    newline = "\n"
+    try:
+        with open(path, "rb") as fh:
+            if b"\r\n" in fh.read():
+                newline = "\r\n"
+    except OSError:
+        pass
+    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline=newline) as fh:
         fh.write(content)
 
 
+# A top-level (column 0) make assignment: `VAR ?= x`, `VAR := x`, `VAR = x`.
+# Indented assignments are inside conditionals (vanilla's
+# `ifeq (modern,$(MAKECMDGOALS))\n  MODERN := 1`) and are never the default.
+def _mk_assignment(var: str) -> str:
+    return r"^(" + re.escape(var) + r"[ \t]*(?:\?=|:=|\+=|=)[ \t]*)([^\n#]*?)([ \t]*(?:#[^\n]*)?)$"
+
+
 def _parse_mk_value(text: str, var: str) -> str:
-    """Return current VALUE of  VAR := VALUE  in a Makefile snippet."""
-    m = re.search(r"^\s*" + re.escape(var) + r"\s*:=\s*(.+)$", text, re.MULTILINE)
-    return m.group(1).strip() if m else ""
+    """Return the current default VALUE of a top-level `VAR ?= VALUE`."""
+    m = re.search(_mk_assignment(var), text, re.MULTILINE)
+    return m.group(2).strip() if m else ""
 
 
 def _set_mk_value(text: str, var: str, value: str) -> str:
-    """Replace VALUE in  VAR := OLD  → VAR := VALUE.  Adds line if missing."""
-    pattern = r"(^\s*" + re.escape(var) + r"\s*:=\s*).+$"
-    replacement = r"\g<1>" + value
-    new_text, n = re.subn(pattern, replacement, text, flags=re.MULTILINE)
+    """Replace only the value of the top-level `VAR ?= OLD` line, keeping
+    its operator, spacing and trailing comment. Adds `VAR ?= VALUE` if the
+    project has no such line."""
+    new_text, n = re.subn(_mk_assignment(var),
+                          lambda m: m.group(1) + value + m.group(3),
+                          text, count=1, flags=re.MULTILINE)
     if n == 0:
-        new_text = text.rstrip("\n") + "\n" + var + " := " + value + "\n"
+        new_text = text.rstrip("\n") + "\n" + var + " ?= " + value + "\n"
     return new_text
+
+
+def _define_pattern(name: str) -> str:
+    # [ \t] (never \s) so a match can never run onto the next line.
+    return (r"^(#define[ \t]+" + re.escape(name) + r")(?:([ \t]+)([^\n]*?))?"
+            r"([ \t]*(?://[^\n]*)?)$")
 
 
 def _parse_define_value(text: str, name: str) -> str | None:
     """
-    Return the value after #define NAME in config.h.
+    Return the value after #define NAME in config.h, exactly as written
+    (e.g. "(LOG_HANDLER_AGB_PRINT)"); "" for a bare #define.
     Returns None if the define is commented out (//#define).
     """
-    m = re.search(r"^#define\s+" + re.escape(name) + r"(?:\s+(\S+))?\s*$",
-                  text, re.MULTILINE)
+    m = re.search(_define_pattern(name), text, re.MULTILINE)
     if m:
-        return m.group(1) or ""
+        return (m.group(3) or "").strip()
     return None
 
 
@@ -134,32 +157,40 @@ def _is_define_active(text: str, name: str) -> bool:
 
 
 def _set_define_active(text: str, name: str, active: bool) -> str:
-    """Toggle the #define / //#define comment state."""
-    active_pat = r"^(#define\s+" + re.escape(name) + r"(?:\s+\S+)?)\s*$"
-    commented_pat = r"^(//\s*#define\s+" + re.escape(name) + r"(?:\s+\S+)?)\s*$"
+    """Toggle the #define / //#define comment state of that one line."""
+    commented_pat = r"^//[ \t]*(#define[ \t]+" + re.escape(name) + r"\b[^\n]*)$"
     if active:
-        new_text, n = re.subn(commented_pat, r"\1", text, flags=re.MULTILINE)
+        if _is_define_active(text, name):
+            return text
+        new_text, n = re.subn(commented_pat, r"\1", text, count=1,
+                              flags=re.MULTILINE)
         if n == 0:
-            new_text2, n2 = re.subn(active_pat, r"\1", text, flags=re.MULTILINE)
-            if n2 == 0:
-                new_text = text.rstrip("\n") + "\n#define " + name + "\n"
-            else:
-                new_text = new_text2
-    else:
-        new_text, n = re.subn(active_pat, r"//\1", text, flags=re.MULTILINE)
-        if n == 0:
-            new_text = text
-    return new_text
+            new_text = text.rstrip("\n") + "\n#define " + name + "\n"
+        return new_text
+    return re.sub(_define_pattern(name), lambda m: "//" + m.group(0), text,
+                  flags=re.MULTILINE)
 
 
 def _set_define_value(text: str, name: str, value: str) -> str:
-    """Replace the value in an active #define NAME OLD → #define NAME VALUE."""
-    pattern = r"^(#define\s+" + re.escape(name) + r")\s+\S+"
-    replacement = r"\1 " + value
-    new_text, n = re.subn(pattern, replacement, text, flags=re.MULTILINE)
+    """Replace the value in an active `#define NAME OLD` with VALUE, keeping
+    the parentheses the project wrote around it and any trailing comment."""
+    def _sub(m):
+        old = (m.group(3) or "").strip()
+        new = f"({value})" if old.startswith("(") and old.endswith(")") else value
+        return m.group(1) + (m.group(2) or " ") + new + m.group(4)
+    new_text, n = re.subn(_define_pattern(name), _sub, text, count=1,
+                          flags=re.MULTILINE)
     if n == 0:
         new_text = text.rstrip("\n") + "\n#define " + name + " " + value + "\n"
     return new_text
+
+
+def _unparen(value: str) -> str:
+    """`(LOG_HANDLER_AGB_PRINT)` -> `LOG_HANDLER_AGB_PRINT`."""
+    v = value.strip()
+    while v.startswith("(") and v.endswith(")"):
+        v = v[1:-1].strip()
+    return v
 
 
 # ── small reusable widgets ──────────────────────────────────────────────────
@@ -335,6 +366,10 @@ class ConfigTabWidget(QWidget):
         super().__init__(parent)
         self._project_dir: str = ""
         self._dirty: bool = False
+        # Settings as load() showed them; save() writes only what differs.
+        self._baseline: dict = {}
+        # {combo: item count before load() added a project-specific value}
+        self._combo_base_counts: dict = {}
         self._build_ui()
 
     # ── construction ─────────────────────────────────────────────────────────
@@ -648,7 +683,16 @@ class ConfigTabWidget(QWidget):
 
         try:
             def _set_combo(combo: QComboBox, value: str) -> None:
+                # Drop the project-specific entry a previous load added, then
+                # show this project's value even when the list does not have
+                # it, so the box never displays (or saves) someone else's.
+                base = self._combo_base_counts.setdefault(combo, combo.count())
+                while combo.count() > base:
+                    combo.removeItem(combo.count() - 1)
                 idx = combo.findText(value)
+                if idx < 0 and value:
+                    combo.addItem(value)
+                    idx = combo.count() - 1
                 if idx >= 0:
                     combo.setCurrentIndex(idx)
 
@@ -667,10 +711,10 @@ class ConfigTabWidget(QWidget):
             self._pretty_print.setEnabled(not ndebug_on)
             log_val = _parse_define_value(h_text, "LOG_HANDLER")
             if log_val is not None:
-                _set_combo(self._log_handler, log_val)
+                _set_combo(self._log_handler, _unparen(log_val))
             pp_val = _parse_define_value(h_text, "PRETTY_PRINT_HANDLER")
             if pp_val is not None:
-                _set_combo(self._pretty_print, pp_val)
+                _set_combo(self._pretty_print, _unparen(pp_val))
 
             # Battle economy
             try:
@@ -728,87 +772,132 @@ class ConfigTabWidget(QWidget):
                 widget.blockSignals(False)
 
         self._modern_note.setVisible(self._modern_cb.isChecked())
+        self._baseline = self._snapshot()
+
+    def _snapshot(self) -> dict:
+        """Every setting's current widget value, keyed by setting."""
+        return {
+            "GAME_VERSION": self._game_version.currentText(),
+            "GAME_REVISION": self._game_revision.currentText(),
+            "GAME_LANGUAGE": self._game_language.currentText(),
+            "MODERN": self._modern_cb.isChecked(),
+            "COMPARE": self._compare_cb.isChecked(),
+            "KEEP_TEMPS": self._keep_temps_cb.isChecked(),
+            "NDEBUG": self._ndebug_cb.isChecked(),
+            "LOG_HANDLER": self._log_handler.currentText(),
+            "PRETTY_PRINT_HANDLER": self._pretty_print.currentText(),
+            "prize_multiplier": self._prize_multiplier.value(),
+            "gender_dialogue": self._gender_dialogue_cb.isChecked(),
+            "money": self._money_spin.value(),
+            "location": (self._loc_map.currentText().strip(),
+                         self._loc_x.value(), self._loc_y.value()),
+            "national_dex": self._dex_cb.isChecked(),
+            "run_indoors": self._run_indoors_cb.isChecked(),
+            "text_speed": self._text_speed.currentData(),
+            "battle_style": self._battle_style.currentData(),
+            "pc_items": list(self._pc_items.get_items()),
+            "bag_items": list(self._bag_items.get_items()),
+        }
 
     def has_changes(self) -> bool:
         return self._dirty
 
     def save(self) -> None:
-        """Write all config back to disk."""
+        """Write the settings the user changed back to disk.
+
+        Only a setting whose widget differs from what load() showed is
+        written, and only its own line: an untouched setting, an unknown
+        value the widget cannot show, the indented `MODERN := 1` inside
+        `ifeq (modern,...)`, and every other line of the files stay exactly
+        as they were."""
         if not self._project_dir:
             return
+        cur = self._snapshot()
+        base = getattr(self, "_baseline", None) or {}
+        changed = {k for k, v in cur.items() if base.get(k) != v}
+        flag = lambda b: "1" if b else "0"  # noqa: E731
 
         # ── config.mk ────────────────────────────────────────────────────────
-        mk_path = os.path.join(self._project_dir, "config.mk")
-        mk_text = _read_file(mk_path)
-        if not mk_text and not os.path.isfile(mk_path):
-            QMessageBox.warning(
-                self, "Config",
-                f"config.mk not found at:\n{mk_path}\n\nLoad a project first.")
-            return
-        mk_text = _set_mk_value(mk_text, "GAME_VERSION",  self._game_version.currentText())
-        mk_text = _set_mk_value(mk_text, "GAME_REVISION", self._game_revision.currentText())
-        mk_text = _set_mk_value(mk_text, "GAME_LANGUAGE", self._game_language.currentText())
-        mk_text = _set_mk_value(mk_text, "MODERN",   "1" if self._modern_cb.isChecked() else "0")
-        mk_text = _set_mk_value(mk_text, "COMPARE",  "1" if self._compare_cb.isChecked() else "0")
-        mk_text = _set_mk_value(mk_text, "KEEP_TEMPS", "1" if self._keep_temps_cb.isChecked() else "0")
-        _write_file(mk_path, mk_text)
+        mk_changes = [(k, cur[k] if isinstance(cur[k], str) else flag(cur[k]))
+                      for k in ("GAME_VERSION", "GAME_REVISION", "GAME_LANGUAGE",
+                                "MODERN", "COMPARE", "KEEP_TEMPS")
+                      if k in changed]
+        if mk_changes:
+            mk_path = os.path.join(self._project_dir, "config.mk")
+            mk_text = _read_file(mk_path)
+            if not mk_text and not os.path.isfile(mk_path):
+                QMessageBox.warning(
+                    self, "Config",
+                    f"config.mk not found at:\n{mk_path}\n\nLoad a project first.")
+                return
+            for var, value in mk_changes:
+                mk_text = _set_mk_value(mk_text, var, value)
+            _write_file(mk_path, mk_text)
 
         # ── include/config.h ─────────────────────────────────────────────────
-        h_path = os.path.join(self._project_dir, "include", "config.h")
-        h_text = _read_file(h_path)
-        if not h_text and not os.path.isfile(h_path):
-            QMessageBox.warning(self, "Config",
-                                f"include/config.h not found at:\n{h_path}")
-            return
-        h_text = _set_define_active(h_text, "NDEBUG", self._ndebug_cb.isChecked())
-        h_text = _set_define_value(h_text, "LOG_HANDLER", self._log_handler.currentText())
-        h_text = _set_define_value(h_text, "PRETTY_PRINT_HANDLER", self._pretty_print.currentText())
-        _write_file(h_path, h_text)
+        if changed & {"NDEBUG", "LOG_HANDLER", "PRETTY_PRINT_HANDLER"}:
+            h_path = os.path.join(self._project_dir, "include", "config.h")
+            h_text = _read_file(h_path)
+            if not h_text and not os.path.isfile(h_path):
+                QMessageBox.warning(self, "Config",
+                                    f"include/config.h not found at:\n{h_path}")
+                return
+            if "NDEBUG" in changed:
+                h_text = _set_define_active(h_text, "NDEBUG", cur["NDEBUG"])
+            for name in ("LOG_HANDLER", "PRETTY_PRINT_HANDLER"):
+                if name in changed:
+                    h_text = _set_define_value(h_text, name, cur[name])
+            _write_file(h_path, h_text)
 
         # ── Battle economy macro + engine patch ──────────────────────────────
-        try:
-            from core.battle_economy_patch import write_prize_multiplier
-            ok, msg = write_prize_multiplier(
-                self._project_dir, self._prize_multiplier.value())
-            if not ok:
-                QMessageBox.warning(self, "Battle Economy Patch", msg)
-        except Exception as exc:
-            QMessageBox.warning(self, "Battle Economy Patch",
-                                f"Failed to apply prize-multiplier patch:\n{exc}")
+        if "prize_multiplier" in changed:
+            try:
+                from core.battle_economy_patch import write_prize_multiplier
+                ok, msg = write_prize_multiplier(
+                    self._project_dir, cur["prize_multiplier"])
+                if not ok:
+                    QMessageBox.warning(self, "Battle Economy Patch", msg)
+            except Exception as exc:
+                QMessageBox.warning(self, "Battle Economy Patch",
+                                    f"Failed to apply prize-multiplier patch:\n{exc}")
 
         # ── Gender-tinted dialogue patch ──────────────────────────────────────
-        try:
-            from core.text_coloring_patch import write_gender_dialogue_enabled
-            ok, msg = write_gender_dialogue_enabled(
-                self._project_dir, self._gender_dialogue_cb.isChecked())
-            if not ok:
-                QMessageBox.warning(self, "Text & Dialogue Patch", msg)
-        except Exception as exc:
-            QMessageBox.warning(self, "Text & Dialogue Patch",
-                                f"Failed to apply NPC dialogue color patch:\n{exc}")
+        if "gender_dialogue" in changed:
+            try:
+                from core.text_coloring_patch import write_gender_dialogue_enabled
+                ok, msg = write_gender_dialogue_enabled(
+                    self._project_dir, cur["gender_dialogue"])
+                if not ok:
+                    QMessageBox.warning(self, "Text & Dialogue Patch", msg)
+            except Exception as exc:
+                QMessageBox.warning(self, "Text & Dialogue Patch",
+                                    f"Failed to apply NPC dialogue color patch:\n{exc}")
 
         # ── New-game starting values + run-indoors ────────────────────────────
         try:
             import core.new_game_config as ngc
-            ngc.set_starting_money(self._project_dir, self._money_spin.value())
-            map_const = self._loc_map.currentText().strip()
-            if map_const:
-                ngc.set_start_location(
-                    self._project_dir, map_const,
-                    self._loc_x.value(), self._loc_y.value())
-            ngc.set_national_dex(self._project_dir, self._dex_cb.isChecked())
-            ngc.set_run_indoors(self._project_dir, self._run_indoors_cb.isChecked())
-            ts = self._text_speed.currentData()
-            if ts:
-                ngc.set_default_text_speed(self._project_dir, ts)
-            bs = self._battle_style.currentData()
-            if bs:
-                ngc.set_default_battle_style(self._project_dir, bs)
-            ngc.set_pc_items(self._project_dir, self._pc_items.get_items())
-            ngc.set_bag_items(self._project_dir, self._bag_items.get_items())
+            root = self._project_dir
+            if "money" in changed:
+                ngc.set_starting_money(root, cur["money"])
+            map_const, x, y = cur["location"]
+            if "location" in changed and map_const:
+                ngc.set_start_location(root, map_const, x, y)
+            if "national_dex" in changed:
+                ngc.set_national_dex(root, cur["national_dex"])
+            if "run_indoors" in changed:
+                ngc.set_run_indoors(root, cur["run_indoors"])
+            if "text_speed" in changed and cur["text_speed"]:
+                ngc.set_default_text_speed(root, cur["text_speed"])
+            if "battle_style" in changed and cur["battle_style"]:
+                ngc.set_default_battle_style(root, cur["battle_style"])
+            if "pc_items" in changed:
+                ngc.set_pc_items(root, cur["pc_items"])
+            if "bag_items" in changed:
+                ngc.set_bag_items(root, cur["bag_items"])
         except Exception as exc:
             QMessageBox.warning(self, "New Game Config",
                                 f"Failed to write starting values:\n{exc}")
 
+        self._baseline = cur
         self._dirty = False
         self._save_btn.setEnabled(False)

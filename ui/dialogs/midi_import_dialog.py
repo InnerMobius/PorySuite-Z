@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 6, 15 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """MIDI Import Dialog for PorySuite-Z Sound Editor.
 
 Multi-step wizard:
@@ -139,6 +152,15 @@ def _postprocess_voice_remap(s_path: str, remap: dict[int, int]):
             f.writelines(lines)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §6, §15 first. Contracts it carries: C23, C25.
+# What: For the .s import only: dates the .s now, its rendered .mid one hour earlier, then settles
+#   midi.cfg by content (never a blind backdate).
+# Why: make reruns mid2agb when the .mid or midi.cfg is newer than the .s; a 2-second backdate was
+#   inside clock jitter. The MIDI import itself no longer moves times.
+# Record: BUGS.md: 'PorySuite: owner-authorized music correction pass — three audit regressions
+#   and protection gaps — FIXED 2026-12-04'
 def _backdate_mid(s_path: str) -> None:
     """Backdate the .mid file and midi.cfg so both are older than the
     .s we just wrote. Used only by the .s import (s_file_import_dialog), whose

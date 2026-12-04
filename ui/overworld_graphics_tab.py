@@ -2115,7 +2115,17 @@ class FieldEffectSpritesTab(QWidget):
                 img = QImage(entry.png_path)
                 if not img.isNull():
                     if img.format() != QImage.Format.Format_Indexed8:
-                        img = img.convertToFormat(QImage.Format.Format_Indexed8)
+                        # Converting would quantise the art into an invented
+                        # colour table, so the slot swap would scramble it
+                        # (BUGS.md 2026-10-29). Leave it alone and say so.
+                        QMessageBox.warning(
+                            self, "Not an Indexed PNG",
+                            f"{os.path.basename(entry.png_path)} is not an "
+                            f"indexed (paletted) PNG, so its colour slots "
+                            f"cannot be swapped. Nothing was changed.\n\n"
+                            f"Index it first with the Image Indexer (or save "
+                            f"it as a 16-colour indexed PNG), then try again.")
+                        return
                     self._sprite_imgs[png_key] = img
 
         img = self._sprite_imgs.get(png_key)
@@ -2372,7 +2382,11 @@ class FieldEffectSpritesTab(QWidget):
                                     "Could not read the sprite PNG.")
                 return
             if disk_img.format() != QImage.Format.Format_Indexed8:
-                disk_img = disk_img.convertToFormat(QImage.Format.Format_Indexed8)
+                # Converting it would QUANTISE the art into an invented
+                # colour table, and stamping the palette on top recolours it
+                # (BUGS.md 2026-10-29). Leave the file alone and say so.
+                self._fe_palette_saved_png_refused(entry, key, wrote)
+                return
             img = disk_img
         try:
             # The return value MUST be checked: export_indexed_png refuses an
@@ -2404,6 +2418,29 @@ class FieldEffectSpritesTab(QWidget):
             self, "Palette Baked",
             f"Baked the current palette into {entry.name} "
             f"({', '.join(wrote)}). Open it in GIMP — it now shows these colours.")
+
+    def _fe_palette_saved_png_refused(self, entry, key: str,
+                                      wrote: List[str]) -> None:
+        """Bake Palette on a sprite whose PNG is not indexed: the PNG is left
+        exactly as it is. The palette edit counts as saved only when it
+        reached the .pal (or .gbapal) file."""
+        if wrote:
+            self._palette_dirty.discard(key)
+            if not self._palette_dirty and not self._sprite_png_dirty:
+                self._fe_pal_frame.setStyleSheet("")
+            self._rebuild_list()
+            saved = (f"The palette was saved ({', '.join(wrote)}), but "
+                     f"it could not be baked into the image")
+        else:
+            saved = ("Nothing was saved: this sprite has no .pal file, and "
+                     "its image cannot hold the palette")
+        QMessageBox.warning(
+            self, "Not an Indexed PNG",
+            f"{saved} — {os.path.basename(entry.png_path)} is not an indexed "
+            f"(paletted) PNG. Converting it would change its colours, so the "
+            f"file was not changed.\n\nIndex it first with the Image Indexer "
+            f"(or save it as a 16-colour indexed PNG in your image editor), "
+            f"then bake again.")
 
     def _rebake_from_palette_tag(self) -> None:
         """Bake an OBJ_EVENT_PAL_TAG_* palette into the current FE sprite.
@@ -2542,21 +2579,34 @@ class FieldEffectSpritesTab(QWidget):
             # Always bake into the PNG — whether or not there's a separate
             # .pal file. This way opening the PNG in GIMP shows the
             # current colours, matching what the game renders.
-            # export_indexed_png refuses non-indexed input (RGB PNGs
-            # break the gbagfx build step), so we MUST guarantee
-            # Format_Indexed8 here.
+            # A PNG that is not already indexed is REPORTED and left alone:
+            # convertToFormat would quantise it into an invented colour
+            # table and the bake would recolour the art (BUGS.md 2026-10-29).
             img = self._sprite_imgs.get(entry.png_path)
             if (img is None or img.format() != QImage.Format.Format_Indexed8) \
                     and entry.png_path and os.path.isfile(entry.png_path):
                 disk_img = QImage(entry.png_path)
                 if not disk_img.isNull():
-                    if disk_img.format() != QImage.Format.Format_Indexed8:
-                        disk_img = disk_img.convertToFormat(
-                            QImage.Format.Format_Indexed8)
                     img = disk_img
             if img is None or img.isNull() \
                     or img.format() != QImage.Format.Format_Indexed8:
-                errors.append(f"fe-png:{entry.name} (cannot load as indexed)")
+                if wrote_pal:
+                    # The edit is safe in the .pal; only the bake is refused.
+                    self._palette_dirty.discard(key)
+                    errors.append(
+                        f"fe-png:{entry.name}: the palette was saved, but "
+                        f"{os.path.basename(entry.png_path)} is not an "
+                        f"indexed (paletted) PNG, so it could not also be "
+                        f"baked into it. Re-index it first (Image Indexer). "
+                        f"The file was not changed.")
+                else:
+                    errors.append(
+                        f"fe-png:{entry.name}: "
+                        f"{os.path.basename(entry.png_path)} is not an "
+                        f"indexed (paletted) PNG and this sprite has no .pal "
+                        f"file, so the palette edit could not be saved. "
+                        f"Re-index it first (Image Indexer). The file was "
+                        f"not changed.")
                 continue
             try:
                 # Check the return value. A refusal writes nothing, so the
@@ -2927,7 +2977,7 @@ class OverworldGraphicsTab(QWidget):
         self._anim_dirty: set[str] = set()
         # gfx_const keys whose frame size was changed in the detail panel.
         # Save calls replace_sprite_sheet() which rewrites the GraphicsInfo
-        # .width/.height/.size/.oam/.subspriteTables, rebuilds the pic
+        # .width/.height/.size/.oam/.subspriteTables, updates the pic
         # table, generates any new OAM/subsprite scaffolding, and updates
         # spritesheet_rules.mk in one atomic pass.
         self._geometry_dirty: set[str] = set()
@@ -3174,8 +3224,9 @@ class OverworldGraphicsTab(QWidget):
         # snaps the combo back to "Custom".  Frame count is derived live
         # from the PNG dimensions and the chosen size — no second field
         # to keep in sync.  Save calls replace_sprite_sheet() which
-        # rewrites GraphicsInfo, pic table, OAM/subsprite scaffolding,
-        # and spritesheet_rules.mk atomically.
+        # rewrites GraphicsInfo, OAM/subsprite scaffolding and
+        # spritesheet_rules.mk, and updates the pic table (a hand-arranged
+        # one is kept, or the resize refused if it would break it).
         size_row = QHBoxLayout()
         size_row.setSpacing(6)
         size_row.addWidget(QLabel("Frame:"))
@@ -3926,7 +3977,17 @@ class OverworldGraphicsTab(QWidget):
                 img = QImage(entry.png_path)
                 if not img.isNull():
                     if img.format() != QImage.Format.Format_Indexed8:
-                        img = img.convertToFormat(QImage.Format.Format_Indexed8)
+                        # Converting would quantise the art into an invented
+                        # colour table, so the slot swap would scramble it
+                        # (BUGS.md 2026-10-29). Leave it alone and say so.
+                        QMessageBox.warning(
+                            self, "Not an Indexed PNG",
+                            f"{os.path.basename(entry.png_path)} is not an "
+                            f"indexed (paletted) PNG, so its colour slots "
+                            f"cannot be swapped. Nothing was changed.\n\n"
+                            f"Index it first with the Image Indexer (or save "
+                            f"it as a 16-colour indexed PNG), then try again.")
+                        return
                     self._sprite_imgs[gfx_key] = img
 
         img = self._sprite_imgs.get(gfx_key)
@@ -4547,6 +4608,19 @@ class OverworldGraphicsTab(QWidget):
                 )
                 if hint:
                     parts.append(f"suggests {hint}")
+            # A pending size that the frame table cannot follow is shown
+            # now, before Save refuses it.
+            if (w, h) != (entry.width, entry.height):
+                try:
+                    plan = self._frame_table_plan_for_size(entry, w, h)
+                except Exception:
+                    plan = None
+                if plan is not None and not plan.ok:
+                    self._frame_hint_lbl.setStyleSheet(
+                        "color: #ffb74d; font-size: 10px;"
+                    )
+                    self._frame_hint_lbl.setText(plan.message)
+                    return
         self._frame_hint_lbl.setStyleSheet(
             "color: #888; font-size: 10px;"
         )
@@ -5136,7 +5210,15 @@ class OverworldGraphicsTab(QWidget):
             return None, None
         if probe.isNull():
             return None, None
-        png_w, png_h = probe.width(), probe.height()
+        return self._resize_target_for_dims(
+            probe.width(), probe.height(), cur_fw, cur_fh)
+
+    @staticmethod
+    def _resize_target_for_dims(
+        png_w: int, png_h: int, cur_fw: int, cur_fh: int,
+    ) -> Tuple[Optional[int], Optional[int]]:
+        """The frame size :meth:`_detect_resize_target` picks for a sheet of
+        ``png_w`` x ``png_h`` — usable before the sheet is written."""
         if png_w <= 0 or png_h <= 0 or png_w % 8 or png_h % 8:
             return None, None
 
@@ -5173,9 +5255,11 @@ class OverworldGraphicsTab(QWidget):
         cur_fw: int,
         cur_fh: int,
         png_path: str,
+        old_frames: Optional[int] = None,
+        rebuild_table: bool = False,
     ) -> None:
-        """Silently bring GraphicsInfo / pic table / spritesheet_rules.mk
-        in sync with the PNG that was just written by Import Manually.
+        """Bring GraphicsInfo / pic table / spritesheet_rules.mk in sync
+        with the PNG that was just written by Import Manually.
 
         This is the post-processing tail of the manual import: the PNG
         is already on disk (saved by ``_save_remapped_sprite_png``),
@@ -5183,12 +5267,13 @@ class OverworldGraphicsTab(QWidget):
         keep the engine's view of the sprite consistent with the new
         PNG when its dimensions changed under the sprite's feet.
 
-        No UI.  No dialogs.  If the detected layout matches the current
-        geometry, this is a clean no-op.  If anything fails, the user
-        still has the PNG + palette on disk — they just need to fix
-        the frame size manually.  Errors are silent on purpose: the
-        visible Import Manually flow already succeeded, no point in
-        surfacing a failure that the user can fix later.
+        If the detected layout matches the current geometry and picture
+        count, this is a clean no-op.  The frame table is changed only as
+        :func:`core.overworld_sprite_creator.plan_pic_table` allows
+        (``_confirm_frame_table_for_import`` asked the user first, and
+        ``rebuild_table`` carries their choice); a refusal is shown, never
+        swallowed.  ``old_frames`` is the picture count of the replaced
+        sheet, captured before it was overwritten.
         """
         if not info_name or not png_path:
             return
@@ -5196,27 +5281,27 @@ class OverworldGraphicsTab(QWidget):
         if new_fw is None or new_fh is None:
             return
         if new_fw == cur_fw and new_fh == cur_fh:
-            # Frame SIZE unchanged — but the frame COUNT may have changed (e.g.
-            # a vanilla "standing" NPC whose stock table only references a few
-            # face frames and REPEATS them, reused for a many-frame walker). The
-            # size-change path below (replace_sprite_sheet) never fires here, so
-            # without this the stale table survived and the NPC moved WITHOUT
-            # animating. Normalize the frame table to the sheet's real frame
-            # count so it always matches. Idempotent — a clean table is a no-op.
-            # DO-NOT-REGRESS: this must run on the same-size / different-count
-            # path; that's the exact case that broke (kakrito / OLD_MAN_2).
+            # Frame SIZE unchanged — but the picture COUNT may have changed.
+            # A plain table (slot i = picture i) follows the new count. A
+            # hand-arranged one (vanilla OLD_MAN_2 / Jigglypuff repeat face
+            # pictures; the player borrows another image's) is KEPT unless the
+            # user chose to rebuild it as one slot per picture — the import
+            # asked them when the count changed (kakrito / OLD_MAN_2 walker).
             try:
                 from core.overworld_sprite_creator import normalize_pic_table
-                okn, _an, _er = normalize_pic_table(
-                    self._project_root, info_name)
-                if okn:
-                    self.load(self._project_root)
-                    ne = self._all_sprites.get(gfx_const)
-                    if ne is not None:
-                        self._current_sprite = ne
-                        self._show_sprite_detail(ne)
-            except Exception:
-                pass
+                okn, _an, errn = normalize_pic_table(
+                    self._project_root, info_name,
+                    old_frames=old_frames, rebuild=rebuild_table)
+            except Exception as exc:
+                okn, errn = False, [str(exc)]
+            if not okn:
+                self._warn_frame_table_kept(errn)
+                return
+            self.load(self._project_root)
+            ne = self._all_sprites.get(gfx_const)
+            if ne is not None:
+                self._current_sprite = ne
+                self._show_sprite_detail(ne)
             return
 
         # Geometry differs from the sprite's current frame size.  Run
@@ -5224,18 +5309,24 @@ class OverworldGraphicsTab(QWidget):
         # visible flow, but replace_sprite_sheet is idempotent on the
         # PNG side — passing the same path through it produces the
         # same bytes back).
+        new_count = self._sheet_frame_count(png_path, new_fw, new_fh)
         try:
             from core.overworld_sprite_creator import replace_sprite_sheet
-            ok2, _applied, _errors = replace_sprite_sheet(
+            ok2, _applied, errs2 = replace_sprite_sheet(
                 root=self._project_root,
                 info_name=info_name,
                 new_png_path=png_path,
                 new_frame_w=new_fw,
                 new_frame_h=new_fh,
+                old_frames=old_frames,
+                anim_table=self._planned_anim_after_resize(
+                    old_anim_table, new_count),
+                rebuild_pic_table=rebuild_table,
             )
-        except Exception:
-            return
+        except Exception as exc:
+            ok2, errs2 = False, [str(exc)]
         if not ok2:
+            self._warn_frame_table_kept(errs2)
             return
 
         # Stale per-sprite cycle anim cleanup + reload.  Wrapped in
@@ -5287,55 +5378,20 @@ class OverworldGraphicsTab(QWidget):
         failed anim cleanup must NOT abort the import.  The user can
         always pick the right anim from the dropdown afterwards.
         """
-        if not old_anim_table:
+        new_count = self._sheet_frame_count(
+            getattr(self._current_sprite, "png_path", "") or "",
+            new_frame_w, new_frame_h)
+        target_sym = self._planned_anim_after_resize(old_anim_table, new_count)
+        if not target_sym or target_sym == old_anim_table:
             return
-        # The per-sprite cycle tables created by Frame Cycle…/the old
-        # cycle button always end in "Cycle" or "RandomCycle" — that's
-        # the only suffix used.
-        if not (old_anim_table.endswith("Cycle")
-                or old_anim_table.endswith("RandomCycle")):
-            return
-
-        # Frame count = png_w / frame_w when the sheet is a single
-        # horizontal strip.  For 2-row layouts, replace_sprite_sheet
-        # already accounted for the doubled count via cols × rows; the
-        # value we want here is whatever the engine sees post-resize.
-        try:
-            probe = QImage(self._current_sprite.png_path)
-        except Exception:
-            return
-        if probe.isNull():
-            return
-        png_w, png_h = probe.width(), probe.height()
-        if new_frame_w <= 0 or new_frame_h <= 0:
-            return
-        cols = png_w // new_frame_w
-        rows = png_h // new_frame_h
-        new_count = cols * rows
-        if new_count < 2:
-            return
-
         try:
             from core.anim_table_upgrade import (
-                GENERIC_LOOP_FRAME_COUNTS,
                 ensure_generic_loop_tables,
-                generic_loop_table_symbol,
                 _rewrite_sprite_anims,
             )
-        except Exception:
-            return
-        if new_count not in GENERIC_LOOP_FRAME_COUNTS:
-            # No matching preset — leave the (now stale) per-sprite
-            # cycle alone.  The Animation dropdown will show the broken
-            # state and the user picks a sensible replacement.
-            return
-
-        try:
             ok_loops, _msgs = ensure_generic_loop_tables(self._project_root)
             if not ok_loops:
                 return
-            target_sym = generic_loop_table_symbol(
-                new_count, randomized=False)
             info_name = ""
             entry = self._all_sprites.get(gfx_const)
             if entry is not None:
@@ -5348,6 +5404,156 @@ class OverworldGraphicsTab(QWidget):
             # Non-fatal: the resize itself succeeded; the user can pick
             # any anim from the dropdown.
             return
+
+    @staticmethod
+    def _sheet_frame_count(png_path: str, frame_w: int, frame_h: int) -> int:
+        """Pictures in the sheet at ``frame_w`` x ``frame_h`` (cols x rows)."""
+        if frame_w <= 0 or frame_h <= 0 or not png_path:
+            return 0
+        probe = QImage(png_path)
+        if probe.isNull():
+            return 0
+        return (probe.width() // frame_w) * (probe.height() // frame_h)
+
+    @staticmethod
+    def _planned_anim_after_resize(
+        old_anim_table: str, new_count: int,
+    ) -> Optional[str]:
+        """The Generic Loop table a resize repoints a per-sprite cycle
+        animation to (``_auto_fix_stale_cycle_anim_after_resize``), or None
+        when the sprite keeps its current animation. The frame-table check
+        reads this so it judges the animation the sprite will really use.
+
+        The per-sprite cycle tables created by Frame Cycle…/the old cycle
+        button always end in "Cycle" ("RandomCycle" included).
+        """
+        if not old_anim_table or not old_anim_table.endswith("Cycle"):
+            return None
+        if new_count < 2:
+            return None
+        from core.anim_table_upgrade import (
+            GENERIC_LOOP_FRAME_COUNTS, generic_loop_table_symbol,
+        )
+        if new_count not in GENERIC_LOOP_FRAME_COUNTS:
+            # No matching preset — the (now stale) per-sprite cycle stays;
+            # the Animation dropdown shows it and the user picks another.
+            return None
+        return generic_loop_table_symbol(new_count, randomized=False)
+
+    def _warn_frame_table_kept(self, errors: List[str]) -> None:
+        """Tell the user an import's frame-table update was refused."""
+        QMessageBox.warning(
+            self, "Frame Table Kept",
+            "The new image was imported, but the sprite's frame size and "
+            "frame table were left as they were:\n\n"
+            + "\n".join(errors or ["(no reason given)"]))
+
+    def _confirm_frame_table_for_import(
+        self, info_name: str, anim_table: str,
+        cur_fw: int, cur_fh: int, png_w: int, png_h: int,
+    ) -> Optional[Tuple[Optional[int], bool]]:
+        """Check, BEFORE Import Manually writes anything, what the new sheet
+        does to the sprite's frame table, and ask the user where a choice is
+        needed. Returns ``(old_frames, rebuild_table)`` to go ahead, or None
+        when the import is cancelled (nothing has been written).
+
+        * The change is refused (a hand-arranged table would break, or an
+          animation would lose slots) and a rebuild is possible: offer to
+          rebuild the table as one slot per picture; No cancels the import.
+        * Refused with no rebuild possible: explain and cancel.
+        * The table is hand-arranged and a rebuild is possible: ask whether
+          to keep it (default) or rebuild it as one slot per picture.
+        """
+        from core.overworld_sprite_creator import (
+            plan_pic_table, png_frame_count,
+        )
+        entry = self._current_sprite
+        old_frames = (png_frame_count(entry.png_path, cur_fw, cur_fh)
+                      if entry is not None and entry.png_path else None)
+        new_fw, new_fh = self._resize_target_for_dims(
+            png_w, png_h, cur_fw, cur_fh)
+        if new_fw is None or new_fh is None:
+            return old_frames, False
+        new_frames = (png_w // new_fw) * (png_h // new_fh)
+        planned = None
+        if (new_fw, new_fh) != (cur_fw, cur_fh):
+            planned = self._planned_anim_after_resize(anim_table, new_frames)
+        plan = plan_pic_table(
+            self._project_root, info_name, new_fw, new_fh, new_frames,
+            old_frames=old_frames, anim_table=planned)
+        rebuild_text = (
+            f"Rebuild it as one slot per picture (0-{new_frames - 1})? This "
+            f"replaces the current arrangement.")
+        if not plan.ok:
+            if not plan.can_rebuild:
+                QMessageBox.warning(
+                    self, "Import Cancelled",
+                    plan.message + "\n\nThe import was cancelled; nothing "
+                    "was changed.")
+                return None
+            ans = QMessageBox.question(
+                self, "Frame Table",
+                plan.message + "\n\n" + rebuild_text
+                + "\n\nNo cancels the import; nothing is changed.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if ans != QMessageBox.StandardButton.Yes:
+                return None
+            return old_frames, True
+        if plan.custom and plan.can_rebuild:
+            # Asked even when the picture count is unchanged: a standing
+            # NPC's repeating table reused for walking art (same sheet size)
+            # leaves the walk slots on standing pictures. Default: keep.
+            had = (f" (the old one had {old_frames})"
+                   if old_frames is not None else "")
+            ans = QMessageBox.question(
+                self, "Frame Table",
+                f"{plan.table_name} is hand-arranged: it repeats pictures or "
+                f"shows pictures from another image. The new sheet has "
+                f"{new_frames} picture(s){had}.\n\n"
+                + rebuild_text
+                + "\n\nNo keeps the current table exactly as it is.",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            return old_frames, ans == QMessageBox.StandardButton.Yes
+        return old_frames, False
+
+    def _frame_table_plan_for_size(self, entry, w: int, h: int):
+        """What a Frame Size change to ``w`` x ``h`` would do to the
+        sprite's frame table (nothing is written), or None when it cannot
+        be judged (no sheet, or the sheet does not divide)."""
+        info_name = getattr(entry, "info_name", "") or ""
+        cur_w = entry.width if isinstance(entry.width, int) else 0
+        cur_h = entry.height if isinstance(entry.height, int) else 0
+        new_count = self._sheet_frame_count(entry.png_path, w, h)
+        if not info_name or not self._project_root or new_count < 1:
+            return None
+        from core.overworld_sprite_creator import (
+            plan_pic_table, png_frame_count,
+        )
+        return plan_pic_table(
+            self._project_root, info_name, w, h, new_count,
+            old_frames=png_frame_count(entry.png_path, cur_w, cur_h))
+
+    def _ask_rebuild_frame_table_for_resize(
+        self, entry, info_name: str, w: int, h: int,
+    ) -> bool:
+        """At Save, when the new frame size would break a hand-arranged
+        frame table but rebuilding it as one slot per picture is possible,
+        ask whether to rebuild. No keeps the table; the resize is then
+        refused and stays unsaved (the reason is in the save errors)."""
+        plan = self._frame_table_plan_for_size(entry, w, h)
+        if plan is None or plan.ok or not plan.can_rebuild:
+            return False
+        ans = QMessageBox.question(
+            self, "Frame Table",
+            f"Changing {info_name} to {w}x{h} frames:\n\n{plan.message}\n\n"
+            f"Rebuild the table as one slot per picture? This replaces the "
+            f"current arrangement. No keeps the table and leaves the frame "
+            f"size unsaved.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        return ans == QMessageBox.StandardButton.Yes
 
     def _do_palette_import_from_png(self, manual: bool) -> None:
         if not self._current_sprite:
@@ -5498,6 +5704,18 @@ class OverworldGraphicsTab(QWidget):
                           if isinstance(self._current_sprite.width, int) else 0)
         captured_cur_fh = (self._current_sprite.height
                           if isinstance(self._current_sprite.height, int) else 0)
+        # Decide what the new sheet does to the frame table BEFORE anything
+        # is written, so a refusal or a cancel leaves every file untouched.
+        captured_old_frames: Optional[int] = None
+        rebuild_table = False
+        if manual and remapped_img is not None and captured_info_name:
+            decision = self._confirm_frame_table_for_import(
+                captured_info_name, captured_anim_table,
+                captured_cur_fw, captured_cur_fh,
+                remapped_img.width(), remapped_img.height())
+            if decision is None:
+                return
+            captured_old_frames, rebuild_table = decision
         if manual and remapped_img is not None:
             self._save_remapped_sprite_png(remapped_img, colors)
 
@@ -5507,15 +5725,14 @@ class OverworldGraphicsTab(QWidget):
         else:
             self._apply_palette_to_tag(tag, colors)
 
-        # ── Silent post-processing for manual mode ────────────────────
-        # The visible Import Manually flow ends above.  Everything below
-        # is invisible work: when the new sheet's dimensions hint that
-        # the sprite's frame size changed (e.g. user dropped a 128×32
-        # NPC sheet over a 16×16 Pokemon-shaped entry), keep
-        # GraphicsInfo, pic table, spritesheet_rules.mk, and any stale
-        # per-sprite cycle anim in lockstep — automatically, no dialogs.
-        # If the detected layout matches the current geometry, this
-        # block is a clean no-op.
+        # ── Post-processing for manual mode ──────────────────────────
+        # When the new sheet's dimensions hint that the sprite's frame
+        # size or picture count changed (e.g. user dropped a 128×32 NPC
+        # sheet over a 16×16 Pokemon-shaped entry), keep GraphicsInfo,
+        # the pic table, spritesheet_rules.mk, and any stale per-sprite
+        # cycle anim in lockstep. The frame-table choice was made above.
+        # If the detected layout matches the current geometry, this block
+        # is a clean no-op.
         if manual and captured_info_name:
             self._sync_metadata_after_manual_import(
                 captured_gfx_const,
@@ -5524,6 +5741,8 @@ class OverworldGraphicsTab(QWidget):
                 captured_cur_fw,
                 captured_cur_fh,
                 self._current_sprite.png_path,
+                old_frames=captured_old_frames,
+                rebuild_table=rebuild_table,
             )
 
     def _save_remapped_sprite_png(
@@ -6184,11 +6403,12 @@ class OverworldGraphicsTab(QWidget):
                 if entry.png_path in baked_pngs:
                     continue
                 img = self._sprite_imgs.get(gfx_key)
-                # If the in-memory copy isn't Indexed8, fall back to a
-                # fresh load-and-convert from disk. export_indexed_png
-                # refuses non-indexed input (would otherwise produce an
-                # RGB PNG that breaks the gbagfx build step), so we MUST
-                # guarantee indexed format before passing it through.
+                # If the in-memory copy isn't Indexed8, fall back to the
+                # file on disk. A PNG that is not already indexed is
+                # REPORTED and left alone: convertToFormat would quantise it
+                # into an invented colour table, and stamping the palette on
+                # afterwards recolours the art (BUGS.md 2026-10-29). The
+                # palette itself is already saved above.
                 if img is None or img.format() != QImage.Format.Format_Indexed8:
                     if not os.path.isfile(entry.png_path):
                         continue
@@ -6196,8 +6416,14 @@ class OverworldGraphicsTab(QWidget):
                     if disk_img.isNull():
                         continue
                     if disk_img.format() != QImage.Format.Format_Indexed8:
-                        disk_img = disk_img.convertToFormat(
-                            QImage.Format.Format_Indexed8)
+                        baked_pngs.add(entry.png_path)
+                        errors.append(
+                            f"overworld-png-bake:{gfx_key}: the palette was "
+                            f"saved, but {os.path.basename(entry.png_path)} "
+                            f"is not an indexed (paletted) PNG, so it could "
+                            f"not also be baked into it. Re-index it first "
+                            f"(Image Indexer). The file was not changed.")
+                        continue
                     img = disk_img
                 try:
                     if export_indexed_png(img, colors, entry.png_path):
@@ -6268,7 +6494,8 @@ class OverworldGraphicsTab(QWidget):
         # Pass 2d — geometry resizes.  Each sprite the user retargeted
         # via the Frame Size editor in the detail panel gets its
         # GraphicsInfo .width/.height/.size/.oam/.subspriteTables
-        # rewritten, its pic table rebuilt, any missing OAM template /
+        # rewritten, its pic table updated (a hand-arranged one is kept, or
+        # the resize refused when it would break it), any missing OAM template /
         # subsprite table generated, and spritesheet_rules.mk updated —
         # all in one atomic pass via replace_sprite_sheet().  The
         # PNG on disk is reused (its mtime is bumped so the build picks
@@ -6292,12 +6519,18 @@ class OverworldGraphicsTab(QWidget):
                 continue
             try:
                 from core.overworld_sprite_creator import replace_sprite_sheet
+                # A hand-arranged frame table that the new size would break
+                # is refused (and the reason reported); where a rebuild as one
+                # slot per picture is possible the user is offered it.
+                rebuild = self._ask_rebuild_frame_table_for_resize(
+                    entry, info_name, new_w, new_h)
                 # Same-source rebake: replace_sprite_sheet handles
                 # new_png_path == on-disk path by bumping mtime so the
                 # build picks up new -mwidth/-mheight flags.
                 ok_geo, applied_geo, errs_geo = replace_sprite_sheet(
                     self._project_root, info_name,
                     entry.png_path, new_w, new_h,
+                    rebuild_pic_table=rebuild,
                 )
                 if ok_geo:
                     entry.width = new_w

@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 4, 6, 12, 15 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """MIDI Import pipeline for PorySuite-Z Sound Editor.
 
 Reads MIDI files, extracts metadata (tracks, instruments, tempo, duration),
@@ -689,6 +702,16 @@ def _next_constant_index(project_root: str) -> int:
     return count
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §4, §15, §6 first. Contracts it carries: C17.
+# What: Registers an imported song (songs.h, song table, midi.cfg line) and settles midi.cfg by
+#   content.
+# Why: It used to touch every .s, which hid later DAW edits (2026-11-12); now content-based settle.
+# Record: BUGS_ARCHIVE: 'FIXED — an edit made in PoryDAW never reaches the ROM: PorySuite backdated
+#   the `.mid` so make skipped mid2agb — 2026-11-12'
+# Record: BUGS.md: 'FIXED (PorySuite side) / PROPOSED (game side) - A harmless midi.cfg change made
+#   the build rebuild every song - 2026-11-15'
 def register_song(
     project_root: str,
     label: str,
@@ -999,6 +1022,16 @@ def _flattened_text(s_path: str) -> str:
     return write_song(song)
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §4, §12 first. Contracts it carries: C18.
+# What: Saves the import's instrument remap and loop into the .mid through save_editor_song;
+#   flattens only when it plays the same.
+# Why: The import's choices lived only in the .s and were lost to the next rebuild from the .mid
+#   (2026-11-15 Priority-0).
+# Record: BUGS_ARCHIVE: 'FIXED (Priority-0 repairs) - The Make button chose which song file to build
+#   by timestamps / git tracking, the build cleanup deleted songs, and the MIDI import kept its
+#   choices only in the .s - 2026-11-15'
 def apply_import_choices(project_root: str, label: str, voice_remap: Optional[dict],
                          loop_config: Optional[dict]) -> List[str]:
     """Apply the import dialog's instrument mapping and loop to a just-imported

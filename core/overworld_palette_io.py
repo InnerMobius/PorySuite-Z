@@ -161,6 +161,122 @@ def decode_jasc(text: str) -> List[Color]:
     return colors[:16]
 
 
+# ────────────────────────── merging into an existing file ───────────────────
+#
+# An editor holds 16 colours, padded or cut to 16 whatever the file has. A
+# palette file can hold fewer (a 5-colour UI palette: writing 16 would load 11
+# extra colours over the next palette at runtime) or more (an 80-colour battle
+# animation palette: writing 16 lost the other 64). And a vanilla .pal holds
+# exact 0-255 values (255, not 248) with CRLF line endings, so rewriting it
+# from the editor changed every line even when one swatch was edited. These
+# merge the editor's colours into what is on disk instead: same length, same
+# line endings, same text for every colour the edit did not change.
+
+def _is_black(c) -> bool:
+    return tuple(int(v) for v in c[:3]) == (0, 0, 0)
+
+
+def merge_jasc_text(old_text: Optional[str], colors: List[Color]) -> Optional[str]:
+    """*old_text* (a JASC .pal) with the editor's *colors* written into it.
+
+    * A colour whose GBA value did not change keeps its line exactly.
+    * Colours past the end of *colors* (the editor holds 16, the file 80)
+      are kept.
+    * Colours past the end of the file are added only up to the last one that
+      is not black: a 5-colour file padded to 16 for editing stays 5.
+    * Every line keeps its own line ending.
+
+    Returns None when *old_text* is not a JASC palette this can merge into;
+    the caller then writes a fresh file.
+    """
+    import re
+    if not old_text:
+        return None
+    parts = re.split(r'(\r\n|\n|\r)', old_text)
+    lines, eols = parts[0::2], parts[1::2] + ['']
+    nonblank = [i for i, ln in enumerate(lines) if ln.strip()]
+    if len(nonblank) < 3 or lines[nonblank[0]].strip() != "JASC-PAL":
+        return None
+    count_line = nonblank[2]
+    try:
+        count = int(lines[count_line].strip())
+    except ValueError:
+        return None
+    color_lines = nonblank[3:3 + count]
+    old_colors = []
+    for li in color_lines:
+        bits = lines[li].split()
+        if len(bits) < 3:
+            return None
+        try:
+            old_colors.append(tuple(int(v) for v in bits[:3]))
+        except ValueError:
+            return None
+    eol = next((e for e in eols if e), "\n")
+
+    new_lines = list(lines)
+    for k, li in enumerate(color_lines):
+        if k >= len(colors):
+            break
+        want = tuple(_gba_clamp(v) for v in colors[k][:3])
+        if tuple(_gba_clamp(v) for v in old_colors[k]) == want:
+            continue
+        lead = lines[li][:len(lines[li]) - len(lines[li].lstrip())]
+        new_lines[li] = lead + f"{want[0]} {want[1]} {want[2]}"
+
+    extra = list(colors[len(color_lines):])
+    while extra and _is_black(extra[-1]):
+        extra.pop()
+    added = [" ".join(str(_gba_clamp(v)) for v in c[:3]) for c in extra]
+    after = color_lines[-1] if color_lines else count_line
+    if added or len(color_lines) != count:
+        total = len(color_lines) + len(added)
+        cl = lines[count_line]
+        new_lines[count_line] = cl.replace(cl.strip(), str(total), 1)
+
+    out = []
+    for i, line in enumerate(new_lines):
+        out.append(line + eols[i])
+        if i == after and added:
+            if not out[-1].endswith(("\n", "\r")):
+                out[-1] += eol
+            out.extend(a + eol for a in added)
+    return "".join(out)
+
+
+def merge_gbapal_bytes(old: Optional[bytes], colors: List[Color]) -> bytes:
+    """*old* (.gbapal) with the editor's *colors* written into it: same
+    length (colours past the editor's 16 are kept), and an unchanged colour
+    keeps its exact two bytes. A file that is missing or not binary palette
+    data is written fresh (16 colours)."""
+    if not old or old[:4] == b"JASC" or len(old) % 2:
+        return encode_gbapal(colors)
+    out = bytearray(old)
+    n = len(old) // 2
+    for k in range(min(len(colors), n)):
+        new = _pack_gba_color(*colors[k][:3])
+        cur = int.from_bytes(out[2 * k:2 * k + 2], "little")
+        if (cur & 0x7FFF) != new:
+            out[2 * k:2 * k + 2] = new.to_bytes(2, "little")
+    extra = list(colors[n:])
+    while extra and _is_black(extra[-1]):
+        extra.pop()
+    for c in extra:
+        out += _pack_gba_color(*c[:3]).to_bytes(2, "little")
+    return bytes(out)
+
+
+def _read_or_none(path: str, binary: bool):
+    try:
+        if binary:
+            with open(path, "rb") as f:
+                return f.read()
+        with open(path, "r", encoding="utf-8", newline="") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
 # ────────────────────────── atomic file writes ──────────────────────────────
 
 def _atomic_write_bytes(path: str, data: bytes) -> bool:
@@ -220,8 +336,11 @@ def write_palette_pair(
             build INCBINs (e.g. `graphics/.../boy.gbapal`).
         pal_path:    absolute path to the JASC text sibling (e.g.
             `graphics/.../boy.pal`).
-        colors:      16-entry list of RGB triples.  Shorter lists are
-            padded with black; longer lists are truncated.
+        colors:      the editor's colours (normally 16). Each file that
+            already exists is MERGED (`merge_gbapal_bytes`,
+            `merge_jasc_text`): it keeps its length, its line endings and
+            every colour the edit did not change. A missing file is written
+            fresh with 16 colours.
 
     Returns:
         (gbapal_ok, pal_ok) — True for each file that successfully
@@ -230,8 +349,17 @@ def write_palette_pair(
     Caller is responsible for ensuring the paths point at the correct
     project locations — this module doesn't infer paths from tag names.
     """
-    gba_bytes = encode_gbapal(colors)
-    jasc_text = encode_jasc(colors)
+    old_gba = _read_or_none(gbapal_path, True)
+    jasc_text = (merge_jasc_text(_read_or_none(pal_path, False), colors)
+                 or encode_jasc(colors))
+    if old_gba is None and os.path.isfile(pal_path):
+        # The .gbapal is a build product here (vanilla keeps only the .pal
+        # and `make` builds the .gbapal from it). Creating one from the
+        # editor's 16 colours would hand the build a palette cut to 16 -- an
+        # 80-colour battle animation palette would lose 64 -- so leave it to
+        # the build, which remakes it from the .pal written below.
+        return True, _atomic_write_text(pal_path, jasc_text)
+    gba_bytes = merge_gbapal_bytes(old_gba, colors)
     ok_gba = _atomic_write_bytes(gbapal_path, gba_bytes)
     ok_pal = _atomic_write_text(pal_path, jasc_text)
     return ok_gba, ok_pal

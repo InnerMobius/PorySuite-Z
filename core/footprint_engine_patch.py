@@ -58,6 +58,26 @@ import os
 from typing import List, Tuple
 
 
+# ── File IO ──
+# surrogateescape: a byte that is not UTF-8 survives the round trip instead of
+# being written back as U+FFFD. The patch anchors are written with LF; a file
+# that mostly uses CRLF is matched in LF form and written back with CRLF.
+
+def _read_source(path: str) -> Tuple[str, str]:
+    """``(text, newline)``: the file's text and the line ending it uses."""
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        raw = f.read()
+    if raw.count("\r\n") * 2 > raw.count("\n"):
+        return raw.replace("\r\n", "\n"), "\r\n"
+    return raw, "\n"
+
+
+def _write_source(path: str, text: str, newline: str) -> None:
+    with open(path, "w", encoding="utf-8", errors="surrogateescape",
+              newline=newline) as f:
+        f.write(text)
+
+
 # Relative paths inside the pokefirered tree.
 _STRUCT_HEADER_REL = os.path.join("include", "object_footprint.h")
 _DATA_HEADER_REL = os.path.join(
@@ -342,8 +362,7 @@ def is_engine_installed(project_root: str) -> bool:
     if not os.path.isfile(path):
         return False
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return _SIGNATURE in f.read()
+        return _SIGNATURE in _read_source(path)[0]
     except OSError:
         return False
 
@@ -393,20 +412,22 @@ def ensure_footprint_engine_support(
 # ────────────────────────────────────────────── sub-installers ──
 
 def _install_struct_header(project_root: str) -> bool:
-    """Write ``include/object_footprint.h`` if missing or stale.
+    """Write ``include/object_footprint.h`` if it is missing.
 
-    Returns True iff the file was (re)written.  The signature inside
-    the body is the idempotency lock.
+    Returns True iff the file was written.  The signature inside the
+    body is the idempotency lock.  A header of that name WITHOUT the
+    signature (or one that cannot be read) is not PorySuite's — the
+    install refuses (OSError) rather than overwrite it, and since this
+    runs first, nothing else is touched either.
     """
     path = os.path.join(project_root, _STRUCT_HEADER_REL)
     if os.path.isfile(path):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                if _SIGNATURE in f.read():
-                    return False
-        except OSError:
-            # If we can't read it, rewrite is the safe move.
-            pass
+        if _SIGNATURE in _read_source(path)[0]:
+                return False
+        raise OSError(
+            f"{_STRUCT_HEADER_REL} already exists and was not written by "
+            f"PorySuite-Z, so it was left alone and nothing was installed. "
+            f"Rename or remove it to install footprint support.")
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         f.write(_STRUCT_HEADER_BODY)
@@ -439,8 +460,7 @@ def _patch_movement_c(project_root: str) -> str:
     path = os.path.join(project_root, _MOVEMENT_C_REL)
     if not os.path.isfile(path):
         raise OSError(f"missing {_MOVEMENT_C_REL}")
-    with open(path, encoding="utf-8", errors="replace") as f:
-        text = f.read()
+    text, nl = _read_source(path)
     original = text
     changes: List[str] = []
 
@@ -538,8 +558,7 @@ def _patch_movement_c(project_root: str) -> str:
 
     if text == original:
         return ""
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    _write_source(path, text, nl)
     return f"{_MOVEMENT_C_REL}: " + "; ".join(changes)
 
 
@@ -652,8 +671,7 @@ def _patch_player_avatar_c(project_root: str) -> str:
     path = os.path.join(project_root, _PLAYER_C_REL)
     if not os.path.isfile(path):
         return ""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        text = f.read()
+    text, nl = _read_source(path)
     if _FREE_HELPER_ANCHOR not in text:
         # Free-movement system isn't installed in this project; the
         # vanilla DoesObjectCollideWithObjectAt patch covers it.
@@ -702,8 +720,7 @@ def _patch_player_avatar_c(project_root: str) -> str:
 
     if text == original:
         return ""
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    _write_source(path, text, nl)
     return f"{_PLAYER_C_REL}: " + "; ".join(changes)
 
 
@@ -818,8 +835,7 @@ def _patch_field_control_avatar_c(project_root: str) -> str:
     path = os.path.join(project_root, _CONTROL_C_REL)
     if not os.path.isfile(path):
         return ""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        text = f.read()
+    text, nl = _read_source(path)
     if _PRESCRIPT_ANCHOR not in text:
         # Vanilla project -- no alignment task to skip.
         return ""
@@ -902,6 +918,5 @@ def _patch_field_control_avatar_c(project_root: str) -> str:
 
     if text == original:
         return ""
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(text)
+    _write_source(path, text, nl)
     return f"{_CONTROL_C_REL}: " + "; ".join(changes)

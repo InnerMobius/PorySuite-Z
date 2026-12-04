@@ -1616,19 +1616,27 @@ class TrainerGraphicsTab(QWidget):
             pal_wrote.append(pic_const)
 
             # Bake the new palette into the PNG. Pixel indices stay the
-            # same — only the color table is rewritten. export_indexed_png
-            # refuses non-Indexed8 input (would otherwise produce an RGB
-            # PNG that breaks gbagfx during the build), so we guarantee
-            # Indexed8 by loading from disk + converting if needed.
+            # same — only the color table is rewritten. A sprite that is not
+            # already indexed is REPORTED and left alone: convertToFormat
+            # QUANTISES it, inventing a colour table whose order has nothing
+            # to do with the palette, so stamping the palette on afterwards
+            # recolours or garbles the art (BUGS.md 2026-10-29, the same rule
+            # as the Graphics tab's bake).
             img = self._sprite_imgs.get(pic_const)
             if img is None or img.format() != QImage.Format.Format_Indexed8:
+                img = None
                 if os.path.isfile(png_path):
                     disk_img = QImage(png_path)
                     if not disk_img.isNull():
                         if disk_img.format() != QImage.Format.Format_Indexed8:
-                            disk_img = disk_img.convertToFormat(
-                                QImage.Format.Format_Indexed8)
-                        img = disk_img
+                            errors.append(
+                                f"{pic_const}: the palette was saved, but "
+                                f"{os.path.basename(png_path)} is not an indexed "
+                                f"(paletted) PNG, so it could not also be baked "
+                                f"into it. Re-index it first (Image Indexer). "
+                                f"The file was not changed.")
+                        else:
+                            img = disk_img
             if img is not None and not img.isNull() \
                     and img.format() == QImage.Format.Format_Indexed8:
                 try:

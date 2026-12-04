@@ -162,7 +162,9 @@ def _candidate_files(project_root: str) -> list[str]:
 def _read_lines(path: str) -> list[str]:
     """Read a file's lines, tolerating encoding quirks. Returns [] on error."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        # surrogateescape: bytes that are not UTF-8 round-trip unchanged when
+        # the file is written back (errors="replace" turned them into U+FFFD).
+        with open(path, encoding="utf-8", errors="surrogateescape") as f:
             return f.read().splitlines()
     except OSError:
         return []
@@ -215,69 +217,7 @@ def _parse_lists_in_file(path: str) -> list[_RawList]:
     terminator, which is dead code the engine never reaches, so we stop at the
     last ``.2byte`` entry.
     """
-    lines = _read_lines(path)
-    out: list[_RawList] = []
-    n = len(lines)
-    i = 0
-    while i < n:
-        m = _LABEL_RE.match(lines[i])
-        if not m:
-            i += 1
-            continue
-        label = m.group(1)
-        label_line = i + 1
-
-        # Look back one line for a preceding .align (and grab a comment if the
-        # line above the label or the line above the align is an @ comment).
-        align_line = -1
-        if i - 1 >= 0 and _ALIGN_RE.match(lines[i - 1]):
-            align_line = i  # 1-based index of the align line == i (line i-1 -> i)
-        comment = _nearby_comment(lines, i)
-
-        # Walk forward collecting contiguous .2byte constant entries.
-        j = i + 1
-        entries: list[str] = []
-        first_2b = -1
-        last_2b = -1
-        while j < n:
-            raw = lines[j]
-            tb = _TWOBYTE_RE.match(raw)
-            if tb:
-                val = tb.group(1).strip()
-                if not _looks_like_constant(val):
-                    # A .2byte that isn't an item/decor constant -> not a shop
-                    # list (e.g. a pointer table). Abort this label.
-                    entries = []
-                    break
-                if first_2b < 0:
-                    first_2b = j + 1
-                last_2b = j + 1
-                entries.append(val)
-                j += 1
-                continue
-            # Allow blank lines / comment-only lines WITHIN the block only
-            # before the first entry (rare); once entries started, any
-            # non-.2byte line ends the block.
-            if not entries and (raw.strip() == "" or raw.lstrip().startswith("@")):
-                j += 1
-                continue
-            break
-
-        if entries:
-            out.append(_RawList(
-                label=label,
-                file=path,
-                label_line=label_line,
-                align_line=align_line,
-                first_2byte_line=first_2b,
-                last_2byte_line=last_2b,
-                entries=entries,
-                comment=comment,
-            ))
-            i = j
-        else:
-            i += 1
-    return out
+    return _parse_lists_in_file_lines(_read_lines(path), path)
 
 
 def _nearby_comment(lines: list[str], label_idx: int) -> str:
@@ -502,22 +442,48 @@ def save_shop(project_root: str, shop: Shop) -> None:
     if existing_term:
         term_const = existing_term
 
-    new_block: list[str] = []
+    wanted = []
     for const in shop.items:
         const = const.strip()
-        if not const:
-            continue
         # Never let the caller smuggle a second terminator into the middle.
-        if const in ("ITEM_NONE", "DECOR_NONE", "0"):
-            continue
-        new_block.append(f"{indent}.2byte {const}")
-    new_block.append(f"{indent}.2byte {term_const}")
+        if const and const not in ("ITEM_NONE", "DECOR_NONE", "0"):
+            wanted.append(const)
 
-    # Replace the original block [first_2byte_line .. last_2byte_line] (1-based,
-    # inclusive) with new_block.
+    # The block's own lines: item lines (before the terminator) are the only
+    # ones rewritten. Comment / blank lines, the terminator and anything after
+    # it stay as they are; an item line that keeps its item keeps its text
+    # (trailing @ comment included).
     start = rl.first_2byte_line - 1   # 0-based
     end = rl.last_2byte_line          # 0-based exclusive (== last index + 1)
+    block = lines[start:end]
+    slots: list[int] = []
+    term_at = None
+    for i, ln in enumerate(block):
+        tb = _TWOBYTE_RE.match(ln)
+        if not tb:
+            continue
+        if tb.group(1).strip() in ("ITEM_NONE", "DECOR_NONE", "0", term_const):
+            term_at = i
+            break
+        slots.append(i)
+    new_block = list(block)
+    for pos, const in zip(slots, wanted):
+        if _TWOBYTE_RE.match(block[pos]).group(1).strip() != const:
+            new_block[pos] = f"{indent}.2byte {const}"
+    extra = [f"{indent}.2byte {c}" for c in wanted[len(slots):]]
+    drop = set(slots[len(wanted):])
+    if term_at is None:
+        # No terminator yet: add one after the last item line.
+        extra.append(f"{indent}.2byte {term_const}")
+    at = (slots[-1] + 1) if slots else (term_at if term_at is not None
+                                        else len(block))
+    new_block = ([ln for i, ln in enumerate(new_block[:at]) if i not in drop]
+                 + extra
+                 + [ln for i, ln in enumerate(new_block[at:], at)
+                    if i not in drop])
     new_lines = lines[:start] + new_block + lines[end:]
+    if new_lines == lines:
+        return
 
     _write_lines(path, new_lines, original=lines)
 
@@ -653,10 +619,17 @@ def _parse_lists_in_file_lines(lines: list[str], path: str) -> list[_RawList]:
                 entries.append(val)
                 j += 1
                 continue
-            if not entries and (lines[j].strip() == ""
-                                or lines[j].lstrip().startswith("@")):
-                j += 1
-                continue
+            if lines[j].strip() == "" or lines[j].lstrip().startswith("@"):
+                # A comment or blank line does not end the list when more
+                # entries follow it: without this, items after a comment were
+                # left outside the block and stranded past the terminator.
+                k = j + 1
+                while k < n and (lines[k].strip() == ""
+                                 or lines[k].lstrip().startswith("@")):
+                    k += 1
+                if not entries or (k < n and _TWOBYTE_RE.match(lines[k])):
+                    j = k
+                    continue
             break
         if entries:
             out.append(_RawList(
@@ -698,7 +671,8 @@ def _write_lines(path: str, new_lines: list[str], original: list[str]) -> None:
     if trailing:
         text += newline
 
-    with open(path, "w", encoding="utf-8", newline="") as f:
+    with open(path, "w", encoding="utf-8", errors="surrogateescape",
+              newline="") as f:
         f.write(text)
 
 

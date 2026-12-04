@@ -103,6 +103,12 @@ Another program changed the song's files. Choose **Yes** to reload (refreshing f
 ### A save failed with "Access is denied"
 Another program (often a virus scanner or a file-sync tool) held the song's file open. PorySuite retries for a moment before giving up; if it still fails, every file is put back as it was, and your edits stay in the window. Close the other program, or wait a moment, and save again.
 
+### Saving a map in EVENTide failed with "Access is denied" on scripts.inc or map.json
+Fixed (2026-12-03). PorySuite watched each map's files to notice Porymap's saves, and on Windows that watch sometimes stopped PorySuite's own save from swapping the new file in. It now watches the folders instead. A failed save never changed the file on disk, and your edits stayed in EVENTide: press Save again.
+
+### EVENTide reloads the map right after I save it
+Fixed (2026-12-03). PorySuite noticed its own save as if another program (such as Porymap) had changed the map, and reloaded the map once or twice while the "Saved" box was open. It now recognises the files it just wrote and leaves them alone. A change made by another program after the save is still picked up.
+
 ### An empty track I added is gone after saving
 The game's converter writes no track that has no notes, so a new track is only saved once it has at least one note. For the same reason, deleting every note of an existing track makes the save refuse (the song would lose a track); remove the track with the track list's **-** button instead.
 
@@ -185,6 +191,25 @@ If your branch already matched the remote, the push had nothing to send — the 
 
 ### My work seems to have vanished after switching branches
 It's almost certainly safe on another branch. The Git panel's status line lists any branches holding commits not yet on the remote ("⚠ Unpushed work on other branches: …"). Committed work lives in git's history even when the branch you're viewing doesn't show it — switch to the named branch to find it. Committed work is essentially never lost; only *uncommitted* edits can be, and the pull-stash above now protects those.
+
+---
+
+## Project Plugins
+
+### A project's plugin did not appear
+Open **Tools → Project Plugins**. Every plugin found in the project's `porysuite_plugins` folder is listed with its status and the reason:
+- **not approved** — it has not been allowed to run for this project. Select it and press **Run It**.
+- **incompatible** — its `api_version`, or its `min_porysuite` / `max_porysuite` range, does not match this PorySuite-Z. Update the plugin or PorySuite-Z.
+- **invalid** — its `plugin.json` is broken or names a missing entry file. The reason says what is wrong.
+- **failed** — its code raised an error while loading. The error is shown there, in the log panel and in `project_plugins.log`. The plugin was removed completely; everything else works as normal.
+
+A folder only counts as a plugin when it sits directly inside `porysuite_plugins` and holds a `plugin.json`.
+
+### PorySuite-Z asks again about a plugin I already approved
+The approval belongs to the plugin's exact code. When any of its Python files or its `plugin.json` changed (a pull, a teammate's edit), you are asked again, so code you have not seen never runs on an old yes. If it is your own plugin and you change it often, tick **Don't ask again for this plugin, even after its code changes** before pressing **Run It**. It then runs without asking each time that project opens. To undo that, open **Tools → Project Plugins**, select the plugin and untick **Don't ask again**, or press **Stop**.
+
+### A plugin's editor says it did not save
+Save All checks each plugin editor after saving. If the editor still reports unsaved work, or its save raised an error, it is named in the "Some changes were NOT saved" message, its toolbar dot stays on, and closing or F5 is held back so nothing is lost. The plugin's own message, if any, is in the log panel.
 
 ---
 
@@ -309,6 +334,9 @@ Cancel is the default, and nothing is written until you pick.
 
 This matters most when you have Porymap open at the same time, or just after running the script repair. If you see
 that dialog, it is telling you something real — read which files it lists before choosing.
+
+### A jump into EVENTide opened the right map but selected its first event
+Fixed (2026-12-03). With Porymap open, EVENTide asks Porymap to open the same map, and Porymap answers by selecting that map's first event (reported under the previous map's name). EVENTide used to follow that answer, so a jump from another editor (a trainer, a shop, a project plugin's script line) sometimes ended on the first NPC instead of the event it was sent to. Porymap's messages while it opens a map PorySuite asked for are now ignored; clicking an event in Porymap still selects it in EVENTide. Porymap also selects the same event after a jump once it has been reinstalled from the Tools menu with this version of PorySuite-Z; until then it only opens the map, the log panel says so once, and the Tools menu entry reads "⚠ Update Porymap (adds event selection)...".
 
 ### External changes from Porymap wiped my unsaved work
 Fixed (2026-04-05). Previously, if Porymap saved a map (or any external tool modified `map.json`/`scripts.inc`) while you had unsaved Event Editor edits, the file watcher silently reloaded from disk and your edits were gone. Now you get a Save / Discard / Cancel dialog when an external change is detected during unsaved edits.

@@ -290,7 +290,7 @@ def plan_descriptions(
                     "description text files, so its text was not written."
                 )
                 continue
-            if current != desired:
+            if current is None or not _same_text(current, desired):
                 plan.rewrites[sym] = desired
             continue
 
@@ -333,8 +333,32 @@ def plan_descriptions(
 # Rendering and application
 # ---------------------------------------------------------------------------
 
+# A backslash followed by one of these is already a C / text-control escape
+# (``\p`` page break, ``\l`` scroll, ``\"`` quote, ``\\`` backslash): the
+# extractor hands description text over with them as written in the file, so
+# they are kept as they are. Escaping them again turned ``\p`` into ``\\p``.
+_KEPT_ESCAPES = frozenset('pln"\\')
+
+
 def _escape(line: str) -> str:
-    return line.replace("\\", "\\\\").replace('"', '\\"')
+    out = []
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and i + 1 < len(line) and line[i + 1] in _KEPT_ESCAPES:
+            out.append(line[i:i + 2])
+            i += 2
+            continue
+        out.append("\\\\" if ch == "\\" else '\\"' if ch == '"' else ch)
+        i += 1
+    return "".join(out)
+
+
+def _same_text(a: str, b: str) -> bool:
+    """True when *a* and *b* render to the same C string: ``"`` and ``\\"``
+    are one character, whichever form the caller holds it in."""
+    return ([_escape(ln) for ln in a.split("\n")]
+            == [_escape(ln) for ln in b.split("\n")])
 
 
 def render_block(symbol: str, text: str) -> str:

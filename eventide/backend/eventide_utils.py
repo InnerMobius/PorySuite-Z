@@ -590,19 +590,99 @@ def write_file_atomically(path: Path, text: str, newline: str = '\n'):
 
 
 def write_text_inc(texts: dict, path: Path):
-    """Write the label->text mapping back to text.inc.
+    """Bring text.inc in line with the label->text mapping, IN PLACE.
+
+    Only labels whose text differs from what the file already says are
+    touched: that block's ``.string`` / ``.braille`` lines are replaced and
+    every other byte of the file -- other labels, comments, ``#ifdef``
+    blocks, ``.byte`` data, text before the first label, line endings --
+    stays exactly as it was. Labels the file does not have yet are appended
+    at the end. Labels missing from *texts* are left alone, never deleted.
+
+    Rebuilding the whole file from the parsed dict (the old behaviour)
+    dropped comments and ``#ifdef BUGFIX`` branches, turned data-only blocks
+    into ``.string ""`` and re-encoded every untouched text: 56 of the 290
+    vanilla map text files changed on a save that edited nothing in them.
+
+    A block holding anything other than text directives, comments and blank
+    lines (``#ifdef``, ``.byte``, a macro) cannot be rewritten safely, so an
+    edit to one raises ``ValueError`` and nothing is written.
 
     Texts whose value carries the private ``__BRAILLE__`` prefix are
-    emitted with the ``.braille`` directive instead of ``.string``.
-    The prefix is stripped before writing so it doesn't end up in the
-    compiled bytes.
+    emitted with the ``.braille`` directive instead of ``.string``; the
+    prefix never reaches the file.
     """
-    lines = []
-    for label, text in texts.items():
-        lines.append(f"{label}::\n")
-        lines.extend(text_body_lines(text))
-        lines.append("\n")
-    write_file_atomically(path, ''.join(lines))
+    path = Path(path)
+    if path.exists():
+        with path.open(encoding='utf-8', newline='') as fh:
+            original = fh.read()
+        on_disk = parse_text_inc(path)
+        eol = file_newline(path)
+    else:
+        original, on_disk, eol = '', OrderedDict(), '\n'
+
+    changed = {lbl: txt for lbl, txt in texts.items()
+               if lbl in on_disk and on_disk[lbl] != txt}
+    added = [lbl for lbl in texts if lbl not in on_disk]
+    if not changed and not added:
+        return
+
+    safe_line = re.compile(r'^\s*($|@|//|/\*|\*)')
+    lines = original.splitlines(keepends=True)
+    out: list = []
+    i, n = 0, len(lines)
+    while i < n:
+        line = lines[i]
+        m = _TEXT_LABEL_RE.match(line.strip())
+        if not m or m.group(1) not in changed:
+            out.append(line)
+            i += 1
+            continue
+        label = m.group(1)
+        new_text = changed.pop(label)
+        j = i + 1
+        while j < n and not _TEXT_LABEL_RE.match(lines[j].strip()):
+            j += 1
+        block = lines[i + 1:j]
+        unsafe = [ln.strip() for ln in block
+                  if not _TEXT_DIRECTIVE_RE.match(ln)
+                  and not safe_line.match(ln)]
+        if unsafe:
+            raise ValueError(
+                f'Could not save the text "{label}" in {path.name}: that '
+                f'text contains lines the editor cannot rewrite safely '
+                f'(for example "{unsafe[0]}"). Nothing was written. Edit '
+                f'this text in the file by hand instead.')
+        line_eol = '\r\n' if line.endswith('\r\n') else eol
+        out.append(line)
+        emitted = False
+        for ln in block:
+            if _TEXT_DIRECTIVE_RE.match(ln):
+                if not emitted:
+                    indent = ln[:len(ln) - len(ln.lstrip())] or '    '
+                    out.extend(text_body_lines(new_text, indent, line_eol))
+                    emitted = True
+                continue            # the old directive lines are replaced
+            out.append(ln)          # comments and blank lines stay put
+        if not emitted:
+            # A label with no dialogue yet: the text goes right under it.
+            at = len(out) - len(block)
+            out[at:at] = text_body_lines(new_text, '    ', line_eol)
+        i = j
+
+    if added:
+        if out and not out[-1].endswith(('\n', '\r')):
+            out[-1] = out[-1] + eol
+        if out and out[-1].strip():
+            out.append(eol)
+        for label in added:
+            out.append(f'{label}::{eol}')
+            out.extend(text_body_lines(texts[label], '    ', eol))
+            out.append(eol)
+
+    new = ''.join(out)
+    if new != original:
+        write_file_atomically(path, new, newline='')
 
 
 _TEXT_LABEL_RE = re.compile(r'^([A-Za-z0-9_]+)::')
@@ -2018,32 +2098,76 @@ def parse_script_pages(map_dir: Path, texts: OrderedDict | None = None) -> tuple
 
 
 # ═════════════════════════════════════════════════════════════════════════════
-# Yes/No choice branches — RPG-Maker-style desugar / resugar
+# Choice branches — RPG-Maker-style desugar / resugar
 #
-# The Event Editor represents a yes/no branch as four flat marker commands:
-#     ('choice_yesno',)  ('when_yes',)  ('when_no',)  ('branch_end',)
-# with the question living in the message command immediately ABOVE the choice.
+# The Event Editor shows a choice as a block of flat marker commands, with
+# each answer's commands nested under its own "When" line:
 #
-# On the way OUT (desugar) these expand to the exact idiom real pokefirered
-# scripts use — the preceding msgbox becomes MSGBOX_YESNO and a compare/goto
-# with two sub-labels carries the branches:
+#   Yes/No       ('choice_yesno',)  ('when_yes',)  ('when_no', L_no)
+#                ('branch_end', L_end)
+#   Menu         ('choice_menu', 'x, y, LIST, cancel')
+#                ('when_option', '0', L0)  ('when_option', '1', L1) ...
+#                ('when_option', '127', Lc)    <- the B-button branch
+#                ('branch_end', L_end)
+#   Money        ('if_money', 'AMOUNT[, 0]', token)  ('when_yes',)
+#                ('when_no', L_no)  ('branch_end', L_end)
+#                - "has at least AMOUNT" / "has less"; *token* is how the
+#                file wrote "false" (FALSE, NO or 0), kept so a re-save
+#                writes the same word.
 #
-#     msgbox <question>, MSGBOX_YESNO
-#     goto_if_eq VAR_RESULT, NO, <base>_YesNo1_No
-#     <yes body>
-#     goto <base>_YesNo1_End
-#     <base>_YesNo1_No::            (emitted via a _label_marker)
-#     <no body>
-#     <base>_YesNo1_End::           (emitted via a _label_marker)
+# The label on a When / Branch End marker is the name that branch had in the
+# file. It is optional — a block the user just added has none and gets a new
+# name on the way out — but when present it is reused, so re-saving a script
+# keeps its branch labels instead of renumbering them and stranding the old
+# blocks (BUGS.md "a choice menu saves differently from what was built").
 #
-# On the way IN (resugar) that same shape — a message(YESNO) + goto_if_eq
-# VAR_RESULT NO L + goto E + label L + label E — collapses back to the four
-# markers. Matching is structural (targets line up with the two labels), so it
-# also folds hand-authored yes/no scripts, and anything that doesn't match is
-# left as raw primitives (still fully editable, just not collapsed).
-# ═════════════════════════════════════════════════════════════════════════════
+# On the way OUT (desugar) the blocks become the idioms real pokefirered
+# scripts use. Every branch ends in an explicit `goto <end>`: a branch that
+# merely fell through into the next label relies on where the writer puts
+# that label, and a new label's block gets an `end` stapled on, which made the
+# commands after a Yes/No never run for "No".
+#
+#     msgbox <question>, MSGBOX_YESNO          multichoice x, y, LIST, cancel
+#     goto_if_eq VAR_RESULT, NO, L_no          switch VAR_RESULT
+#     <yes body>                               case 0, L0
+#     goto L_end                               case 1, L1
+#   L_no::                                     goto L_end
+#     <no body>                              L0::
+#     goto L_end                                 <body 0>
+#   L_end::                                      goto L_end
+#                                            L1:: ...  L_end::
+#
+# On the way IN (resugar) exactly those shapes fold back into blocks; the
+# matching is structural (every label lines up), and anything else is left as
+# plain commands — still fully editable, just not folded. Scripts EVENTide
+# wrote before every branch ended in a goto (the last one fell through) fold
+# too.
 
-_CHOICE_MARKERS = ('choice_yesno', 'when_yes', 'when_no', 'branch_end')
+_CHOICE_OPENERS = ('choice_yesno', 'choice_menu', 'if_money')
+_CHOICE_ARMS = ('when_yes', 'when_no', 'when_option')
+_CHOICE_MARKERS = _CHOICE_OPENERS + _CHOICE_ARMS + ('branch_end',)
+
+#: The value `multichoice` leaves in VAR_RESULT when the player presses B on
+#: a menu that allows it (SCR_MENU_CANCEL in vanilla; scripts write it as a
+#: bare number, so the editor does too and needs no constant).
+MENU_CANCEL_VALUE = '127'
+
+#: Where the stock Yes/No message puts its box (`Std_MsgboxYesNo` in
+#: data/scripts/std_msgbox.inc), used when a Yes/No block has to put the box
+#: up itself.
+YESNO_BOX_AT = '20, 8'
+
+
+def menu_args(args) -> tuple[str, str, str, str]:
+    """('x', 'y', 'LIST', 'cancel') from a multichoice argument string."""
+    parts = [p.strip() for p in str(args or '').split(',')]
+    while len(parts) < 4:
+        parts.append('0')
+    return parts[0], parts[1], parts[2], parts[3]
+
+
+def menu_allows_cancel(args) -> bool:
+    return menu_args(args)[3].upper() not in ('0', 'FALSE', '')
 
 
 def _retype_message_yesno(msg: tuple) -> tuple:
@@ -2064,160 +2188,380 @@ def _retype_message_yesno(msg: tuple) -> tuple:
     return tuple(parts)
 
 
-def _split_choice_block(cmds: list, start: int) -> tuple:
-    """Given cmds[start] == ('choice_yesno',), return (yes_body, no_body,
-    end_index) where end_index is the position of the matching branch_end.
-    Nested choices are kept intact inside the bodies (depth-tracked)."""
-    yes_body: list = []
-    no_body: list = []
-    target = yes_body
+def choice_block_arms(cmds: list, start: int) -> tuple[list, int]:
+    """Split the block opened at cmds[start].
+
+    Returns ([(arm_marker, body), ...], end_index) where end_index is the
+    position of the matching Branch End (-1 if the block is never closed).
+    Nested blocks stay inside the bodies (depth-tracked).
+    """
+    arms: list = []
+    body: list | None = None
     depth = 0
-    i = start + 1
-    end_index = len(cmds) - 1
-    while i < len(cmds):
+    for i in range(start + 1, len(cmds)):
         c = cmds[i]
         head = c[0] if c else None
-        if head == 'choice_yesno':
+        if head in _CHOICE_OPENERS:
             depth += 1
-            target.append(c)
         elif head == 'branch_end':
             if depth == 0:
-                end_index = i
-                break
+                return arms, i
             depth -= 1
-            target.append(c)
-        elif head == 'when_yes' and depth == 0:
-            target = yes_body
-        elif head == 'when_no' and depth == 0:
-            target = no_body
+        elif head in _CHOICE_ARMS and depth == 0:
+            body = []
+            arms.append((c, body))
+            continue
+        if body is not None:
+            body.append(c)
+    return arms, -1
+
+
+def forget_choice_labels(cmds: list) -> list:
+    """The same commands with every choice marker's remembered label dropped.
+
+    For commands that arrive from somewhere else — a paste, a duplicate, a
+    template. The remembered names belong to the block they were read from;
+    reusing them in a second event defines the same label twice in the file
+    and the build stops. Without a name the block gets new ones on save."""
+    out = []
+    for c in cmds:
+        head = c[0] if c else None
+        if head == 'when_option':
+            out.append(tuple(c[:2]))
+        elif head in ('when_no', 'branch_end'):
+            out.append((head,))
         else:
-            target.append(c)
-        i += 1
-    return yes_body, no_body, end_index
+            out.append(c)
+    return out
 
 
-def desugar_choices(commands: list, base_label: str) -> list:
-    """Expand ('choice_yesno' ...) marker blocks into real pokefirered
-    primitives (msgbox YESNO + compare/goto + sub-labels). Recursive, so
-    nested branches expand correctly. Unique labels are derived from
-    *base_label*."""
+def _marker_label(c) -> str:
+    """The branch label a When / Branch End marker remembers, or ''."""
+    if not c:
+        return ''
+    if c[0] == 'when_option':
+        return str(c[2]) if len(c) > 2 and c[2] else ''
+    if c[0] in ('when_no', 'branch_end'):
+        return str(c[1]) if len(c) > 1 and c[1] else ''
+    return ''
+
+
+def desugar_choices(commands: list, base_label: str,
+                    taken=None) -> list:
+    """Expand choice blocks into real pokefirered commands. Recursive, so
+    nested branches expand correctly.
+
+    A branch label remembered on a marker is reused (once — a duplicated
+    block gets new names for its copy). New names are minted from
+    *base_label* and never collide with *taken* (labels that already exist
+    in the file), with a remembered name, or with a label in *commands*."""
+    if not any(c and c[0] in _CHOICE_MARKERS for c in commands):
+        return list(commands)
+
+    reserved: set = set(str(t) for t in (taken or ()))
+
+    def _collect(cmds):
+        for c in cmds:
+            if not c:
+                continue
+            lbl = _marker_label(c)
+            if lbl:
+                reserved.add(lbl)
+            if c[0] == '_label_marker' and len(c) > 1:
+                reserved.add(str(c[1]))
+    _collect(commands)
+    used: set = set()
     counter = [0]
+
+    def _mint(names) -> dict:
+        """One block's worth of new names: {suffix: label}."""
+        while True:
+            counter[0] += 1
+            out = {s: f'{base_label}_{fmt.format(n=counter[0])}'
+                   for s, fmt in names}
+            if not any(v in reserved or v in used for v in out.values()):
+                return out
+
+    def _name(preferred: str, fresh: str) -> str:
+        if preferred and preferred not in used:
+            used.add(preferred)
+            return preferred
+        used.add(fresh)
+        return fresh
 
     def expand(cmds: list) -> list:
         out: list = []
         i = 0
         while i < len(cmds):
             c = cmds[i]
-            if c and c[0] == 'choice_yesno':
-                yes_body, no_body, end_i = _split_choice_block(cmds, i)
-                yes_lines = expand(yes_body)
-                no_lines = expand(no_body)
-                counter[0] += 1
-                n = counter[0]
-                l_no = f'{base_label}_YesNo{n}_No'
-                l_end = f'{base_label}_YesNo{n}_End'
-                # merge the immediately-preceding message into the yes/no box
-                for bi in range(len(out) - 1, -1, -1):
-                    if not out[bi]:
-                        continue
-                    if out[bi][0] == 'message':
-                        out[bi] = _retype_message_yesno(out[bi])
-                    break
-                out.append(('goto_if_eq', 'VAR_RESULT', 'NO', l_no))
-                out.extend(yes_lines)
+            head = c[0] if c else None
+            if head not in _CHOICE_OPENERS:
+                out.append(c)
+                i += 1
+                continue
+            arms, end_i = choice_block_arms(cmds, i)
+            if end_i < 0:
+                # Never closed: nothing sensible to write for it. Keep the
+                # rest as plain commands rather than lose them.
+                out.extend(c2 for c2 in cmds[i + 1:]
+                           if not (c2 and c2[0] in _CHOICE_MARKERS))
+                break
+            end_marker = cmds[end_i]
+            if head in ('choice_yesno', 'if_money'):
+                yes_body = next((b for m, b in arms if m[0] == 'when_yes'), [])
+                no_arm = next(((m, b) for m, b in arms
+                               if m[0] == 'when_no'), (('when_no',), []))
+                if head == 'choice_yesno':
+                    fresh = _mint((('no', 'YesNo{n}_No'),
+                                   ('end', 'YesNo{n}_End')))
+                else:
+                    fresh = _mint((('no', 'Money{n}_TooLittle'),
+                                   ('end', 'Money{n}_End')))
+                l_no = _name(_marker_label(no_arm[0]), fresh['no'])
+                l_end = _name(_marker_label(end_marker), fresh['end'])
+                if head == 'choice_yesno':
+                    # The question is the message right above: it becomes
+                    # the Yes/No box. With anything else above (or nothing)
+                    # the box is put up by itself, so the block ALWAYS
+                    # asks. It used to write only the test below, which then
+                    # read whatever the command above had left in VAR_RESULT.
+                    box = str(c[1]).strip() if len(c) > 1 and c[1] else ''
+                    above = next((k for k in range(len(out) - 1, -1, -1)
+                                  if out[k]), -1)
+                    msg = (out[above] if above >= 0
+                           and out[above][0] == 'message' else None)
+                    asks = bool(msg and len(msg) > 3
+                                and msg[3] == 'MSGBOX_YESNO')
+                    if msg and not asks and not box:
+                        out[above] = _retype_message_yesno(msg)
+                    elif not asks:
+                        out.append(('yesnobox', box or YESNO_BOX_AT))
+                    out.append(('goto_if_eq', 'VAR_RESULT', 'NO', l_no))
+                else:
+                    out.append(('checkmoney', str(c[1]) if len(c) > 1
+                                else '0'))
+                    out.append(('goto_if_eq', 'VAR_RESULT',
+                                str(c[2]) if len(c) > 2 and c[2]
+                                else 'FALSE', l_no))
+                out.extend(expand(yes_body))
                 out.append(('goto', l_end))
                 out.append(('_label_marker', l_no))
-                out.extend(no_lines)
+                out.extend(expand(no_arm[1]))
+                out.append(('goto', l_end))
                 out.append(('_label_marker', l_end))
-                i = end_i + 1
-                continue
-            out.append(c)
-            i += 1
+            else:
+                opts = [(m, b) for m, b in arms if m[0] == 'when_option']
+                fmts = [('end', 'Choice{n}_End')] + [
+                    (str(k), 'Choice{n}_Cancel'
+                     if str(m[1]) == MENU_CANCEL_VALUE
+                     else 'Choice{n}_' + str(m[1]))
+                    for k, (m, _b) in enumerate(opts)]
+                fresh = _mint(fmts)
+                names = [_name(_marker_label(m), fresh[str(k)])
+                         for k, (m, _b) in enumerate(opts)]
+                l_end = _name(_marker_label(end_marker), fresh['end'])
+                out.append(('multichoice', str(c[1]) if len(c) > 1 else ''))
+                out.append(('switch', 'VAR_RESULT'))
+                for (m, _b), lbl in zip(opts, names):
+                    out.append(('case', f'{m[1]}, {lbl}'))
+                out.append(('goto', l_end))
+                for (m, b), lbl in zip(opts, names):
+                    out.append(('_label_marker', lbl))
+                    out.extend(expand(b))
+                    out.append(('goto', l_end))
+                out.append(('_label_marker', l_end))
+            i = end_i + 1
         return out
 
-    # nothing to do if there are no choice markers (fast path)
-    if not any(c and c[0] in _CHOICE_MARKERS for c in commands):
-        return list(commands)
-    return expand(commands)
+    return expand(list(commands))
+
+
+def _find_label(cmds: list, label: str, start: int) -> int:
+    for k in range(start, len(cmds)):
+        ck = cmds[k]
+        if ck and ck[0] == '_label_marker' and len(ck) > 1 and ck[1] == label:
+            return k
+    return -1
+
+
+def _strip_goto(body: list, label: str) -> tuple[list, bool]:
+    """(body without a trailing `goto label`, whether it had one)."""
+    if body and body[-1] and body[-1][0] == 'goto' and len(body[-1]) > 1 \
+            and body[-1][1] == label:
+        return body[:-1], True
+    return body, False
+
+
+def _try_fold_menu(cmds: list, i: int):
+    """Fold the menu idiom starting at cmds[i] (a multichoice). Returns
+    (marker commands, index after the block) or None."""
+    n = len(cmds)
+    if not (i + 1 < n and cmds[i + 1] and cmds[i + 1][0] == 'switch'
+            and len(cmds[i + 1]) > 1
+            and str(cmds[i + 1][1]).strip() == 'VAR_RESULT'):
+        return None
+    cases: list = []
+    j = i + 2
+    while j < n and cmds[j] and cmds[j][0] == 'case':
+        parts = [p.strip() for p in str(cmds[j][1] if len(cmds[j]) > 1
+                                         else '').split(',')]
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            return None
+        cases.append((parts[0], parts[1]))
+        j += 1
+    if not cases or not (j < n and cmds[j] and cmds[j][0] == 'goto'
+                         and len(cmds[j]) > 1):
+        return None
+    l_end = cmds[j][1]
+    labels = [lbl for _v, lbl in cases]
+    if len(set(labels)) != len(labels) or l_end in labels:
+        return None
+    if len({v for v, _l in cases}) != len(cases):
+        return None
+    pos = j + 1
+    bodies: list = []
+    for k, lbl in enumerate(labels):
+        if not (pos < n and cmds[pos] and cmds[pos][0] == '_label_marker'
+                and cmds[pos][1] == lbl):
+            return None
+        nxt = labels[k + 1] if k + 1 < len(labels) else l_end
+        stop = _find_label(cmds, nxt, pos + 1)
+        if stop < 0:
+            return None
+        body, had_goto = _strip_goto(list(cmds[pos + 1:stop]), l_end)
+        if not had_goto and k + 1 < len(labels):
+            return None          # would fall into the next option
+        bodies.append(body)
+        pos = stop
+    folded = [resugar_choices(b) for b in bodies]
+    if any(_has_loose_label(b) for b in folded):
+        return None
+    out = [('choice_menu', cmds[i][1] if len(cmds[i]) > 1 else '')]
+    for (v, lbl), body in zip(cases, folded):
+        out.append(('when_option', v, lbl))
+        out.extend(body)
+    out.append(('branch_end', l_end))
+    return out, pos + 1
+
+
+def _has_loose_label(body: list) -> bool:
+    """A branch body that still holds a label of its own after its nested
+    blocks were folded is not a shape EVENTide wrote: some other script jumps
+    into the middle of it. Such a script is left as plain commands."""
+    depth = 0
+    for c in body:
+        head = c[0] if c else None
+        if head in _CHOICE_OPENERS:
+            depth += 1
+        elif head == 'branch_end':
+            depth -= 1
+        elif head == '_label_marker' and depth == 0:
+            return True
+    return False
+
+
+def _is_false_branch(c) -> bool:
+    """`goto_if_eq VAR_RESULT, FALSE|NO|0, L`."""
+    return bool(c and c[0] == 'goto_if_eq' and len(c) > 3
+                and c[1] == 'VAR_RESULT'
+                and str(c[2]).upper() in ('FALSE', 'NO', '0'))
 
 
 def resugar_choices(commands: list) -> list:
-    """Collapse the desugared yes/no idiom back into choice markers for
+    """Collapse the desugared choice idioms back into choice markers for
     display. Structural match; unrecognised shapes are returned unchanged."""
-
-    def _target(ct):
-        # goto_if_eq VAR_RESULT, NO, LABEL  -> LABEL ; goto LABEL -> LABEL
-        if not ct:
-            return None
-        if ct[0] == 'goto' and len(ct) > 1:
-            return ct[1]
-        if ct[0] == 'goto_if_eq' and len(ct) > 3:
-            return ct[3]
-        return None
 
     def collapse(cmds: list) -> list:
         out: list = []
         i = 0
         n = len(cmds)
+
+        def two_way(at: int):
+            """Fold the branch whose `goto_if_eq VAR_RESULT, <no>, L_no`
+            is cmds[at]: (yes body, L_no, no body, L_end, index after the
+            block) or None when the labels do not line up."""
+            g = cmds[at]
+            l_no = g[3]
+            at_no = _find_label(cmds, l_no, at + 1)
+            # the Yes body ends with `goto E` right above `L_no::`
+            ok = (at_no > at + 1 and cmds[at_no - 1]
+                  and cmds[at_no - 1][0] == 'goto'
+                  and len(cmds[at_no - 1]) > 1)
+            if not ok:
+                return None
+            l_end = cmds[at_no - 1][1]
+            at_end = (_find_label(cmds, l_end, at_no + 1)
+                      if l_end != l_no else -1)
+            if at_end <= at_no:
+                return None
+            yes_body = collapse(list(cmds[at + 1:at_no - 1]))
+            no_body, _ = _strip_goto(list(cmds[at_no + 1:at_end]), l_end)
+            no_body = collapse(no_body)
+            if _has_loose_label(yes_body) or _has_loose_label(no_body):
+                return None
+            return yes_body, l_no, no_body, l_end, at_end + 1
         while i < n:
             c = cmds[i]
-            # detect: goto_if_eq VAR_RESULT, NO, L  ... goto E ... _lm L ... _lm E
-            # Only when the branch is genuinely a yes/no box — i.e. the command
-            # right above is a MSGBOX_YESNO message. This avoids mis-collapsing
-            # an unrelated VAR_RESULT branch (a special/multichoice result).
+            if c and c[0] == 'multichoice':
+                folded = _try_fold_menu(cmds, i)
+                if folded:
+                    out.extend(folded[0])
+                    i = folded[1]
+                    continue
+            # Money — `checkmoney` followed by the two-way branch on "no".
+            nxt = cmds[i + 1] if i + 1 < n else None
+            if (c and c[0] == 'checkmoney' and _is_false_branch(nxt)):
+                fold = two_way(i + 1)
+                if fold:
+                    yes_body, l_no, no_body, l_end, after = fold
+                    out.append(('if_money', str(c[1]) if len(c) > 1 else '0',
+                                str(nxt[2])))
+                    out.append(('when_yes',))
+                    out.extend(yes_body)
+                    out.append(('when_no', l_no))
+                    out.extend(no_body)
+                    out.append(('branch_end', l_end))
+                    i = after
+                    continue
+            # Yes/No — only when the branch is genuinely a yes/no box, i.e.
+            # the command right above is a MSGBOX_YESNO message. This avoids
+            # mis-collapsing an unrelated VAR_RESULT branch.
+            # A bare `yesnobox x, y` and the test on its answer: the same
+            # block, asking with the box alone. Its place rides on the
+            # opener so the line is written back as it was.
+            if (c and c[0] == 'yesnobox' and _is_false_branch(nxt)
+                    and str(nxt[2]).upper() != 'FALSE'):
+                fold = two_way(i + 1)
+                if fold:
+                    yes_body, l_no, no_body, l_end, after = fold
+                    out.append(('choice_yesno', str(c[1]) if len(c) > 1
+                                and c[1] else YESNO_BOX_AT))
+                    out.append(('when_yes',))
+                    out.extend(yes_body)
+                    out.append(('when_no', l_no))
+                    out.extend(no_body)
+                    out.append(('branch_end', l_end))
+                    i = after
+                    continue
             prev_is_yesno = bool(
                 out and out[-1] and out[-1][0] == 'message'
                 and len(out[-1]) > 3 and out[-1][3] == 'MSGBOX_YESNO')
             if (prev_is_yesno and c and c[0] == 'goto_if_eq' and len(c) > 3
                     and c[1] == 'VAR_RESULT' and str(c[2]).upper() in ('NO', '0')):
-                l_no = c[3]
-                # find `goto E` and the two label markers at this level
-                yes_body = []
-                j = i + 1
-                goto_end = None
-                while j < n:
-                    cj = cmds[j]
-                    if cj and cj[0] == 'goto' and len(cj) > 1:
-                        goto_end = cj[1]
-                        break
-                    if cj and cj[0] == '_label_marker':
-                        break  # ran into labels without a goto — not our shape
-                    yes_body.append(cj)
-                    j += 1
-                if goto_end is None:
+                fold = two_way(i)
+                if not fold:
                     out.append(c); i += 1; continue
-                # next must be _label_marker l_no
-                if not (j + 1 < n and cmds[j + 1] and cmds[j + 1][0] == '_label_marker'
-                        and cmds[j + 1][1] == l_no):
-                    out.append(c); i += 1; continue
-                # collect no_body until _label_marker goto_end
-                no_body = []
-                k = j + 2
-                found_end = False
-                while k < n:
-                    ck = cmds[k]
-                    if ck and ck[0] == '_label_marker' and ck[1] == goto_end:
-                        found_end = True
-                        break
-                    no_body.append(ck)
-                    k += 1
-                if not found_end:
-                    out.append(c); i += 1; continue
-                # SUCCESS — retype the preceding message back to plain, emit block
-                for bi in range(len(out) - 1, -1, -1):
-                    if not out[bi]:
-                        continue
-                    if out[bi][0] == 'message' and len(out[bi]) > 3 and out[bi][3] == 'MSGBOX_YESNO':
-                        m = list(out[bi]); m[3] = ''
-                        out[bi] = tuple(m)
-                    break
+                yes_body, l_no, no_body, l_end, after = fold
+                # retype the preceding message back to plain, emit block
+                m = list(out[-1]); m[3] = ''
+                out[-1] = tuple(m)
                 out.append(('choice_yesno',))
                 out.append(('when_yes',))
-                out.extend(collapse(yes_body))
-                out.append(('when_no',))
-                out.extend(collapse(no_body))
-                out.append(('branch_end',))
-                i = k + 1  # past the _label_marker end
+                out.extend(yes_body)
+                out.append(('when_no', l_no))
+                out.extend(no_body)
+                out.append(('branch_end', l_end))
+                i = after
                 continue
             out.append(c)
             i += 1
@@ -2498,6 +2842,43 @@ def _indent_script_lines(lines: list[str]) -> list[str]:
     return out
 
 
+def remap_hidden_lines(old_cmds: list, new_cmds: list,
+                       hidden: list[tuple[int, str]]) -> list[tuple[int, str]]:
+    """Move a label's blank lines and comments along with its commands.
+
+    Hidden lines are remembered by POSITION ("before command 4"). When an
+    edit adds or removes commands, that number points at a different command:
+    the blank line that separated this script from the next one ended up in
+    the middle of it, comments drifted off the line they described. Here each
+    hidden line follows the command it stood in front of (matched between the
+    commands as read and as edited); one that stood at the end stays at the
+    end; one whose command was deleted stays where that command was.
+    """
+    if not hidden:
+        return list(hidden or [])
+    import difflib
+    old_keys = [repr(tuple(c)) if c else '' for c in old_cmds]
+    new_keys = [repr(tuple(c)) if c else '' for c in new_cmds]
+    if old_keys == new_keys:
+        return list(hidden)
+    if any(i > len(old_keys) for i, _l in hidden):
+        # Positions count source LINES; when they outnumber the commands,
+        # some command spanned several lines and the two do not line up.
+        # Leave such a label as it was rather than guess.
+        return list(hidden)
+    ops = difflib.SequenceMatcher(None, old_keys, new_keys,
+                                  autojunk=False).get_opcodes()
+
+    def _pos(i: int) -> int:
+        if i >= len(old_keys):
+            return len(new_keys)
+        for tag, i1, i2, j1, _j2 in ops:
+            if i1 <= i < i2:
+                return j1 + (i - i1) if tag == 'equal' else j1
+        return min(i, len(new_keys))
+    return [(_pos(i), line) for i, line in hidden]
+
+
 def merge_hidden_lines(visible: list[str], hidden: list[tuple[int, str]]) -> list[str]:
     """Insert hidden script lines back into a list of visible lines.
 
@@ -2569,13 +2950,17 @@ def _render_label_block(
                 # is re-added right below. Blocks that carry their own
                 # terminator never reach this branch, so untouched maps
                 # still render byte-identically.
-                while merged and not str(merged[-1]).strip():
-                    merged.pop()
+                sep = _trailing_blank_count(merged)
+                del merged[len(merged) - sep:]
                 out.extend(merged)
-                out.append('end\n')
+                # Indented like every other command: this line bypasses
+                # _indent_script_lines, which used to leave it flush-left.
+                out.append('\tend\n')
+                out.extend(['\n'] * max(sep, 1))
             else:
                 out.extend(merged)
-            out.append('\n')
+                if not _trailing_blank_count(merged):
+                    out.append('\n')
     else:
         # New format: flat list of command tuples
         commands = data if isinstance(data, list) else []
@@ -2588,15 +2973,29 @@ def _render_label_block(
         )
         if label not in falls and _needs_end_terminator(merged):
             # Same separator-relocation guard as the page branch above.
-            while merged and not str(merged[-1]).strip():
-                merged.pop()
+            sep = _trailing_blank_count(merged)
+            del merged[len(merged) - sep:]
             out.extend(merged)
-            out.append('end\n')
+            out.append('\tend\n')
+            out.extend(['\n'] * max(sep, 1))
         else:
             out.extend(merged)
-        out.append('\n')
+            # The trailing blank lines read with the block ARE its separator
+            # from the next label; adding another made every edited script
+            # one blank line longer on each save.
+            if not _trailing_blank_count(merged):
+                out.append('\n')
 
     return out
+
+
+def _trailing_blank_count(lines: list) -> int:
+    n = 0
+    for ln in reversed(lines):
+        if str(ln).strip():
+            break
+        n += 1
+    return n
 
 
 # Commands after which execution never falls through to the next label, so
@@ -2644,6 +3043,7 @@ def write_scripts_inc(
     texts: dict,
     scripts_inc_path: Path,
     newline: str = '\n',
+    place_after: dict[str, str] | None = None,
 ) -> None:
     """Write all scripts back to scripts.inc.
 
@@ -2661,6 +3061,11 @@ def write_scripts_inc(
     *newline*: the line ending to write. The map's own scripts.inc is
     always written with ``\\n``; a caller splicing a block into a file it
     does not own passes that file's own (see ``file_newline``).
+    *place_after*: {new label: label it belongs under}. A label that is not
+    in the file yet is written straight after that one (a choice block's
+    branches under the script that owns them) instead of at the end of the
+    file. Labels without an entry, or whose anchor is not written, are
+    appended at the end as before.
     """
     label_re = re.compile(r'^([A-Za-z0-9_]+)::')
 
@@ -2722,6 +3127,27 @@ def write_scripts_inc(
     written_labels: set[str] = set()
     out_lines = []
 
+    file_labels = {b for b, _l in blocks if b}
+    followers: dict[str, list[str]] = {}
+    for _new, _anchor in (place_after or {}).items():
+        if _new in pages and _new not in file_labels and _anchor:
+            followers.setdefault(_anchor, []).append(_new)
+
+    def _emit_followers(anchor: str) -> None:
+        for lbl in followers.pop(anchor, []):
+            if lbl in written_labels:
+                continue
+            if out_lines and out_lines[-1].strip():
+                out_lines.append('\n')
+            data = pages[lbl]
+            if isinstance(data, RawBlock):
+                out_lines.extend(data.lines())
+            else:
+                out_lines.extend(
+                    _render_label_block(lbl, data, hidden_lines, texts))
+            written_labels.add(lbl)
+            _emit_followers(lbl)
+
     for block_label, block_lines in blocks:
         if block_label and block_label in pages:
             data = pages[block_label]
@@ -2747,6 +3173,8 @@ def write_scripts_inc(
             # Keep original content (movement data, macros, non-event
             # scripts, .equ directives, etc.)
             out_lines.extend(block_lines)
+        if block_label:
+            _emit_followers(block_label)
 
     # Append any new labels from pages that weren't in the original file
     for label, data in pages.items():
@@ -2758,6 +3186,8 @@ def write_scripts_inc(
                 out_lines.extend(
                     _render_label_block(label, data, hidden_lines, texts)
                 )
+            written_labels.add(label)
+            _emit_followers(label)
 
     write_file_atomically(scripts_inc_path, ''.join(out_lines),
                           newline=newline)

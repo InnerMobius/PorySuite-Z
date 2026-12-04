@@ -1,6 +1,7 @@
 """ui/trainers_tab_widget.py — Complete trainer editor for PorySuitePyQT6."""
 from __future__ import annotations
 
+import copy
 import logging
 import os
 import re
@@ -335,19 +336,45 @@ def _parse_party_members(array_text: str) -> list[dict]:
     return members
 
 
+def _split_top_level(text: str) -> list[str]:
+    """Split on commas that are not inside (), {} or []."""
+    parts: list[str] = []
+    depth, start = 0, 0
+    for i, ch in enumerate(text):
+        if ch in "({[":
+            depth += 1
+        elif ch in ")}]":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
 def _parse_member_fields(member_text: str) -> dict:
-    """Parse .field = value assignments, handling the .moves = {…} nested array."""
+    """Parse .field = value assignments, in file order.
+
+    `.moves = {...}` becomes a list; every other field keeps its value text
+    verbatim, nested braces included (a project's own `.evs = {1, 2, 3}`
+    must survive a re-save whole, not as `{1`)."""
     result: dict = {}
-    # Extract .moves = {M1, M2, M3, M4} first to avoid confusing the flat parser
-    mv_m = re.search(r'\.moves\s*=\s*\{([^}]+)\}', member_text)
-    if mv_m:
-        result["moves"] = [s.strip().rstrip(',') for s in mv_m.group(1).split(',') if s.strip()]
-        member_text = member_text[:mv_m.start()] + member_text[mv_m.end():]
-    for fm in re.finditer(r'\.(\w+)\s*=\s*([^,\n}]+)', member_text):
-        val = fm.group(2).strip().rstrip(',').strip()
-        if val:
-            result[fm.group(1)] = val
+    member_text = re.sub(r'/\*.*?\*/|//[^\n]*', ' ', member_text, flags=re.S)
+    for part in _split_top_level(member_text):
+        fm = re.match(r'\s*\.(\w+)\s*=\s*(.*\S)\s*$', part, re.S)
+        if not fm:
+            continue
+        name, val = fm.group(1), fm.group(2)
+        if name == "moves" and val.startswith("{") and val.endswith("}"):
+            result["moves"] = [s.strip() for s in val[1:-1].split(',') if s.strip()]
+        else:
+            result[name] = val
     return result
+
+
+# Fields _generate_party_c writes itself; every other member field is a
+# project's own struct field and is written back after them unchanged.
+_PARTY_MEMBER_KNOWN_FIELDS = ("iv", "lvl", "species", "heldItem", "moves")
 
 
 def _generate_party_c(symbol: str, party_type: str, members: list[dict]) -> str:
@@ -368,6 +395,9 @@ def _generate_party_c(symbol: str, party_type: str, members: list[dict]) -> str:
             while len(mv) < 4:
                 mv.append("MOVE_NONE")
             lines.append(f"        .moves = {{{', '.join(mv[:4])}}},")
+        for key, val in m.items():
+            if key not in _PARTY_MEMBER_KNOWN_FIELDS:
+                lines.append(f"        .{key} = {val},")
         lines.append("    },")
     lines.append("};")
     return "\n".join(lines)
@@ -422,9 +452,27 @@ def _find_script_refs(root: str, constant: str) -> list[str]:
 
 
 def _extract_party_symbol(party_macro: str) -> Optional[str]:
-    """Extract sParty_X from 'NO_ITEM_DEFAULT_MOVES(sParty_X)'."""
-    m = re.search(r'\((sParty_\w+)\)', party_macro)
+    """Extract the party array's symbol from 'NO_ITEM_DEFAULT_MOVES(sParty_X)'.
+
+    Any identifier is accepted: a project may name its party arrays
+    however it likes, and the symbol on disk is the one to keep."""
+    m = re.search(r'\(\s*(\w+)\s*\)', party_macro)
     return m.group(1) if m else None
+
+
+def _merge_ai_flags(loaded_raw: str, checked: dict) -> str:
+    """Apply the AI checkboxes to the loaded aiFlags expression.
+
+    Flags the editor has no checkbox for are kept, and every flag stays in
+    its original position; only boxes that are ticked/unticked add or drop
+    their own flag."""
+    tokens = [t.strip() for t in (loaded_raw or "").split("|") if t.strip()]
+    kept = [t for t in tokens if t not in checked or checked[t]]
+    for flag, on in checked.items():
+        if on and flag not in kept:
+            kept.append(flag)
+    kept = [t for t in kept if t != "0"]
+    return " | ".join(kept) if kept else "0"
 
 
 def _trainer_const_to_party_symbol(const: str) -> str:
@@ -449,6 +497,16 @@ _DEFAULT_TIER_LABELS = [
 ]
 
 _SKIP = "SKIP"  # 0xFFFF marker in the C source
+
+
+def _file_newline(path: str) -> str:
+    """The newline style an existing text file uses ("\r\n" or "\n"), so a
+    rewrite keeps it."""
+    try:
+        with open(path, "rb") as f:
+            return "\r\n" if b"\r\n" in f.read() else "\n"
+    except OSError:
+        return "\n"
 
 
 def _parse_max_rematch_parties(root: str) -> int:
@@ -564,7 +622,10 @@ def _parse_rematch_table(root: str) -> tuple[list[dict], list[str]]:
     if not os.path.isfile(path):
         return [], []
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        # Strict UTF-8: these lines are written back by the rematch editors,
+        # so a byte that does not decode must stop them (no table found ->
+        # they refuse) rather than be rewritten as U+FFFD.
+        with open(path, encoding="utf-8") as f:
             raw_lines = f.readlines()
     except Exception as exc:
         log.warning("_parse_rematch_table read: %s", exc)
@@ -675,77 +736,135 @@ def _parse_all_flags(root: str) -> list[str]:
     return flags
 
 
+def _vs_seeker_func_span(text: str) -> Optional[tuple[int, int]]:
+    """(start, end) of the body of TryGetRematchTrainerIdGivenGameState's
+    definition in *text*: start is the index of its opening brace, end the
+    index of the matching closing brace. None when it is not there."""
+    func_def = re.search(
+        r'void\s+TryGetRematchTrainerIdGivenGameState\s*\([^)]*\)\s*\{', text)
+    if not func_def:
+        return None
+    brace = func_def.end() - 1
+    depth = 0
+    for i in range(brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return brace, i
+    return None
+
+
+def _gated_case_text(i: int, flag: str) -> str:
+    if not flag:
+        return f"     case {i}:\n         break;\n"
+    return (f"     case {i}:\n"
+            f"         if (!FlagGet({flag}))\n"
+            f"             *rematchIdx_p = GetRematchTrainerIdGivenGameState(trainerIdxs, *rematchIdx_p);\n"
+            f"         break;\n")
+
+
+def _is_stock_case(block: str, i: int) -> bool:
+    """True when a case block is exactly the shape this editor writes (a
+    plain `break;`, or one `if (!FlagGet(X))` gate), so replacing or
+    removing it loses nothing the project wrote."""
+    flat = re.sub(r'\s+', ' ', block).strip()
+    if flat == f"case {i}: break;":
+        return True
+    return re.fullmatch(
+        rf'case {i}: if \(!FlagGet\(\w+\)\) \*rematchIdx_p = '
+        r'GetRematchTrainerIdGivenGameState\(trainerIdxs, \*rematchIdx_p\); break;',
+        flat) is not None
+
+
 def _rewrite_vs_seeker_tier_gates(raw_lines: list[str], gate_flags: list[str],
                                    new_max: int) -> list[str]:
-    """Rewrite vs_seeker.c with updated MAX_REMATCH_PARTIES and tier gate function.
+    """Apply the Rematch Settings dialog to vs_seeker.c, changing only what
+    the user changed.
+
+    * MAX_REMATCH_PARTIES: only the number is replaced (comments kept).
+    * A tier whose gate flag is unchanged keeps its case block verbatim,
+      including any extra conditions a project added (`&& VarGet(...)`).
+    * A changed flag replaces just that FlagGet(...) argument.
+    * Adding a gate to, removing one from, or dropping a case the project
+      has customised cannot be done without losing its code, so it raises
+      ValueError with a plain-English message and nothing is written.
 
     gate_flags: list of flag names, index 0 = "" (first battle, no gate).
     new_max: the new MAX_REMATCH_PARTIES value.
     """
-    out: list[str] = []
-    in_func = False
-    func_depth = 0
-    skipped_func = False
+    text = "".join(raw_lines)
+    text = re.sub(r'(#define\s+MAX_REMATCH_PARTIES\s+)\d+',
+                  lambda m: f"{m.group(1)}{new_max}", text, count=1)
+    span = _vs_seeker_func_span(text)
+    if span is None:
+        raise ValueError(
+            "vs_seeker.c has no TryGetRematchTrainerIdGivenGameState function "
+            "this editor can read, so the tier gates cannot be changed here.")
+    body_start, body_end = span
+    body = text[body_start:body_end]
+    case_pos = [m.start() for m in re.finditer(r'\bcase\s+\d+\s*:', body)]
+    # The switch's closing brace ends the last case block.
+    switch_close = body.rfind("}")
+    if not case_pos or switch_close < case_pos[-1]:
+        raise ValueError(
+            "The tier-gate function in vs_seeker.c is not a switch on the "
+            "rematch tier, so the tier gates cannot be changed here.")
+    bounds = case_pos + [switch_close]
+    blocks: dict[int, tuple[int, int]] = {}
+    for k in range(len(case_pos)):
+        a, b = bounds[k], bounds[k + 1]
+        # A block ends at the start of the next case line (keep that line's
+        # indentation with the next block).
+        b = body.rfind("\n", a, b) + 1 if body.rfind("\n", a, b) > a else b
+        idx = int(re.match(r'case\s+(\d+)', body[a:]).group(1))
+        blocks[idx] = (a, b)
 
-    for line in raw_lines:
-        stripped = line.strip()
+    def old_flag(block: str) -> str:
+        m = re.search(r'FlagGet\((\w+)\)', block)
+        return m.group(1) if m else ""
 
-        # Replace MAX_REMATCH_PARTIES define
-        if stripped.startswith("#define MAX_REMATCH_PARTIES"):
-            out.append(f"#define MAX_REMATCH_PARTIES {new_max}\n")
+    edits: list[tuple[int, int, str]] = []
+    for idx, (a, b) in blocks.items():
+        block = body[a:b]
+        if idx >= new_max:
+            if not _is_stock_case(block, idx):
+                raise ValueError(
+                    f"Tier {idx}'s gate in vs_seeker.c contains the project's "
+                    f"own code, so it cannot be removed by lowering the tier "
+                    f"count here. Edit vs_seeker.c by hand to remove it.")
+            # Take the case line's leading indentation with it.
+            line_start = body.rfind("\n", 0, a) + 1
+            edits.append((line_start, b, ""))
             continue
-
-        # Replace TryGetRematchTrainerIdGivenGameState function body
-        if not in_func and "void TryGetRematchTrainerIdGivenGameState" in stripped and "{" not in stripped:
-            # Signature line — keep it, the { will be on the next line or same line
-            out.append(line)
+        want = gate_flags[idx] if idx < len(gate_flags) and idx > 0 else ""
+        have = old_flag(block)
+        if want == have:
             continue
-
-        if not in_func and "void TryGetRematchTrainerIdGivenGameState" in stripped and "{" in stripped:
-            # Signature and opening brace on same line
-            in_func = True
-            func_depth = stripped.count("{") - stripped.count("}")
+        if want and have:
+            m = re.search(r'FlagGet\(\w+\)', block)
+            edits.append((a + m.start(), a + m.end(), f"FlagGet({want})"))
             continue
-
-        if not in_func and stripped == "{" and len(out) > 0:
-            prev = out[-1].strip()
-            if "TryGetRematchTrainerIdGivenGameState" in prev:
-                in_func = True
-                func_depth = 1
-                continue
-
-        if in_func:
-            func_depth += stripped.count("{") - stripped.count("}")
-            if func_depth <= 0:
-                # Write replacement function
-                out.append("{\n")
-                out.append("    switch (*rematchIdx_p)\n")
-                out.append("    {\n")
-                for i in range(new_max):
-                    if i == 0:
-                        out.append("     case 0:\n")
-                        out.append("         break;\n")
-                    else:
-                        flag = gate_flags[i] if i < len(gate_flags) else ""
-                        if flag:
-                            out.append(f"     case {i}:\n")
-                            out.append(f"         if (!FlagGet({flag}))\n")
-                            out.append(f"             *rematchIdx_p = GetRematchTrainerIdGivenGameState(trainerIdxs, *rematchIdx_p);\n")
-                            out.append(f"         break;\n")
-                        else:
-                            out.append(f"     case {i}:\n")
-                            out.append(f"         break;\n")
-                out.append("    }\n")
-                out.append("}\n")
-                in_func = False
-                skipped_func = True
-                continue
-            # Skip original function body lines
-            continue
-
-        out.append(line)
-
-    return out
+        if not _is_stock_case(block, idx):
+            raise ValueError(
+                f"Tier {idx}'s gate in vs_seeker.c contains the project's own "
+                f"code, so its gate flag cannot be "
+                f"{'added' if want else 'removed'} here without losing that "
+                f"code. Edit vs_seeker.c by hand for this tier.")
+        line_start = body.rfind("\n", 0, a) + 1
+        edits.append((line_start, b, _gated_case_text(idx, want)))
+    missing = [i for i in range(new_max) if i not in blocks]
+    if missing:
+        insert_at = body.rfind("\n", 0, switch_close) + 1
+        new_cases = "".join(
+            _gated_case_text(i, gate_flags[i] if 0 < i < len(gate_flags) else "")
+            for i in missing)
+        edits.append((insert_at, insert_at, new_cases))
+    for a, b, new in sorted(edits, key=lambda e: e[0], reverse=True):
+        body = body[:a] + new + body[b:]
+    text = text[:body_start] + body + text[body_end:]
+    return text.splitlines(keepends=True)
 
 
 def _pad_rematch_entries(entries: list[dict], new_max: int) -> list[dict]:
@@ -763,43 +882,62 @@ def _pad_rematch_entries(entries: list[dict], new_max: int) -> list[dict]:
     return result
 
 
+def _trim_rematch_trainers(trainers: list[str]) -> list[str]:
+    """Drop trailing empty tier slots (the padding the parser adds)."""
+    out = list(trainers)
+    while out and not out[-1]:
+        out.pop()
+    return out
+
+
 def _write_rematch_table(raw_lines: list[str], entries: list[dict]) -> list[str]:
-    """Rebuild vs_seeker.c with an updated sRematches[] table.
+    """Return vs_seeker.c with sRematches[] updated to *entries*, in place.
 
-    Replaces only the array content between the opening { and closing };
-    Preserves everything else in the file.
+    The table is split into the same entry chunks _parse_rematch_table
+    reads, so chunk N is entries[N]. An unchanged entry keeps its lines
+    verbatim (comments, `#if` lines, `[N] =` indices, line breaks); a changed
+    one has only its trainer list replaced; entries past the end of the table
+    are new and are added just before the closing `};`. Everything outside
+    the table is untouched. Raises ValueError when the table is not found.
     """
-    out: list[str] = []
-    in_table = False
-    wrote_replacement = False
-
-    for line in raw_lines:
+    start = None
+    for n, line in enumerate(raw_lines):
+        if "sRematches[]" in line and "=" in line:
+            start = n
+            break
+    if start is None:
+        raise ValueError("vs_seeker.c has no sRematches[] table.")
+    out: list[str] = list(raw_lines[:start + 1])
+    chunk: list[str] = []
+    buf = ""
+    k = 0
+    end = None
+    for n in range(start + 1, len(raw_lines)):
+        line = raw_lines[n]
         stripped = line.strip()
-        if not in_table:
-            out.append(line)
-            if "sRematches[]" in stripped and "=" in stripped:
-                in_table = True
-            continue
-        # We're inside the table — skip all original lines until };
         if stripped == "};":
-            if not wrote_replacement:
-                for entry in entries:
-                    trainers = entry["trainers"]
-                    # Trim trailing empty/SKIP slots
-                    last = 0
-                    for i in range(len(trainers)):
-                        if trainers[i] and trainers[i] != "":
-                            last = i
-                    trimmed = trainers[:last + 1]
-                    t_str = ", ".join(trimmed)
-                    map_name = entry["map"]
-                    out.append(f"   {{ {{{t_str}}},\n")
-                    out.append(f"      MAP({map_name}) }},\n")
-                wrote_replacement = True
-            out.append(line)  # the closing };
-            in_table = False
-            continue
-        # Skip original table content — we're replacing it
+            end = n
+            break
+        chunk.append(line)
+        buf += " " + stripped
+        if "}," in buf and "MAP(" in buf:
+            text = "".join(chunk)
+            parsed = _parse_rematch_entry(buf)
+            if parsed is not None and k < len(entries):
+                want = _trim_rematch_trainers(entries[k]["trainers"])
+                if want != _trim_rematch_trainers(parsed["trainers"]):
+                    m = re.search(r'\{\s*\{([^}]+)\}\s*,\s*MAP\(', text)
+                    text = text[:m.start(1)] + ", ".join(want) + text[m.end(1):]
+                k += 1
+            out.append(text)
+            chunk, buf = [], ""
+    if end is None:
+        raise ValueError("vs_seeker.c's sRematches[] table has no closing '};'.")
+    out.extend(chunk)          # trailing comments / #endif after the last entry
+    for entry in entries[k:]:
+        t_str = ", ".join(_trim_rematch_trainers(entry["trainers"]))
+        out.append(f"   {{ {{{t_str}}}, MAP({entry['map']}) }},\n")
+    out.extend(raw_lines[end:])
     return out
 
 
@@ -1004,20 +1142,26 @@ class _RematchSettingsDialog(QDialog):
         new_flags = self._collect_flags()
         new_max = len(new_flags)
 
-        # Step 1: Rewrite the tier gate function and MAX_REMATCH_PARTIES
-        updated_lines = _rewrite_vs_seeker_tier_gates(
-            self._raw_lines, new_flags, new_max)
+        try:
+            # Step 1: Update the tier gate function and MAX_REMATCH_PARTIES
+            updated_lines = _rewrite_vs_seeker_tier_gates(
+                self._raw_lines, new_flags, new_max)
 
-        # Step 2: Pad/trim all sRematches[] entries to new tier count
-        padded_entries = _pad_rematch_entries(self._rematch_entries, new_max)
+            # Step 2: Pad/trim all sRematches[] entries to new tier count
+            padded_entries = _pad_rematch_entries(self._rematch_entries, new_max)
 
-        # Step 3: Rewrite the sRematches[] table
-        final_lines = _write_rematch_table(updated_lines, padded_entries)
+            # Step 3: Update the sRematches[] table in place
+            final_lines = _write_rematch_table(updated_lines, padded_entries)
+        except ValueError as exc:
+            QMessageBox.warning(self, "Cannot Save Rematch Settings",
+                                f"{exc}\n\nvs_seeker.c was not changed.")
+            return
 
         # Step 4: Write to disk
         path = os.path.join(self._project_root, "src", "vs_seeker.c")
         try:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
+            with open(path, "w", encoding="utf-8",
+                      newline=_file_newline(path)) as f:
                 f.writelines(final_lines)
             log.info("Rematch settings saved: %d tiers → %s", new_max, path)
             QMessageBox.information(
@@ -1132,6 +1276,19 @@ class _PartySlotWidget(QWidget):
         # loss across ~30% of custom-move trainers in the test project.
         self._loaded_moves: list[str] = []
         self._user_touched_moves: list[bool] = [False, False, False, False]
+        # The member exactly as parsed from disk (every field, including
+        # ones this widget has no control for, e.g. a project's custom
+        # `.nature`), and what the widgets showed straight after load().
+        # collect() starts from the loaded member and only overwrites the
+        # fields whose widget value moved away from that baseline, so an
+        # untouched slot round-trips byte-for-byte.
+        self._loaded_member: dict = {}
+        self._baseline: Optional[dict] = None
+        # The party type this slot is showing. Held explicitly instead of
+        # asking the rows' isVisible(): isVisible() is False whenever the
+        # page itself is hidden (page switch, save from another page), which
+        # used to drop every held item to ITEM_NONE.
+        self._ptype = "NO_ITEM_DEFAULT_MOVES"
         self._build()
         # Prevent scroll-wheel from changing combos/spins unless clicked
         try:
@@ -1243,8 +1400,15 @@ class _PartySlotWidget(QWidget):
 
     # ── public API ────────────────────────────────────────────────────────────
     def set_party_type(self, party_type: str):
-        self._item_row_w.setVisible(party_type  in ("ITEM_DEFAULT_MOVES",   "ITEM_CUSTOM_MOVES"))
-        self._moves_row_w.setVisible(party_type in ("NO_ITEM_CUSTOM_MOVES", "ITEM_CUSTOM_MOVES"))
+        self._ptype = party_type
+        self._item_row_w.setVisible(self._has_item())
+        self._moves_row_w.setVisible(self._has_moves())
+
+    def _has_item(self) -> bool:
+        return self._ptype in ("ITEM_DEFAULT_MOVES", "ITEM_CUSTOM_MOVES")
+
+    def _has_moves(self) -> bool:
+        return self._ptype in ("NO_ITEM_CUSTOM_MOVES", "ITEM_CUSTOM_MOVES")
 
     def _on_move_combo_changed(self, slot_idx: int) -> None:
         """Mark slot ``slot_idx`` (0-3) as user-edited and propagate dirty.
@@ -1291,8 +1455,24 @@ class _PartySlotWidget(QWidget):
             cb.set_const(self._loaded_moves[i])
         # Populate sprite now that species is set (signals were blocked above)
         self._on_species_changed()
+        self._loaded_member = copy.deepcopy(member)
+        self._baseline = self._collect_widgets()
 
     def collect(self) -> dict:
+        """The member to save: the loaded member with only the fields the
+        user changed replaced. Fields the widgets cannot show (custom struct
+        fields, a level written as a macro, a held item while the party type
+        hides the item row) are carried through untouched."""
+        current = self._collect_widgets()
+        if self._baseline is None:
+            return current          # a brand-new slot: nothing to preserve
+        result = copy.deepcopy(self._loaded_member)
+        for key, val in current.items():
+            if val != self._baseline.get(key):
+                result[key] = val
+        return result
+
+    def _collect_widgets(self) -> dict:
         # currentData() is authoritative — the _SearchableConstCombo snap-back
         # logic + set_const on load guarantee currentData() returns a real
         # constant, never None. No text fallback means no nonsense strings
@@ -1303,7 +1483,7 @@ class _PartySlotWidget(QWidget):
             "lvl":     str(self._lvl_spin.value()),
             "iv":      str(self._iv_spin.value()),
         }
-        if self._item_row_w.isVisible():
+        if self._has_item():
             result["heldItem"] = self._item_cb.currentData() or "ITEM_NONE"
         # For each move slot, trust the combo's currentData() ONLY when
         # the user has actually touched it.  Otherwise fall back to the
@@ -1311,7 +1491,7 @@ class _PartySlotWidget(QWidget):
         # disk and prevents transient UI state (an invisible moves row
         # mid-rebuild, a freshly-toggled party type, a panel re-creation)
         # from being persisted as a wholesale move wipe.
-        if self._moves_row_w.isVisible():
+        if self._has_moves():
             moves: list[str] = []
             for i, cb in enumerate(self._move_cbs):
                 if self._user_touched_moves[i]:
@@ -1322,16 +1502,6 @@ class _PartySlotWidget(QWidget):
                         else "MOVE_NONE"
                     )
             result["moves"] = moves
-        elif self._loaded_moves and any(
-            m and m != "MOVE_NONE" for m in self._loaded_moves
-        ):
-            # The moves row is HIDDEN but the slot was loaded with real
-            # moves — this is the wipe path the original bug took.  Keep
-            # the loaded data in the result so save_path code that needs
-            # to write CUSTOM_MOVES C still has the moves to emit.  When
-            # the party type genuinely IS default-moves the loaded list
-            # is empty / all-MOVE_NONE and this branch is a no-op.
-            result["moves"] = list(self._loaded_moves)
         return result
 
     def _on_species_changed(self):
@@ -1396,7 +1566,16 @@ class _TrainerDetailPanel(QWidget):
         self._species_icon_fn    = species_icon_fn   # Callable[[str], QIcon] | None
         self._project_root       = project_root
         self._current_const: Optional[str] = None
-        self._has_female_flag: bool = False
+        # The trainer as loaded (raw values from trainers.h), the party
+        # type it was loaded with, and what the identity/AI/bag widgets
+        # showed straight after load(). collect() hands back the raw loaded
+        # value for every field whose widget the user did not change.
+        self._loaded_trainer: dict = {}
+        self._loaded_ptype: str = ""
+        self._baseline_trainer: Optional[dict] = None
+        # Everything after the music constant in encounterMusic_gender
+        # (e.g. F_TRAINER_FEMALE), kept verbatim.
+        self._music_extra_parts: list[str] = []
         self._party_slots: list[_PartySlotWidget] = []
         self._dialogue_labels: dict = {}   # {map_name: {type: (label, text)}}
         # Pending dialogue for newly-added trainers that aren't on a map yet.
@@ -2316,11 +2495,10 @@ class _TrainerDetailPanel(QWidget):
         if not tier_const or tier_const == _SKIP or tier_const == "":
             return
 
-        # Tier 0 writes to the base trainer's sParty symbol; tier >0 writes
-        # to the variant's (e.g. sParty_BirdKeeperBennyR3). Both paths just
-        # use the tier const itself — _trainer_const_to_party_symbol converts
-        # TRAINER_X → X's camel form.
-        tier_sym = f"sParty_{_trainer_const_to_party_symbol(tier_const)}"
+        # Tier 0 writes to the base trainer's party symbol; tier >0 writes
+        # to the variant's (e.g. sParty_BirdKeeperBennyR3) — each read from
+        # that trainer's own `party` field.
+        tier_sym = self._party_symbol_for(tier_const)
         ptype = self._party_type_cb.currentData() or "NO_ITEM_DEFAULT_MOVES"
         members = [slot.collect() for slot in self._party_slots]
         party_update = {"type": ptype, "members": members}
@@ -2607,20 +2785,28 @@ class _TrainerDetailPanel(QWidget):
         self._on_pic_changed()
 
         music_raw = trainer.get("encounterMusic_gender", "")
-        # Preserve the F_TRAINER_FEMALE flag separately so collect() can restore it
+        # Keep F_TRAINER_FEMALE (and anything else after the music constant)
+        # separately so collect() can put it back verbatim.
         parts = [p.strip() for p in music_raw.split("|")]
         music_clean = parts[0]
-        self._has_female_flag = any(p == "F_TRAINER_FEMALE" for p in parts[1:])
-        idx = self._music_cb.findData(music_clean)
+        self._music_extra_parts = [p for p in parts[1:] if p]
         self._music_cb.blockSignals(True)
-        if idx >= 0:
-            self._music_cb.setCurrentIndex(idx)
-        else:
-            self._music_cb.setCurrentText(music_clean)  # preserve unknown as text
+        # Drop the project-specific entry a previous trainer may have added,
+        # then add this trainer's own constant if the list does not have it,
+        # so the box always shows (and returns) the stored value.
+        while self._music_cb.count() > len(_ENCOUNTER_MUSIC):
+            self._music_cb.removeItem(self._music_cb.count() - 1)
+        idx = self._music_cb.findData(music_clean)
+        if idx < 0 and music_clean:
+            self._music_cb.addItem(music_clean, music_clean)
+            idx = self._music_cb.count() - 1
+        self._music_cb.setCurrentIndex(max(idx, 0))
         self._music_cb.blockSignals(False)
 
         self._double_cb.blockSignals(True)
-        self._double_cb.setChecked(trainer.get("doubleBattle", "FALSE").upper() == "TRUE")
+        self._double_cb.setChecked(
+            trainer.get("doubleBattle", "FALSE").strip().upper()
+            not in ("FALSE", "0", ""))
         self._double_cb.blockSignals(False)
 
         # AI tab
@@ -2653,6 +2839,10 @@ class _TrainerDetailPanel(QWidget):
             for member in party.get("members", []):
                 self._add_slot_with_data(ptype, member)
         self._update_party_count()
+
+        self._loaded_trainer = dict(trainer)
+        self._loaded_ptype = ptype
+        self._baseline_trainer = self._collect_trainer_widgets()
 
         # Dialogue tab — search text.inc files for this trainer's battle text
         self._populate_dialogue_tab(const)
@@ -2693,28 +2883,18 @@ class _TrainerDetailPanel(QWidget):
           pointer is not clobbered with the tier's symbol).
         * When viewing the base trainer, the third return value is None.
         """
+        current = self._collect_trainer_widgets()
+        loaded = self._loaded_trainer
+        base = self._baseline_trainer or {}
         trainer: dict = {}
-        trainer["trainerName"] = f'_("{self._name_edit.text()}")'
-        # currentData() is authoritative — _SearchableConstCombo snap-back +
-        # set_const on load guarantee it returns a real constant, never None
-        # and never free-typed text.
-        trainer["trainerClass"] = self._class_cb.currentData() or ""
-        trainer["trainerPic"]   = self._pic_cb.currentData() or ""
-        music_val = self._music_cb.currentData() or self._music_cb.currentText()
-        if getattr(self, "_has_female_flag", False):
-            music_val = music_val + " | F_TRAINER_FEMALE"
-        trainer["encounterMusic_gender"] = music_val
-        trainer["doubleBattle"] = "TRUE" if self._double_cb.isChecked() else "FALSE"
-
-        active_ai = [c for c, cb in self._ai_checks.items() if cb.isChecked()]
-        trainer["aiFlags"] = " | ".join(active_ai) if active_ai else "0"
-
-        bag: list[str] = []
-        for cb in self._bag_cbs:
-            v = cb.currentData() or ""
-            if v and v not in ("ITEM_NONE", "0", ""):
-                bag.append(v)
-        trainer["items"] = "{" + ", ".join(bag) + "}" if bag else "{}"
+        for key, val in current.items():
+            # A field the user did not touch goes back exactly as it was
+            # loaded (a custom constant, `1` for TRUE, an aiFlags mask the
+            # checkboxes cannot express, unusual spacing ...).
+            if key in loaded and key in base and val == base[key]:
+                trainer[key] = loaded[key]
+            else:
+                trainer[key] = val
 
         ptype = self._party_type_cb.currentData() or "NO_ITEM_DEFAULT_MOVES"
 
@@ -2736,21 +2916,61 @@ class _TrainerDetailPanel(QWidget):
                 # except the ones that belong to the base trainer, which is
                 # nothing meaningful while a tier is being viewed — return
                 # just an empty trainer update + the tier's party dict.
-                tier_sym_override = (
-                    f"sParty_{_trainer_const_to_party_symbol(tier_const)}"
-                )
+                tier_sym_override = self._party_symbol_for(tier_const)
                 # The tier view only re-renders the party slots, not identity/
                 # AI/bag — so we must NOT write those back to the base. Replace
                 # the trainer dict with just the already-loaded base values (a
                 # no-op update) plus leave "party" alone.
                 trainer = {}
+        elif ptype == self._loaded_ptype and "party" in loaded:
+            trainer["party"] = loaded["party"]
         else:
-            party_symbol = f"sParty_{_trainer_const_to_party_symbol(self._current_const or '')}"
+            # Party type changed: keep the party array's own symbol from
+            # disk — it does not always follow the constant's spelling
+            # (TRAINER_RS_AROMA_LADY uses sParty_RsAromaLady).
+            party_symbol = (
+                _extract_party_symbol(loaded.get("party", ""))
+                or f"sParty_{_trainer_const_to_party_symbol(self._current_const or '')}"
+            )
             trainer["party"] = f"{ptype}({party_symbol})"
 
         members = [slot.collect() for slot in self._party_slots]
         party   = {"type": ptype, "members": members}
         return trainer, party, tier_sym_override
+
+    def _collect_trainer_widgets(self) -> dict:
+        """What the identity / AI / bag widgets currently say, in the
+        trainers.h value syntax."""
+        loaded = self._loaded_trainer
+        trainer: dict = {}
+        trainer["trainerName"] = f'_("{self._name_edit.text()}")'
+        # currentData() is authoritative — _SearchableConstCombo snap-back +
+        # set_const on load guarantee it returns a real constant, never None
+        # and never free-typed text.
+        trainer["trainerClass"] = self._class_cb.currentData() or ""
+        trainer["trainerPic"]   = self._pic_cb.currentData() or ""
+        trainer["encounterMusic_gender"] = " | ".join(
+            [self._music_cb.currentData() or ""] + self._music_extra_parts)
+        trainer["doubleBattle"] = "TRUE" if self._double_cb.isChecked() else "FALSE"
+        trainer["aiFlags"] = _merge_ai_flags(
+            loaded.get("aiFlags", ""),
+            {c: cb.isChecked() for c, cb in self._ai_checks.items()})
+
+        bag: list[str] = []
+        for cb in self._bag_cbs:
+            v = cb.currentData() or ""
+            if v and v not in ("ITEM_NONE", "0", ""):
+                bag.append(v)
+        trainer["items"] = "{" + ", ".join(bag) + "}" if bag else "{}"
+        return trainer
+
+    def _party_symbol_for(self, trainer_const: str) -> str:
+        """The party array symbol a trainer's `party` field names on disk,
+        falling back to the constant-derived spelling for a trainer that has
+        none yet."""
+        trainer = getattr(self, "_all_trainers_data", {}).get(trainer_const, {})
+        return (_extract_party_symbol(trainer.get("party", ""))
+                or f"sParty_{_trainer_const_to_party_symbol(trainer_const)}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -3416,9 +3636,14 @@ class TrainersTabWidget(QWidget):
             self._trainers[self._current_const] = existing
             party_sym = _extract_party_symbol(existing.get("party", ""))
 
-        # Track party dirtiness
+        # Track party dirtiness. An unchanged party compares equal (every
+        # untouched slot hands back its loaded member), so it is never
+        # regenerated. A party whose array was not found on disk and that
+        # still has no members is left alone rather than appended empty.
         if party_sym:
             old = self._parties.get(party_sym)
+            if old is None and not party_update["members"]:
+                return
             if old != party_update:
                 self._parties[party_sym] = party_update
                 self._pending_party_writes[party_sym] = _generate_party_c(
@@ -3807,11 +4032,12 @@ class TrainersTabWidget(QWidget):
         self._rematch_entries.append(new_entry)
 
         # Write updated table to vs_seeker.c
-        final_lines = _write_rematch_table(self._rematch_raw_lines,
-                                            self._rematch_entries)
         path = os.path.join(self._project_root, "src", "vs_seeker.c")
         try:
-            with open(path, "w", encoding="utf-8", newline="\n") as f:
+            final_lines = _write_rematch_table(self._rematch_raw_lines,
+                                                self._rematch_entries)
+            with open(path, "w", encoding="utf-8",
+                      newline=_file_newline(path)) as f:
                 f.writelines(final_lines)
         except Exception as e:
             QMessageBox.warning(self, "Write Error",

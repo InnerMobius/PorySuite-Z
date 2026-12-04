@@ -68,13 +68,36 @@ def read_jasc_pal(path: str, max_colors: int = 0) -> List[Color]:
     return colors
 
 
-def write_jasc_pal(path: str, colors: List[Color]) -> bool:
-    """Write a JASC-PAL file. Returns True on success."""
+def write_jasc_pal(path: str, colors: List[Color], *, merge: bool = True) -> bool:
+    """Write a JASC-PAL file. Returns True on success.
+
+    With ``merge`` (the default, for saving a palette back) an existing file
+    is MERGED, not replaced (core.overworld_palette_io.
+    merge_jasc_text): it keeps its colour count (a 5-colour palette stays 5,
+    an 80-colour one keeps the 64 colours past the editor's 16), its line
+    endings, and the exact text of every colour the edit did not change
+    (vanilla's 255 is not rounded to 248). Nothing is written when nothing
+    changed. A missing or unreadable file is written fresh, and so is any
+    file when ``merge`` is False (an export the user chose to overwrite).
+    """
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
     except Exception:
         pass
     try:
+        from core.file_io import write_text_if_changed
+        from core.overworld_palette_io import merge_jasc_text
+        old_text = None
+        if merge and os.path.isfile(path):
+            try:
+                with open(path, "r", encoding="utf-8", newline="") as f:
+                    old_text = f.read()
+            except (OSError, UnicodeDecodeError):
+                old_text = None
+        merged = merge_jasc_text(old_text, list(colors))
+        if merged is not None:
+            write_text_if_changed(path, merged, newline="")
+            return True
         # Write GBA-clamped colors — 16 or 256 depending on input
         padded = list(colors)
         # If >16 colors, write as 256-entry palette; otherwise 16
@@ -85,12 +108,7 @@ def write_jasc_pal(path: str, colors: List[Color]) -> bool:
         lines = ["JASC-PAL", "0100", str(target_count)]
         for (r, g, b) in padded:
             lines.append(f"{r} {g} {b}")
-        # pokefirered .pal files end with CRLF on Windows typically.  Use
-        # Unix newlines + trailing newline — matches the existing files.
-        # Byte-equality guard prevents phantom git diffs when the same
-        # palette gets re-flushed (e.g. graphics tab erroneously dirty
-        # without a real edit).
-        from core.file_io import write_text_if_changed
+        # A new file: Unix newlines + trailing newline.
         write_text_if_changed(path, "\n".join(lines) + "\n")
         return True
     except Exception:

@@ -41,19 +41,34 @@ from core.file_io import write_text_if_changed
 _NEW_MENU_HELPERS_REL = os.path.join("src", "new_menu_helpers.c")
 _DYNAMIC_TEXT_REL = os.path.join("src", "dynamic_placeholder_text_util.c")
 
-# The vanilla function body we patch. Matched loosely so common
-# whitespace / formatting variations don't break the recognition; the
-# replacement preserves the function signature exactly.
-_VANILLA_DIFFSTYLE_RE = re.compile(
-    r"void\s+AddTextPrinterDiffStyle\s*\(\s*bool8\s+allowSkippingDelayWithButtonPress\s*\)\s*"
-    r"\{[^}]*?ContextNpcGetTextColor\(\)[^}]*?NPC_TEXT_COLOR_MALE[^}]*?\}",
-    re.DOTALL,
+# The stock function, exactly as upstream pokefirered ships it. Disabling
+# only replaces a function whose text matches this (spacing aside); any
+# other shape is the project's own code and is left alone.
+_VANILLA_DIFFSTYLE = (
+    "void AddTextPrinterDiffStyle(bool8 allowSkippingDelayWithButtonPress)\n"
+    "{\n"
+    "    u8 color;\n"
+    "    void *nptr = NULL;\n\n"
+    "    gTextFlags.canABSpeedUpPrint = allowSkippingDelayWithButtonPress;    \n"
+    "    color = ContextNpcGetTextColor();\n"
+    "    if (color == NPC_TEXT_COLOR_MALE)\n"
+    "        AddTextPrinterParameterized2(0, FONT_MALE, gStringVar4, "
+    "GetTextSpeedSetting(), nptr, TEXT_COLOR_BLUE, "
+    "TEXT_COLOR_WHITE, TEXT_COLOR_LIGHT_GRAY);\n"
+    "    else if (color == NPC_TEXT_COLOR_FEMALE)\n"
+    "        AddTextPrinterParameterized2(0, FONT_FEMALE, gStringVar4, "
+    "GetTextSpeedSetting(), nptr, TEXT_COLOR_RED, "
+    "TEXT_COLOR_WHITE, TEXT_COLOR_LIGHT_GRAY);\n"
+    "    else // NPC_TEXT_COLOR_MON / NPC_TEXT_COLOR_NEUTRAL\n"
+    "        AddTextPrinterParameterized2(0, FONT_NORMAL, gStringVar4, "
+    "GetTextSpeedSetting(), nptr, TEXT_COLOR_DARK_GRAY, "
+    "TEXT_COLOR_WHITE, TEXT_COLOR_LIGHT_GRAY);\n"
+    "}"
 )
 
 # The patched (gender-disabled) function body. PorySuite emits this
-# verbatim when the toggle is off; the regex below recognises it on
-# subsequent passes so we can detect the patched state without
-# guessing.
+# verbatim when the toggle is off, and restores the stock function only
+# while it still reads exactly like this.
 _PATCHED_DIFFSTYLE = (
     "void AddTextPrinterDiffStyle(bool8 allowSkippingDelayWithButtonPress)\n"
     "{\n"
@@ -71,10 +86,67 @@ _PATCHED_DIFFSTYLE = (
 _PATCHED_DIFFSTYLE_MARKER = (
     "PorySuite-Z: gender-tinted NPC dialogue disabled")
 
+_DIFFSTYLE_HEAD_RE = re.compile(
+    r"\bvoid\s+AddTextPrinterDiffStyle\s*\(\s*bool8\s+"
+    r"allowSkippingDelayWithButtonPress\s*\)\s*\{")
+
+
+def c_block_end(text: str, open_pos: int) -> int | None:
+    """Index just past the ``}`` that closes the ``{`` at *open_pos*.
+
+    Braces inside ``//`` and ``/* */`` comments, string literals and
+    character literals are ignored, so a ``{COLOR}`` in a comment does not
+    end the block. Returns None when the block never closes."""
+    depth = 0
+    i, n = open_pos, len(text)
+    while i < n:
+        c = text[i]
+        if text.startswith("//", i):
+            nl = text.find("\n", i)
+            i = n if nl < 0 else nl
+            continue
+        if text.startswith("/*", i):
+            close = text.find("*/", i + 2)
+            if close < 0:
+                return None
+            i = close + 2
+            continue
+        if c in "\"'":
+            j = i + 1
+            while j < n and text[j] != c and text[j] != "\n":
+                j += 2 if text[j] == "\\" else 1
+            i = j + 1
+            continue
+        if c == "{":
+            depth += 1
+        elif c == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return None
+
+
+def _diffstyle_span(text: str):
+    """(start, end) of the whole AddTextPrinterDiffStyle definition, or
+    None when it cannot be located with balanced braces."""
+    m = _DIFFSTYLE_HEAD_RE.search(text)
+    if not m:
+        return None
+    end = c_block_end(text, m.end() - 1)
+    if end is None:
+        return None
+    return m.start(), end
+
+
+def _same_code(a: str, b: str) -> bool:
+    """True when *a* and *b* differ only in whitespace."""
+    return a.split() == b.split()
+
 
 def _read_text(path: str) -> str:
     try:
-        with open(path, encoding="utf-8") as fh:
+        with open(path, encoding="utf-8", newline="") as fh:
             return fh.read()
     except OSError:
         return ""
@@ -126,24 +198,26 @@ def write_gender_dialogue_enabled(
             f"src/new_menu_helpers.c not found at {path}. The toggle "
             "cannot be applied without the engine source.")
 
+    nl = "\r\n" if "\r\n" in text else "\n"
+    text = text.replace("\r\n", "\n")
     has_patched = _PATCHED_DIFFSTYLE_MARKER in text
-    has_vanilla = bool(_VANILLA_DIFFSTYLE_RE.search(text))
+    span = _diffstyle_span(text)
 
     if enabled:
         if not has_patched:
             return True, "Gender-tinted dialogue already enabled (vanilla)."
-        # Restore: the patched form is unique enough that we can
-        # locate it and replace with the canonical vanilla body.
-        new_text = _restore_vanilla_diffstyle(text)
-        if new_text is None:
+        # Restore only while the function is still exactly what PorySuite
+        # wrote; anything the project changed inside it is kept.
+        if (span is None
+                or not _same_code(text[span[0]:span[1]], _PATCHED_DIFFSTYLE)):
             return False, (
-                "Couldn't restore vanilla AddTextPrinterDiffStyle — the "
-                "patched form was found but the surrounding source has "
-                "been customised in a way that prevents safe restoration. "
-                "Restore from `git restore src/new_menu_helpers.c` or "
-                "edit the function body manually.")
+                "Couldn't restore the stock AddTextPrinterDiffStyle in "
+                "src/new_menu_helpers.c: the function has been changed "
+                "since PorySuite-Z switched the tint off, so it was left "
+                "exactly as it is. Edit it by hand to turn the tint back on.")
+        new_text = text[:span[0]] + _VANILLA_DIFFSTYLE + text[span[1]:]
         try:
-            write_text_if_changed(path, new_text)
+            write_text_if_changed(path, new_text, newline=nl)
         except Exception as exc:
             return False, f"Failed to write engine source: {exc}"
         return True, "Restored vanilla AddTextPrinterDiffStyle."
@@ -151,66 +225,20 @@ def write_gender_dialogue_enabled(
     # Disabling.
     if has_patched:
         return True, "Gender-tinted dialogue already disabled."
-    if not has_vanilla:
+    if span is None or not _same_code(text[span[0]:span[1]],
+                                      _VANILLA_DIFFSTYLE):
         return False, (
-            "Couldn't find the vanilla AddTextPrinterDiffStyle in "
-            "src/new_menu_helpers.c. The function body has been "
-            "customised. Restore the vanilla form (or apply the patch "
-            "manually) before toggling from PorySuite-Z.")
-    new_text = _VANILLA_DIFFSTYLE_RE.sub(_PATCHED_DIFFSTYLE, text)
+            "AddTextPrinterDiffStyle in src/new_menu_helpers.c is not the "
+            "stock version, so PorySuite-Z left it unchanged rather than "
+            "replace the project's own code. Restore the stock form (or "
+            "change the dialogue colour by hand) to toggle it from here.")
+    new_text = text[:span[0]] + _PATCHED_DIFFSTYLE + text[span[1]:]
     try:
-        write_text_if_changed(path, new_text)
+        write_text_if_changed(path, new_text, newline=nl)
     except Exception as exc:
         return False, f"Failed to write engine source: {exc}"
     return True, (
         "Disabled gender-tinted NPC dialogue. Build the ROM to apply.")
-
-
-def _restore_vanilla_diffstyle(text: str) -> str | None:
-    """Replace the patched form of ``AddTextPrinterDiffStyle`` with the
-    canonical vanilla form. Returns ``None`` if the patched function
-    can't be cleanly located.
-
-    The replacement is the EXACT vanilla body shipped by upstream
-    pokefirered; the user's project may have had additional
-    modifications inside that function which we'd lose by restoring
-    the canonical form. We only proceed when the patched marker is
-    found and the function body matches the PorySuite-emitted shape.
-    """
-    # Find the patched function block — from the signature to its
-    # closing brace.
-    pat = re.compile(
-        r"void\s+AddTextPrinterDiffStyle\s*\(\s*bool8\s+"
-        r"allowSkippingDelayWithButtonPress\s*\)\s*\{[^}]*?\}",
-        re.DOTALL,
-    )
-    m = pat.search(text)
-    if not m:
-        return None
-    if _PATCHED_DIFFSTYLE_MARKER not in m.group(0):
-        return None
-    vanilla_body = (
-        "void AddTextPrinterDiffStyle(bool8 allowSkippingDelayWithButtonPress)\n"
-        "{\n"
-        "    u8 color;\n"
-        "    void *nptr = NULL;\n\n"
-        "    gTextFlags.canABSpeedUpPrint = allowSkippingDelayWithButtonPress;    \n"
-        "    color = ContextNpcGetTextColor();\n"
-        "    if (color == NPC_TEXT_COLOR_MALE)\n"
-        "        AddTextPrinterParameterized2(0, FONT_MALE, gStringVar4, "
-        "GetTextSpeedSetting(), nptr, TEXT_COLOR_BLUE, "
-        "TEXT_COLOR_WHITE, TEXT_COLOR_LIGHT_GRAY);\n"
-        "    else if (color == NPC_TEXT_COLOR_FEMALE)\n"
-        "        AddTextPrinterParameterized2(0, FONT_FEMALE, gStringVar4, "
-        "GetTextSpeedSetting(), nptr, TEXT_COLOR_RED, "
-        "TEXT_COLOR_WHITE, TEXT_COLOR_LIGHT_GRAY);\n"
-        "    else // NPC_TEXT_COLOR_MON / NPC_TEXT_COLOR_NEUTRAL\n"
-        "        AddTextPrinterParameterized2(0, FONT_NORMAL, gStringVar4, "
-        "GetTextSpeedSetting(), nptr, TEXT_COLOR_DARK_GRAY, "
-        "TEXT_COLOR_WHITE, TEXT_COLOR_LIGHT_GRAY);\n"
-        "}"
-    )
-    return text[:m.start()] + vanilla_body + text[m.end():]
 
 
 # ── NPC text-color table parser ───────────────────────────────────────────

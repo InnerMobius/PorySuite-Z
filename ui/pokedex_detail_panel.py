@@ -386,6 +386,9 @@ class PokedexDetailPanel(QWidget):
         # player front pic — the real sprite footprints that drive auto sizing.
         self._mon_occ_px: int    = _MON_OCC_PX_FALLBACK
         self._player_occ_px: int = _PLAYER_OCC_PX_FALLBACK
+        # The values `collect` would have written straight after the entry
+        # loaded; None when no entry is shown. See `collect`.
+        self._shown: dict | None = None
         self.setStyleSheet(_FIELD_SS)
         self._build()
         # Subscribe to palette edits — the bus emits (category, key).
@@ -848,6 +851,8 @@ class PokedexDetailPanel(QWidget):
             # the value changed, so call it explicitly.)
             self._recompute_from_scale()
 
+            self._shown = self._field_values()
+
         finally:
             self._loading = False
 
@@ -891,29 +896,55 @@ class PokedexDetailPanel(QWidget):
 
         self._enc_list.setText("<br>".join(lines))
 
+    # Written together: all four follow from the Pokemon-Scale driver.
+    _DERIVED_SIZE_KEYS = ("height", "pokemonScale", "trainerScale", "trainerOffset")
+
+    def _field_values(self) -> dict:
+        """What the fields hold, as the values `collect` writes."""
+        drawn, tscale, toff, _height_dm = self._derive(self.f_pokemon_scale.value())
+        return {
+            "descriptionText": self.f_description.toPlainText(),
+            "categoryName":    self.f_category.text(),
+            "height":          _ftin_to_dm(self.f_height_ft.value(), self.f_height_in.value()),
+            "weight":          _lbs_to_hg(self.f_weight_lbs.value()),
+            "pokemonScale":    drawn,
+            "pokemonOffset":   self.f_pokemon_offset.value(),
+            "trainerScale":    tscale,
+            "trainerOffset":   toff,
+        }
+
     def collect(self, base: dict) -> dict:
-        """Return updated copy of *base* with current field values.
+        """Return updated copy of *base* with the fields the user CHANGED.
 
         The stored monster scale is the DRAWN (capped) scale — never the raw driver —
         so it can never draw the art past the 64px box (clip) in-game. The player
-        scale/offset and the height are the derived read-only values. Saving persists
-        the derived height, which becomes the new stored (correct) value.
+        scale/offset and the height are the derived read-only values: when the
+        user changes the scale, all four are written together and the derived
+        height becomes the new stored value.
+
+        A field still showing what it was loaded with keeps the stored value.
+        Merely viewing an entry used to re-derive and save height and both
+        scales for every entry looked at (290 of 386 vanilla entries changed
+        with no edit), and cut a category longer than the box.
         """
         d = dict(base)
-        drawn, tscale, toff, _height_dm = self._derive(self.f_pokemon_scale.value())
-        d["descriptionText"] = self.f_description.toPlainText()
-        d["categoryName"]    = self.f_category.text()
-        d["height"]          = _ftin_to_dm(self.f_height_ft.value(), self.f_height_in.value())
-        d["weight"]          = _lbs_to_hg(self.f_weight_lbs.value())
-        d["pokemonScale"]    = drawn
-        d["pokemonOffset"]   = self.f_pokemon_offset.value()
-        d["trainerScale"]    = tscale
-        d["trainerOffset"]   = toff
+        values = self._field_values()
+        shown = self._shown
+        if shown is None:
+            d.update(values)
+            return d
+        size_changed = any(values[k] != shown.get(k) for k in self._DERIVED_SIZE_KEYS)
+        for key, val in values.items():
+            changed = (size_changed if key in self._DERIVED_SIZE_KEYS
+                       else val != shown.get(key))
+            if changed or key not in base:
+                d[key] = val
         return d
 
     def clear(self):
         self._loading = True
         try:
+            self._shown = None
             self._dex_const = None
             self._species_const = None
             self._hdr_name.setText("—")

@@ -1,3 +1,16 @@
+# ==================================================================================================
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE PRIORITY
+# WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+#
+# This module is part of PorySuite-Z's protected music architecture (sections 12, 16, 17 of
+#   docs/MUSIC_ARCHITECTURE.md). Behaviour here that looks redundant or backwards is intentional and
+#   exists for recorded reasons: stock and per-song build rules, git pulls, Make / Make Modern, Song
+#   Build Protection and other MIDI editors (such as PoryDAW) depend on it. A general bug-fix,
+#   audit, data-preservation, compatibility or clean-up request does NOT authorize changing it. Each
+#   protected function below carries its own warning, and tests/test_music_architecture_contract.py
+#   checks both the behaviour and these warnings. If something here looks wrong, report it to the
+#   project owner with evidence and change nothing.
+# ==================================================================================================
 """Apply an editor's edit to a song's EXISTING .mid, changing only what was edited.
 
 Why
@@ -155,6 +168,14 @@ def _note_pairs(track: _Track, channel):
 # The patch
 # ─────────────────────────────────────────────────────────────────────────────
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12, §16, §17 first. Contracts it carries: C55, C80.
+# What: Applies an edit to the existing .mid, changing only edited events; raises
+#   MidiPatchUnavailable rather than guess.
+# Why: A re-export changed track names in 340 songs and dropped time signatures in 99 (2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED - A Piano Roll edit replaced the song's .mid with a fresh export,
+#   losing what only the .mid held - 2026-11-15'
 def patch_midi(original: bytes, pristine, edited, edit, mapped: dict) -> bytes:
     """Return *original* (.mid bytes) with exactly the edit applied.
 
@@ -236,6 +257,13 @@ def patch_midi(original: bytes, pristine, edited, edit, mapped: dict) -> bytes:
     return buf.getvalue()
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C55.
+# What: Reorders MIDI tracks for moved .s tracks.
+# Why: Must never move the first MIDI track or split a track's channels (2026-11-15).
+# Record: BUGS_ARCHIVE: 'FIXED - A Piano Roll edit replaced the song's .mid with a fresh export,
+#   losing what only the .mid held - 2026-11-15'
 def _reorder_chunks(n_chunks: int, want: list) -> list:
     """The order to write the MIDI tracks in so that mid2agb numbers the song's
     tracks as the editor has them.
@@ -288,6 +316,13 @@ def _synthetic_vol(track):
     return False
 
 
+# PROTECTED MUSIC BEHAVIOR — DO NOT REFACTOR, REPLACE, DISABLE OR CHANGE SOURCE
+# PRIORITY WITHOUT EXPLICIT PROJECT-OWNER AUTHORIZATION.
+# Read docs/MUSIC_ARCHITECTURE.md §12 first. Contracts it carries: C55, C80.
+# What: Maps a MIDI velocity to the value mid2agb writes.
+# Why: Recorded DO-NOT: match velocities through agb_velocity.
+# Record: BUGS_ARCHIVE: 'FIXED - A Piano Roll edit replaced the song's .mid with a fresh export,
+#   losing what only the .mid held - 2026-11-15'
 def agb_velocity(v: int) -> int:
     """The velocity mid2agb writes for MIDI velocity *v*: rounded UP to a
     multiple of 4, at most 127 (its note-velocity table; e.g. 93 -> 96)."""

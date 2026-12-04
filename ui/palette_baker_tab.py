@@ -681,13 +681,18 @@ class PaletteBakerTab(QWidget):
         ext = os.path.splitext(path)[1].lower()
         try:
             if ext == ".gbapal":
-                import struct
-                data = bytearray()
-                for (r, g, b) in colors:
-                    v = ((b >> 3) << 10) | ((g >> 3) << 5) | (r >> 3)
-                    data += struct.pack("<H", v & 0x7FFF)
-                with open(path, "wb") as f:
-                    f.write(bytes(data))
+                # Merged into the file: same length, and an unchanged colour
+                # keeps its exact two bytes.
+                from core.overworld_palette_io import merge_gbapal_bytes
+                try:
+                    with open(path, "rb") as f:
+                        old = f.read()
+                except OSError:
+                    old = None
+                data = merge_gbapal_bytes(old, colors)
+                if data != old:
+                    with open(path, "wb") as f:
+                        f.write(data)
             else:
                 from ui.palette_utils import write_jasc_pal
                 write_jasc_pal(path, colors)
@@ -712,7 +717,7 @@ class PaletteBakerTab(QWidget):
             pal_path += ".pal"
         from ui.palette_utils import write_jasc_pal
         try:
-            write_jasc_pal(pal_path, self._editor.edited)
+            write_jasc_pal(pal_path, self._editor.edited, merge=False)
             QMessageBox.information(
                 self, "Palette Baker",
                 f"Wrote {os.path.basename(pal_path)}.")

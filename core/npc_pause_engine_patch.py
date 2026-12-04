@@ -85,6 +85,26 @@ import re
 from typing import List, Tuple
 
 
+# ── File IO ──
+# surrogateescape: a byte that is not UTF-8 survives the round trip instead of
+# being written back as U+FFFD. The patch anchors are written with LF; a file
+# that mostly uses CRLF is matched in LF form and written back with CRLF.
+
+def _read_source(path: str) -> Tuple[str, str]:
+    """``(text, newline)``: the file's text and the line ending it uses."""
+    with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+        raw = f.read()
+    if raw.count("\r\n") * 2 > raw.count("\n"):
+        return raw.replace("\r\n", "\n"), "\r\n"
+    return raw, "\n"
+
+
+def _write_source(path: str, text: str, newline: str) -> None:
+    with open(path, "w", encoding="utf-8", errors="surrogateescape",
+              newline=newline) as f:
+        f.write(text)
+
+
 _MOVEMENT_C_REL = os.path.join("src", "event_object_movement.c")
 _PLAYER_C_REL = os.path.join("src", "field_player_avatar.c")
 
@@ -358,8 +378,7 @@ def is_engine_installed(project_root: str) -> bool:
     if not os.path.isfile(path):
         return False
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return _INSTALL_SENTINEL in f.read()
+        return _INSTALL_SENTINEL in _read_source(path)[0]
     except OSError:
         return False
 
@@ -393,8 +412,7 @@ def _project_has_free_pixel_movement(project_root: str) -> bool:
     if not os.path.isfile(path):
         return False
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read()
+        text = _read_source(path)[0]
     except OSError:
         return False
     # Either signature is enough.  Both is the standard pattern.
@@ -488,8 +506,7 @@ def _patch_npctakestep(project_root: str) -> str:
     path = os.path.join(project_root, _MOVEMENT_C_REL)
     if not os.path.isfile(path):
         raise OSError(f"missing {_MOVEMENT_C_REL}")
-    with open(path, encoding="utf-8", errors="replace") as f:
-        text = f.read()
+    text, nl = _read_source(path)
 
     if _INSTALL_SENTINEL in text:
         # Already installed — but it may be an OLDER version of the block.
@@ -504,8 +521,7 @@ def _patch_npctakestep(project_root: str) -> str:
             _re.DOTALL)
         new_text, n = _fence.subn(lambda _m: _PAUSE_BLOCK, text, count=1)
         if n and new_text != text:
-            with open(path, "w", encoding="utf-8", newline='\n') as f:
-                f.write(new_text)
+            _write_source(path, new_text, nl)
             return f"upgraded NpcTakeStep pause block in {_MOVEMENT_C_REL}"
         return ""  # already current
 
@@ -515,8 +531,7 @@ def _patch_npctakestep(project_root: str) -> str:
         new_text = text.replace(
             _LEGACY_STEP213_BLOCK, _PAUSE_BLOCK, 1,
         )
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(new_text)
+        _write_source(path, new_text, nl)
         return (
             f"{_MOVEMENT_C_REL}: replaced legacy 'Step 2.13' hand-edit "
             f"with PORYSUITE-NPCPAUSE pause-step block "
@@ -531,8 +546,7 @@ def _patch_npctakestep(project_root: str) -> str:
             _patched_npctakestep_head(),
             1,
         )
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(new_text)
+        _write_source(path, new_text, nl)
         return (
             f"{_MOVEMENT_C_REL}: installed PORYSUITE-NPCPAUSE pause-step "
             f"block in NpcTakeStep"
@@ -577,8 +591,7 @@ def _patch_free_step_blocked(project_root: str) -> str:
         # movement.  Vanilla projects don't have FreeStepNpc*Blocked at
         # all -- the escape-pass patch is a silent no-op there.
         return ""
-    with open(path, encoding="utf-8", errors="replace") as f:
-        text = f.read()
+    text, nl = _read_source(path)
 
     # ── v2 probe: already installed?  Two functions -> two markers ──
     v2_count = text.count(_V2_SENTINEL + " begin")
@@ -596,8 +609,7 @@ def _patch_free_step_blocked(project_root: str) -> str:
     v1_count = text.count(_V1_BEFORE_BLOCK)
     if v1_count > 0:
         new_text = text.replace(_V1_BEFORE_BLOCK, _V2_AFTER_BLOCK, v1_count)
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(new_text)
+        _write_source(path, new_text, nl)
         return (
             f"{_PLAYER_C_REL}: upgraded {v1_count} v1 escape-pass block(s) "
             f"to v2 PORYSUITE-NPCPAUSE escape-or-collide (anchor + footprint)"
@@ -607,8 +619,7 @@ def _patch_free_step_blocked(project_root: str) -> str:
     v0_count = text.count(_V0_BEFORE_BLOCK)
     if v0_count > 0:
         new_text = text.replace(_V0_BEFORE_BLOCK, _V2_AFTER_BLOCK, v0_count)
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(new_text)
+        _write_source(path, new_text, nl)
         return (
             f"{_PLAYER_C_REL}: installed {v0_count} PORYSUITE-NPCPAUSE "
             f"escape-or-collide block(s) (anchor + footprint)"

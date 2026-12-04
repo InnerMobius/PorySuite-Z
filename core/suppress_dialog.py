@@ -47,6 +47,7 @@ SUPPRESSIBLE: dict[str, tuple[str, str]] = {
     "rename_complete":          ("Species rename queued notification",           "Rename"),
     # Save flow
     "save_header_confirm":      ("C header write-back confirmation on Save",     "Save"),
+    "eventide_map_saved":       ("EVENTide \"Saved <map>\" message after Save",  "Save"),
 }
 
 

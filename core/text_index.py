@@ -895,8 +895,11 @@ def _save_c_string(entry: TextEntry) -> bool:
     return True
 
 
-def _save_asm_string(entry: TextEntry) -> bool:
-    """Write back a modified .string block to its .inc file."""
+def _save_asm_string(entry: TextEntry, single_line: bool = False) -> bool:
+    """Write back a modified .string block to its .inc file.
+
+    *single_line* writes the whole value as one `.string` line (name labels,
+    which are never split at line breaks)."""
     text = _read(entry.file_path)
     if not text:
         return False        # unreadable file: NOT a successful save
@@ -909,7 +912,7 @@ def _save_asm_string(entry: TextEntry) -> bool:
     value = encode_gba_linebreaks(entry.content)
 
     # Split value at GBA line-break boundaries, keeping delimiter attached
-    segments = re.split(r"(?<=\\[npl])", value)
+    segments = [value] if single_line else re.split(r"(?<=\\[npl])", value)
     segments = [s for s in segments if s]
     if not segments:
         segments = [value or ""]
@@ -960,7 +963,16 @@ def _save_asm_string(entry: TextEntry) -> bool:
             if lead and ".string" in ln:
                 indent = lead
                 break
-        body = "".join(f"{indent}.string \"{seg}\"\n" for seg in segments)
+        # Keep the `@ ...` comments the old `.string` lines carried: each
+        # goes back on the line in the same position, and any left over
+        # (the text now has fewer lines) follows as its own comment line.
+        comments = [cm.group(1) for ln in block[1:]
+                    for cm in [re.search(r'"[ \t]*(@[^\n]*)$', ln)] if cm]
+        lines = [f"{indent}.string \"{seg}\"" for seg in segments]
+        for i, cm in enumerate(comments[:len(lines)]):
+            lines[i] += " " + cm
+        lines += [f"{indent}{cm}" for cm in comments[len(lines):]]
+        body = "".join(ln + "\n" for ln in lines)
         return f"{head}\n{body}"
 
     new_text, n = pattern.subn(_replace, text, count=1)
@@ -971,35 +983,30 @@ def _save_asm_string(entry: TextEntry) -> bool:
 
 
 def _save_name_label(entry: TextEntry) -> bool:
-    """Write back a name pool label (.string "NAME$")."""
-    text = _read(entry.file_path)
-    if not text:
-        return False        # unreadable file: NOT a successful save
-    val = entry.content.rstrip("$") + "$"
-    pattern = re.compile(
-        r"(" + re.escape(entry.label) + r"::\s*\n\s*\.string\s+\")[^\"]*\"",
-        re.MULTILINE,
-    )
-    new_text, n = pattern.subn(lambda m: m.group(1) + val + '"', text, count=1)
-    if n == 0:
-        return False        # nothing matched: the edit was NOT written
-    _write(entry.file_path, new_text)
-    return True
+    """Write back a name pool label as one `.string "NAME$"` line.
+
+    The reader joins every `.string` line under the label, so the writer
+    replaces the whole block — replacing only the first line left the rest
+    of a split name behind it (`"NEW$"` followed by the old tail)."""
+    return _save_asm_string(entry, single_line=True)
 
 
-def _save_json_region_map(entries: list[TextEntry]) -> bool:
-    """Write back all modified location name entries to the JSON file."""
+def _save_json_region_map(entries: list[TextEntry]) -> set:
+    """Write back modified location name entries to the JSON file.
+
+    Returns the labels actually written (an id not found in the file is not
+    written and must stay dirty)."""
     if not entries:
-        return False
+        return set()
     path = entries[0].file_path
     text = _read(path)
     if not text:
-        return False
+        return set()
 
     try:
         data = json.loads(text)
     except (json.JSONDecodeError, ValueError):
-        return False
+        return set()
 
     # Find the list
     arr = data
@@ -1011,9 +1018,9 @@ def _save_json_region_map(entries: list[TextEntry]) -> bool:
 
     updates = {e.label: e.content for e in entries if e.is_dirty}
     if not updates:
-        return False
+        return set()
 
-    wrote = 0
+    written: set = set()
     if isinstance(arr, list):
         for item in arr:
             if not isinstance(item, dict):
@@ -1026,8 +1033,11 @@ def _save_json_region_map(entries: list[TextEntry]) -> bool:
                         break
                 else:
                     item["name"] = updates[cid]
+                written.add(cid)
 
-    _write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    if written:
+        _write(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return written
 
 
 # ── Save dispatcher ───────────────────────────────────────────────────────────
@@ -1061,11 +1071,15 @@ def save_dirty_entries(entries: list[TextEntry]) -> list[str]:
     # Group JSON entries for batch save
     json_entries = [e for e in dirty if e.format == "json_region_map"]
     if json_entries:
-        if _save_json_region_map(json_entries):
-            for e in json_entries:
+        try:
+            written = _save_json_region_map(json_entries)
+        except OSError:
+            written = set()
+        for e in json_entries:
+            if e.label in written:
                 e.mark_clean()
-        else:
-            failed.extend(e.label for e in json_entries)
+            else:
+                failed.append(e.label)
 
     # Save remaining entries individually
     for entry in dirty:
@@ -1144,8 +1158,10 @@ class TextIndex:
     def has_changes(self) -> bool:
         return any(e.is_dirty for e in self.entries)
 
-    def save(self) -> None:
-        save_dirty_entries(self.entries)
+    def save(self) -> list[str]:
+        """Write every dirty entry; returns the labels that could not be
+        written (they stay dirty)."""
+        return save_dirty_entries(self.entries)
 
     def search(self, query: str, *,
                match_case: bool = False,

@@ -43,6 +43,54 @@ _WARN_IMMEDIATE = (
     "NOT control it.\nMake a backup or commit to Git before proceeding."
 )
 
+def _list_lines(items, limit=12):
+    """Up to *limit* "file:line" entries as indented lines, plus a count of
+    the rest."""
+    out = [f"    {x}" for x in items[:limit]]
+    if len(items) > limit:
+        out.append(f"    …and {len(items) - limit} more")
+    return "\n".join(out)
+
+
+def rename_report_text(report: dict, old_folder: str, *, done: bool) -> str:
+    """Plain-English summary of what a map rename changes and leaves alone.
+
+    *report* is MapRenamer.preview_rename()'s dict (or the same lists after
+    the real rename); *done* switches the wording from "will" to "were"."""
+    changed = report.get('changed') or []
+    leftovers = report.get('leftovers') or []
+    dialogue = report.get('dialogue') or []
+    parts = []
+    if changed:
+        parts.append(f"{len(changed)} line(s) that refer to the map "
+                     f"{'were' if done else 'will be'} updated (its MAP_ "
+                     f"constant, folder paths, its own script/text labels).")
+    if leftovers:
+        parts.append(
+            f"These mentions of '{old_folder}' {'were' if done else 'will be'}"
+            f" left unchanged because they are not references to the map "
+            f"(for example a tileset name, a comment or another name that "
+            f"contains it). Check them if any should follow the rename:\n"
+            + _list_lines(leftovers))
+    if dialogue:
+        parts.append(
+            f"{len(dialogue)} dialogue line(s) mention '{old_folder}'. "
+            f"Dialogue is text the player reads, so it is never changed by a "
+            f"rename — edit it yourself if the wording should change:\n"
+            + _list_lines(dialogue))
+    return "\n\n".join(parts)
+
+
+def emptied_groups_text(groups) -> str:
+    """The note shown when deleting / cleaning left a map group empty."""
+    if not groups:
+        return ""
+    return ("\n\nThis left the group(s) " + ", ".join(groups) + " empty. An "
+            "empty group is kept on purpose: removing it would renumber every "
+            "group after it, which changes the number of every map in them. "
+            "If you do want it gone, select it and use Delete Group.")
+
+
 _WARN_STAGED = (
     "\n\nThis change is staged in memory only — nothing is written to "
     "disk until you press Save (or Ctrl+S). Press F5 (refresh) at any "
@@ -411,7 +459,7 @@ class MapsTab(QWidget):
         if not os.path.exists(rms_path):
             return
         try:
-            with open(rms_path) as f:
+            with open(rms_path, encoding="utf-8") as f:
                 rms = json.load(f)
             for entry in rms.get("map_sections", []):
                 mapsec_id = entry.get("id", "")
@@ -528,7 +576,7 @@ class MapsTab(QWidget):
                 section = ""
                 layout_id = ""
                 try:
-                    with open(map_json_path) as f:
+                    with open(map_json_path, encoding="utf-8") as f:
                         data = json.load(f)
                     section = data.get('region_map_section', '')
                     layout_id = data.get('layout', '')
@@ -680,11 +728,20 @@ class MapsTab(QWidget):
         if not new_folder or new_folder == old_folder:
             return
 
+        # Dry run first: the same scan the rename does, writing nothing, so
+        # the confirmation can say what will change and what will be left.
+        try:
+            preview = self._renamer.preview_rename(old_folder, new_folder)
+        except Exception as e:
+            QMessageBox.critical(self, "Rename Map", str(e))
+            return
+        summary = rename_report_text(preview, old_folder, done=False)
         confirm = QMessageBox.warning(
             self, "Rename Map — Confirm",
             f"Rename '{old_folder}' → '{new_folder}'?\n\n"
-            f"This renames the map folder and rewrites all source references "
-            f"across the project.{_WARN_IMMEDIATE}",
+            f"This renames the map folder and updates the references to the "
+            f"map across the project."
+            + (f"\n\n{summary}" if summary else "") + _WARN_IMMEDIATE,
             QMessageBox.StandardButton.Ok | QMessageBox.StandardButton.Cancel)
         if confirm != QMessageBox.StandardButton.Ok:
             return
@@ -702,6 +759,17 @@ class MapsTab(QWidget):
             self._populate_tree()
             self._apply_dirty_styling()
             self.data_changed.emit()
+            left = {
+                'leftovers': list(getattr(
+                    self._renamer, "last_rename_leftovers", []) or []),
+                'dialogue': list(getattr(
+                    self._renamer, "last_rename_dialogue", []) or []),
+            }
+            if left['leftovers'] or left['dialogue']:
+                QMessageBox.information(
+                    self, "Rename Map — Left Unchanged",
+                    f"Renamed '{old_folder}' → '{new_folder}'.\n\n"
+                    + rename_report_text(left, old_folder, done=True))
             stale = getattr(self._renamer, "last_stale_heal_locations", [])
             if stale:
                 QMessageBox.warning(
@@ -722,7 +790,7 @@ class MapsTab(QWidget):
             for m in self._renamer.groups.get(grp, []):
                 mp = os.path.join(self._renamer.maps_dir, m, 'map.json')
                 try:
-                    with open(mp) as f:
+                    with open(mp, encoding="utf-8") as f:
                         md = json.load(f)
                     if md.get('region_map_section', '') == section:
                         out.append(m)
@@ -747,21 +815,14 @@ class MapsTab(QWidget):
     def _write_map_section(self, folder: str, section: str):
         """Write region_map_section into a map's map.json."""
         path = os.path.join(self._renamer.maps_dir, folder, 'map.json')
-        with open(path) as f:
+        # UTF-8 both ways and ensure_ascii=False: the platform default
+        # (cp1252 on Windows) turned accented text in map.json into mojibake
+        # on the way in and escaped it on the way out.
+        with open(path, encoding='utf-8') as f:
             data = json.load(f)
         data['region_map_section'] = section
-        with open(path, 'w', newline='\n') as f:
-            json.dump(data, f, indent=2)
-            f.write('\n')
-
-    def _write_region_map_sections(self, rms: dict):
-        """Persist the region_map_sections.json document."""
-        project_dir = self.project_info.get("dir", "") if self.project_info else ""
-        rms_path = os.path.join(
-            project_dir, "src", "data", "region_map", "region_map_sections.json"
-        )
-        with open(rms_path, 'w', newline='\n') as f:
-            json.dump(rms, f, indent=2)
+        with open(path, 'w', encoding='utf-8', newline='\n') as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
             f.write('\n')
 
     def _load_region_map_sections(self) -> tuple[str, dict]:
@@ -770,7 +831,7 @@ class MapsTab(QWidget):
         rms_path = os.path.join(
             project_dir, "src", "data", "region_map", "region_map_sections.json"
         )
-        with open(rms_path) as f:
+        with open(rms_path, encoding="utf-8") as f:
             return rms_path, json.load(f)
 
     def _on_rename_ingame(self):
@@ -941,7 +1002,7 @@ class MapsTab(QWidget):
     def _read_disk_section(self, folder: str) -> str:
         path = os.path.join(self._renamer.maps_dir, folder, 'map.json')
         try:
-            with open(path) as f:
+            with open(path, encoding="utf-8") as f:
                 return json.load(f).get('region_map_section', '')
         except Exception:
             return ''
@@ -984,8 +1045,11 @@ class MapsTab(QWidget):
                             raise RuntimeError(
                                 f"MAPSEC '{sec_id}' missing from "
                                 f"region_map_sections.json")
-                with open(rms_path, 'w', newline='\n') as f:
-                    json.dump(rms, f, indent=2)
+                # UTF-8 + ensure_ascii=False keeps names such as
+                # "POKéMON MANSION" exactly as the file had them.
+                with open(rms_path, 'w', encoding='utf-8',
+                          newline='\n') as f:
+                    json.dump(rms, f, indent=2, ensure_ascii=False)
                     f.write('\n')
             except Exception as e:
                 QMessageBox.critical(self, "Save Maps",
@@ -1328,14 +1392,20 @@ class MapsTab(QWidget):
             self._mw.log_message(f"Deleted map {folder}")
             self._populate_tree()
             self.data_changed.emit()
+            note = emptied_groups_text(
+                getattr(self._renamer, "last_emptied_groups", []))
+            if note:
+                QMessageBox.information(
+                    self, "Delete Map", f"Deleted map '{folder}'.{note}")
         except Exception as e:
             QMessageBox.critical(self, "Delete Map", str(e))
 
     def _on_clean_orphaned(self):
         reply = QMessageBox.warning(
             self, "Clean Orphaned Data — Confirm",
-            "Remove maps from map_groups.json whose folders are missing or "
-            "corrupt?\nThis will also regenerate headers."
+            "Remove maps from map_groups.json whose folders are missing?\n"
+            "No files are deleted. A map whose map.json cannot be read is "
+            "reported, not removed.\nThis will also regenerate headers."
             f"{_WARN_IMMEDIATE}",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
         if reply != QMessageBox.StandardButton.Yes:
@@ -1347,8 +1417,11 @@ class MapsTab(QWidget):
             self._mw.log_message(f"Cleaned {count} orphaned map(s)")
             self._populate_tree()
             self.data_changed.emit()
-            QMessageBox.information(self, "Clean Orphaned Data",
-                                    f"Removed {count} orphaned map(s).")
+            QMessageBox.information(
+                self, "Clean Orphaned Data",
+                f"Removed {count} orphaned map(s)."
+                + emptied_groups_text(
+                    getattr(self._renamer, "last_emptied_groups", [])))
         except Exception as e:
             QMessageBox.critical(self, "Clean Orphaned Data", str(e))
 

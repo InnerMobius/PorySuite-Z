@@ -322,8 +322,12 @@ def color_shadow_context(raw: str) -> dict:
     pairs: dict = {}
     for m in _COLOR_SHADOW_PAIR_RE.finditer(raw or ""):
         pairs.setdefault(m.group(1), m.group(2))
+    raw = raw or ""
     return {"shadows": pairs,
-            "trailing_reset": bool(_TRAILING_RESET_RE.search(raw or ""))}
+            "trailing_reset": bool(_TRAILING_RESET_RE.search(raw)),
+            # `\n\p` and `\p\n` both show as three newlines; remember which
+            # one the author wrote so a save puts it back.
+            "page_then_line": "\\p\\n" in raw and "\\n\\p" not in raw}
 
 
 def emit_color_runs(plain_text: str,
@@ -498,7 +502,18 @@ def display_to_inc(plain_text: str,
     # writer (`eventide_utils.text_body_lines`), which always writes dialogue for
     # the field box. The Text Editor tab's save path reaches the shared encoder
     # via `core.text_index`, whose guard leaves escapes the author wrote alone.
-    result = text.replace("\n\n", "\\p").replace("\n", "\\n")
+    # A run of newlines: pairs are \p, an odd one left over is \n. Its side
+    # follows the source: `\n\p` (vanilla's common form, 1716 uses against 87)
+    # unless the text was written `\p\n`. A plain left-to-right replace turned
+    # every edited `\n\p` into `\p\n`, which renders differently.
+    p_first = bool(ctx and ctx.get("page_then_line"))
+
+    def _breaks(m):
+        k = len(m.group(0))
+        pages, line = "\\p" * (k // 2), "\\n" * (k % 2)
+        return pages + line if p_first else line + pages
+
+    result = re.sub(r"\n+", _breaks, text)
     # The inverse of inc_to_display's \l handling: the editor shows a line
     # break after each \l token, so a \l immediately followed by the escape
     # that break became collapses back to the bare \l the file had. (No
