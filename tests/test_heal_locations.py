@@ -129,21 +129,18 @@ def test_stock_file_round_trips_byte_identical(tmp_path):
         == before
 
 
-def test_engine_default_removes_only_that_key(tmp_path):
+def test_save_writes_values_exactly_as_given(tmp_path):
+    """Save never tidies: a blank respawn_npc, a padded string or a null stay
+    exactly as they are. (It used to turn "" into "0" on every save.)"""
     root = _project(tmp_path, entries=[{
         'id': 'HEAL_LOCATION_A', 'map': 'MAP_A', 'x': 1, 'y': 2,
-        'respawn_map': 'MAP_B', 'respawn_npc': 'LOCALID_NURSE',
-        'respawn_x': 3, 'respawn_y': 4, 'respawn_dir': 'DIR_WEST',
-        'other': None}])
-    locs = hl.load(str(root))
-    locs[0]['respawn_x'] = None
-    locs[0]['respawn_dir'] = ''
-    ok, _ = hl.save(str(root), locs)
+        'respawn_map': 'MAP_B', 'respawn_npc': '',
+        'respawn_dir': ' DIR_WEST', 'other': None}])
+    path = root / 'src' / 'data' / 'heal_locations.json'
+    before = path.read_bytes()
+    ok, _ = hl.save(str(root), hl.load(str(root)))
     assert ok
-    entry = hl.load(str(root))[0]
-    assert 'respawn_x' not in entry and 'respawn_dir' not in entry
-    assert entry['respawn_y'] == 4
-    assert 'other' in entry and entry['other'] is None   # not ours: kept
+    assert path.read_bytes() == before
 
 
 def test_incomplete_entry_refuses_and_writes_nothing(tmp_path):
@@ -193,6 +190,36 @@ def test_missing_required_follows_template(tmp_path):
     ext = _project(tmp_path / 'e', template=EXTENDED_TMPL, entries=[entry])
     assert hl.missing_required(str(ext), [entry]) == {
         'HEAL_LOCATION_A': ['music_id']}
+
+
+# A template shaped like a project that extends its engine in a different way:
+# respawn_y is printed only inside the respawn_x test, and respawn_npc is
+# tested together with a blank check.
+NESTED_TMPL = (
+    '{{ heal_location.id }} {{ heal_location.map }} {{ heal_location.x }} '
+    '{{ heal_location.y }} {{ heal_location.respawn_map }}\n'
+    '{% if existsIn(heal_location, "respawn_npc") and '
+    'heal_location.respawn_npc != "" %}{{ heal_location.respawn_npc }}'
+    '{% else %}0{% endif %}\n'
+    '{% if existsIn(heal_location, "respawn_x") %}'
+    '{ {{ heal_location.respawn_x }}, {{ heal_location.respawn_y }} }'
+    '{% else %}{ -1, -1 }{% endif %}\n'
+    '{% if existsIn(heal_location, "respawn_dir") %}'
+    '{{ heal_location.respawn_dir }}{% else %}DIR_NONE{% endif %}\n')
+
+
+def test_key_printed_inside_another_keys_test_is_needed_only_with_it(tmp_path):
+    root = _project(tmp_path, template=NESTED_TMPL, entries=[])
+    fields = hl.engine_fields(str(root))
+    assert fields['respawn_y'] is True and fields['respawn_x'] is True
+    assert fields['respawn_npc'] is True and fields['map'] is False
+    base = {'id': 'HEAL_LOCATION_A', 'map': 'MAP_A', 'x': 1, 'y': 2,
+            'respawn_map': 'MAP_B'}
+    assert hl.missing_required(str(root), [base]) == {}
+    assert hl.missing_required(str(root), [dict(base, respawn_x=3)]) == {
+        'HEAL_LOCATION_A': ['respawn_y']}
+    assert hl.missing_required(
+        str(root), [dict(base, respawn_x=3, respawn_y=4)]) == {}
 
 
 # ── 2. Set Respawn lists ids from the JSON, not only the built header ───────
@@ -320,3 +347,46 @@ def test_dialog_save_refreshes_set_respawn_list(qapp, tmp_path, quiet_boxes,
     dlg._on_save()
     assert ConstantsManager.HEAL_LOCATIONS == [
         'HEAL_LOCATION_PALLET_TOWN', 'HEAL_LOCATION_ROUTE1']
+
+
+def test_dialog_entry_without_npc_keeps_shape(qapp, tmp_path, quiet_boxes):
+    """Reported scenario: an entry with no respawn_npc and its own key order
+    (respawn_dir, respawn_x, respawn_y). Opening and saving it untouched
+    changes no byte; editing only x changes only x."""
+    from eventide.ui.heal_locations_dialog import HealLocationsDialog
+    inn = {'id': 'HEAL_LOCATION_ROUTE1', 'map': 'MAP_ROUTE1', 'x': 7, 'y': 13,
+           'respawn_map': 'MAP_ROUTE1', 'respawn_dir': 'DIR_NORTH',
+           'respawn_x': 7, 'respawn_y': 13}
+    blank = dict(_entry(id='HEAL_LOCATION_VIRIDIAN_CITY'), respawn_npc='')
+    root = _project(tmp_path, template=NESTED_TMPL,
+                    entries=[_entry(), inn, blank])
+    path = root / 'src' / 'data' / 'heal_locations.json'
+    before = path.read_bytes()
+
+    dlg = HealLocationsDialog(str(root))
+    for row in range(dlg._list.count()):
+        dlg._list.setCurrentRow(row)
+    dlg._on_save()
+    assert path.read_bytes() == before
+
+    dlg = HealLocationsDialog(str(root))
+    dlg._list.setCurrentRow(1)
+    dlg._x.setValue(8)
+    dlg._list.setCurrentRow(2)
+    dlg._list.setCurrentRow(1)
+    dlg._on_save()
+    after = hl.load(str(root))
+    assert after[1] == dict(inn, x=8)
+    assert list(after[1]) == list(inn)
+    assert 'respawn_npc' not in after[1]
+    assert after[0] == _entry() and after[2] == blank
+
+
+def test_dialog_add_does_not_invent_conditional_keys(qapp, tmp_path,
+                                                     quiet_boxes):
+    from eventide.ui.heal_locations_dialog import HealLocationsDialog
+    root = _project(tmp_path, template=NESTED_TMPL, entries=[_entry()])
+    dlg = HealLocationsDialog(str(root))
+    dlg._on_add()
+    assert dlg._locs[-1] == {'id': 'HEAL_LOCATION_NEW', 'map': '', 'x': 0,
+                             'y': 0, 'respawn_map': ''}

@@ -169,3 +169,109 @@ def test_typo_in_a_multi_family_box_names_both(project):
                             prefix=('ITEM_', 'PRIZE_'))
     picker.setEditText('POTION')
     assert 'ITEM_ or PRIZE_' in picker.invalid_reason()
+
+
+# ── A parameter can ask for the editor's own map-aware character picker ────
+#
+# `| @object` routes a project command's parameter to the same "which
+# character on this map" picker the built-in movement commands use. Generic:
+# nothing names a game; the list is whatever map is open.
+
+POINT_AT_INC = """\
+\t@ eventide name: Point At
+\t@ eventide param who: Character | @object
+\t@ eventide param what: Prize | PRIZE_ @nosuchpicker
+\t.macro pointat who:req, what=0
+\t.endm
+"""
+
+
+@pytest.fixture
+def objproject(project):
+    """The same project with one more command, whose first parameter asks
+    for the character picker (kept apart so the tests above see the original
+    command list)."""
+    inc = project / 'asm' / 'macros' / 'event.inc'
+    inc.write_text(EVENT_INC + POINT_AT_INC, encoding='utf-8')
+    mp.clear_cache()
+    return project
+
+
+MAP_A = [('0', 'This event (the one you are editing)'),
+         ('LOCALID_PLAYER', 'The player'),
+         ('LOCALID_ROUTE1_BOY', 'Boy (Route 1)'),
+         ('2', 'Object 2 - Woman')]
+MAP_B = [('0', 'This event (the one you are editing)'),
+         ('LOCALID_PLAYER', 'The player'),
+         ('1', 'Object 1 - Old Man')]
+
+
+def test_at_object_is_a_picker_kind_not_a_prefix(objproject):
+    pc = mp.get_project_commands(str(objproject))['pointat']
+    (p_who, l_who, f_who), (p_what, _, f_what) = pc.params
+    assert (p_who.name, l_who, f_who) == ('who', 'Character', ())
+    assert pc.kind_of('who') == 'object'
+    # An unknown @ word is ignored; the real prefixes still apply.
+    assert f_what == ('PRIZE_',) and pc.kind_of('what') == ''
+    # Commands without @ words are exactly as before.
+    assert mp.get_project_commands(str(objproject))['handover'].kinds == {}
+
+
+def _picker(w):
+    return w.findChildren(eet._ObjectPicker)[0]
+
+
+def test_the_dialog_uses_the_current_maps_object_picker(objproject, monkeypatch):
+    monkeypatch.setattr(eet, '_OBJECT_CHOICES', MAP_A)
+    w = eet._widget_for_tuple(('pointat', 'LOCALID_ROUTE1_BOY'))
+    box = _picker(w)
+    assert [box.itemData(i) for i in range(box.count())] == [r for r, _ in MAP_A]
+    assert box.currentText() == 'Boy (Route 1)'
+    assert w.to_tuple() == ('pointat', 'LOCALID_ROUTE1_BOY')
+    box.setCurrentIndex(3)                       # pick "Object 2 - Woman"
+    assert w.to_tuple() == ('pointat', '2')
+
+
+@pytest.mark.parametrize('stored', ['LOCALID_ROUTE1_BOY', '2', '7',
+                                    'VAR_0x8004', 'LOCALID_OTHER_MAP_GUY'])
+def test_stored_values_round_trip_unchanged(objproject, monkeypatch, stored):
+    monkeypatch.setattr(eet, '_OBJECT_CHOICES', MAP_A)
+    w = eet._widget_for_tuple(('pointat', stored))
+    assert w.to_tuple() == ('pointat', stored)
+    # Other arguments survive too.
+    w2 = eet._widget_for_tuple(('pointat', f'{stored}, PRIZE_TICKET'))
+    assert w2.to_tuple() == ('pointat', f'{stored}, PRIZE_TICKET')
+
+
+def test_a_new_command_starts_empty_and_requires_a_pick(objproject, monkeypatch):
+    monkeypatch.setattr(eet, '_OBJECT_CHOICES', MAP_A)
+    w = eet._widget_for_tuple(('pointat',))
+    assert _picker(w).currentText() == ''
+    assert w.to_tuple() == ('pointat',)
+    assert w.validation_error()
+    _picker(w).setCurrentIndex(2)
+    assert w.validation_error() is None
+    assert w.to_tuple() == ('pointat', 'LOCALID_ROUTE1_BOY')
+
+
+def test_switching_maps_changes_the_list(objproject, monkeypatch):
+    monkeypatch.setattr(eet, '_OBJECT_CHOICES', MAP_A)
+    w0 = eet._widget_for_tuple(('pointat',))
+    assert _picker(w0).count() == 4
+    monkeypatch.setattr(eet, '_OBJECT_CHOICES', MAP_B)
+    w1 = eet._widget_for_tuple(('pointat', '1'))
+    box = _picker(w1)
+    assert [box.itemData(i) for i in range(box.count())] == [r for r, _ in MAP_B]
+    assert box.currentText() == 'Object 1 - Old Man'
+    # An id from the other map is kept as typed text, not lost or remapped.
+    w = eet._widget_for_tuple(('pointat', 'LOCALID_ROUTE1_BOY'))
+    assert w.to_tuple() == ('pointat', 'LOCALID_ROUTE1_BOY')
+
+
+def test_the_list_line_names_the_character(objproject, monkeypatch):
+    monkeypatch.setattr(eet, '_OBJECT_CHOICES', MAP_A)
+    assert eet._stringize(('pointat', '2')) == '@>Point At: Object 2 - Woman'
+    assert eet._stringize(('pointat', 'LOCALID_PLAYER, PRIZE_COUPON')) == \
+        '@>Point At: The player, Coupon'
+    # Not on this map: still readable, still the same value underneath.
+    assert eet._stringize(('pointat', '9')) == '@>Point At: 9'

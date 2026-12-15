@@ -534,7 +534,7 @@ def test_a_message_bearing_shared_script_is_not_called_different(plaza):
         assert any(words), 'the premise: the words were filled in'
         assert tab._borrowed_blocks_that_differ(obj) == {}, script
     read = tab._external_baseline['Tutor_EventScript_GuideDone']
-    key = tab._borrowed_compare_key
+    key = tab._script_compare_key
     filled = [('message', c[1], 'words', *c[3:])
               if c and c[0] == 'message' else c for c in read]
     assert key(filled) == key(read)

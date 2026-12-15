@@ -378,20 +378,36 @@ def normalize_deoxys(root: str) -> dict:
 # ever changing so it always renders frame 0 in-game. The weather art stays on
 # disk (inert) rather than risk a battle-engine out-of-bounds.
 
-_CASTFORM_FUNC_OPEN = (
-    "u8 CastformDataTypeChange(u8 battler)\n"
-    "{\n"
-    "    u8 formChange = 0;\n"
+# The guard goes AFTER the function's declaration: C89 compilers (agbcc, the plain `make` build) reject a declaration
+# that follows a statement. An earlier version put it first, which broke the plain build; _castform_guard_fix moves
+# such a guard below the declaration (whatever the species constant has since been renamed to).
+_CASTFORM_GUARD = (
+    b"    // Normalized by PorySuite: Castform no longer weather-forms \xe2\x80\x94 it stays\n"
+    b"    // on its Normal form (frame 0) so it renders as a single sprite.\n"
+    b"    if (gBattleMons[battler].species == SPECIES_CASTFORM)\n"
+    b"        return CASTFORM_NO_CHANGE;\n"
 )
-_CASTFORM_FUNC_OPEN_FIXED = (
-    "u8 CastformDataTypeChange(u8 battler)\n"
-    "{\n"
-    "    // Normalized by PorySuite: Castform no longer weather-forms — it stays\n"
-    "    // on its Normal form (frame 0) so it renders as a single sprite.\n"
-    "    if (gBattleMons[battler].species == SPECIES_CASTFORM)\n"
-    "        return CASTFORM_NO_CHANGE;\n"
-    "    u8 formChange = 0;\n"
-)
+_CASTFORM_OPEN_RE = re.compile(
+    rb"(u8 CastformDataTypeChange\(u8 battler\)(\r?\n)\{\r?\n    u8 formChange = 0;\r?\n)"
+    rb"(?!    // Normalized by PorySuite)")
+_CASTFORM_GUARD_FIRST_RE = re.compile(
+    rb"(u8 CastformDataTypeChange\(u8 battler\)\r?\n\{\r?\n)"
+    rb"((?:    //[^\r\n]*\r?\n){0,2}"
+    rb"    if \(gBattleMons\[battler\]\.species == \w+\)\r?\n        return CASTFORM_NO_CHANGE;\r?\n)"
+    rb"(    u8 formChange = 0;\r?\n)")
+
+
+def _castform_guard_fix(data: bytes) -> bytes:
+    """battle_util.c bytes -> bytes with the Castform guard in place, after the declaration. Only the function's
+    opening lines change; every other byte (line endings, encoding) is kept. Returns the input when nothing to do."""
+    data, moved = _CASTFORM_GUARD_FIRST_RE.subn(lambda m: m.group(1) + m.group(3) + m.group(2), data, count=1)
+    if moved:
+        return data
+    m = _CASTFORM_OPEN_RE.search(data)
+    if m is None:
+        return data
+    guard = _CASTFORM_GUARD.replace(b"\n", m.group(2))
+    return data[:m.end()] + guard + data[m.end():]
 
 
 def normalize_castform(root: str) -> dict:
@@ -420,12 +436,18 @@ def normalize_castform(root: str) -> dict:
             res["notes"].append(f"promoted normal/{name} -> {name} (app display)")
 
     # 2) stop the weather form-change so Castform stays on frame 0 (Normal).
-    bu = _read(battle_util)
-    if bu is not None and _CASTFORM_FUNC_OPEN in bu \
-            and _CASTFORM_FUNC_OPEN_FIXED not in bu:
-        _write(battle_util, bu.replace(_CASTFORM_FUNC_OPEN, _CASTFORM_FUNC_OPEN_FIXED, 1))
-        res["changed"] = True
-        res["notes"].append("battle_util.c: disabled the Castform weather form-change")
+    try:
+        with open(battle_util, "rb") as f:
+            bu = f.read()
+    except OSError:
+        bu = None
+    if bu is not None:
+        fixed = _castform_guard_fix(bu)
+        if fixed != bu:
+            with open(battle_util, "wb") as f:
+                f.write(fixed)
+            res["changed"] = True
+            res["notes"].append("battle_util.c: Castform weather form-change disabled (guard after the declaration)")
 
     # 3) species_graphics.json — point Castform at its Normal art.
     sg_path = os.path.join(root, "src", "data", "species_graphics.json")
@@ -490,9 +512,13 @@ def normalizable_species(root: str) -> list:
     # Castform is still weather-forming while its form-change hasn't been disabled
     # or its Normal art hasn't been surfaced for the app.
     castform = os.path.join(root, "graphics", "pokemon", "castform")
-    bu = _read(os.path.join(root, "src", "battle_util.c")) or ""
+    try:
+        with open(os.path.join(root, "src", "battle_util.c"), "rb") as f:
+            bu = f.read()
+    except OSError:
+        bu = b""
     if os.path.isdir(castform) and (
-            _CASTFORM_FUNC_OPEN_FIXED not in bu
+            _castform_guard_fix(bu) != bu
             or not os.path.isfile(os.path.join(castform, "front.png"))):
         out.append("SPECIES_CASTFORM")
     return out

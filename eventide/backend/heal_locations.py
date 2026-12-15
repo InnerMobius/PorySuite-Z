@@ -20,8 +20,8 @@ A stock entry:
 A project's template may read MORE keys per entry (see ``engine_fields``):
 which ones, and whether an entry may leave them out, is decided by THAT
 project's template, never assumed here. ``save`` therefore keeps every key of
-every entry exactly as it found it, in its original position, and only
-normalises the handful of keys this module understands.
+every entry exactly as it found it, in its original position, and changes
+nothing it is handed.
 
 Pure logic (no Qt) so it can be unit-tested.
 """
@@ -88,34 +88,76 @@ def ids(root: str) -> List[str]:
 _FIELD_RE = re.compile(r"\bheal_location\.(\w+)")
 _EXISTS_RE = re.compile(
     r"""existsIn\s*\(\s*heal_location\s*,\s*["'](\w+)["']\s*\)""")
+_TAG_RE = re.compile(r"\{%-?\s*(if|elif|else|endif)\b(.*?)-?%\}", re.S)
+# Guard set for an {% else %} branch of an existsIn test: it runs when the key
+# is ABSENT, so nothing printed there is ever "needed" by an entry.
+_NEVER = "\0else"
+
+
+def _read_template(root: str) -> str | None:
+    try:
+        with open(template_path(root), encoding="utf-8") as f:
+            return f.read()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def _usages(text: str) -> Dict[str, List[frozenset]]:
+    """``{key: [guards, ...]}``: every place the template prints
+    ``heal_location.key``, with the keys whose ``existsIn`` tests enclose that
+    place. An empty set means the key is printed for every entry. A key
+    printed inside ``{% if existsIn(heal_location, "a") %}`` is needed only by
+    entries that have ``a`` — so ``respawn_y`` printed inside a ``respawn_x``
+    test is needed only when ``respawn_x`` is set, not on every entry.
+    """
+    events = [(m.start(), m.end(), "tag", m) for m in _TAG_RE.finditer(text)]
+    events += [(m.start(), m.end(), "field", m)
+               for m in _FIELD_RE.finditer(text)]
+    events.sort(key=lambda e: (e[0], 0 if e[2] == "tag" else 1))
+    stack: List[frozenset] = []
+    tag_spans: List[tuple] = []        # (start, end, guards of that if tag)
+    out: Dict[str, List[frozenset]] = {}
+    for start, end, kind, m in events:
+        if kind == "tag":
+            word, cond = m.group(1), m.group(2)
+            if word == "if":
+                g = frozenset(_EXISTS_RE.findall(cond))
+                stack.append(g)
+                tag_spans.append((start, end, g))
+            elif word in ("elif", "else"):
+                if stack:
+                    stack[-1] = (frozenset({_NEVER}) if stack[-1]
+                                 else frozenset(_EXISTS_RE.findall(cond)))
+            elif word == "endif" and stack:
+                stack.pop()
+            continue
+        guards = frozenset().union(*stack) if stack else frozenset()
+        # A field inside the if tag itself (existsIn(x) and x != "") is
+        # guarded by that tag's own tests.
+        for s0, e0, g in tag_spans:
+            if s0 <= start < e0:
+                guards = guards | g
+        out.setdefault(m.group(1), []).append(guards)
+    for key in _EXISTS_RE.findall(text):
+        out.setdefault(key, [])
+    return out
 
 
 def engine_fields(root: str) -> Dict[str, bool]:
     """Every per-entry key the project's generator template reads.
 
     Returns ``{key: optional}`` in the order the template first uses them;
-    *optional* is True when the template guards the key with
-    ``existsIn(heal_location, "key")`` (an entry may leave it out and get the
-    engine's normal behaviour). Empty when the template cannot be read — the
-    caller then behaves exactly like a stock project.
+    *optional* is False only when the template prints the key for EVERY entry
+    (outside any ``existsIn`` test). A key printed only inside an
+    ``existsIn(heal_location, "...")`` test — its own or another key's — may be
+    left out. Empty when the template cannot be read — the caller then
+    behaves exactly like a stock project.
     """
-    p = template_path(root)
-    try:
-        with open(p, encoding="utf-8") as f:
-            text = f.read()
-    except (OSError, UnicodeDecodeError):
+    text = _read_template(root)
+    if text is None:
         return {}
-    optional = set(_EXISTS_RE.findall(text))
-    out: Dict[str, bool] = {}
-    for key in _FIELD_RE.findall(text):
-        if key not in out:
-            out[key] = key in optional
-    # A key only ever tested with existsIn (never printed) is still one the
-    # engine reacts to.
-    for key in _EXISTS_RE.findall(text):
-        if key not in out:
-            out[key] = True
-    return out
+    return {k: not any(len(g) == 0 for g in gs)
+            for k, gs in _usages(text).items()}
 
 
 # ── Who stands on a map ─────────────────────────────────────────────────────
@@ -160,51 +202,6 @@ def map_local_ids(map_json: str) -> List[str]:
 
 # ── Save ────────────────────────────────────────────────────────────────────
 
-def _strip(v):
-    return v.strip() if isinstance(v, str) else v
-
-
-def _as_int(v):
-    """An int for a number typed or stored as text; anything else unchanged."""
-    if isinstance(v, bool):
-        return v
-    if isinstance(v, int):
-        return v
-    if isinstance(v, str):
-        s = v.strip()
-        if re.fullmatch(r"-?\d+", s):
-            return int(s)
-        return s
-    return v
-
-
-def normalise_entry(loc: Dict) -> Dict:
-    """A copy of *loc* ready to write: same keys, same order, same values.
-
-    Only the keys this module understands are tidied (text trimmed, numbers
-    made numbers). Any other key — one a project's own engine reads — is
-    copied exactly. A managed OPTIONAL key holding ``None`` or ``""`` is the
-    "use the engine's default" state and is left out of the entry.
-    """
-    out: Dict = {}
-    for key, val in loc.items():
-        if key in ("id", "map", "respawn_map"):
-            out[key] = _strip(val)
-        elif key in ("x", "y"):
-            out[key] = _as_int(val)
-        elif key == "respawn_npc":
-            val = _strip(val)
-            out[key] = "0" if val == "" or val is None else val
-        elif key in EXTENDED_INT_FIELDS or key == EXTENDED_DIR_FIELD:
-            val = _strip(val)
-            if val is None or val == "":
-                continue            # engine default: write no key at all
-            out[key] = _as_int(val) if key in EXTENDED_INT_FIELDS else val
-        else:
-            out[key] = val          # not ours: byte-for-byte
-    return out
-
-
 def problems_blocking_save(locations: List[Dict]) -> List[str]:
     """Reasons the list cannot be written as it stands (empty = fine).
 
@@ -247,7 +244,12 @@ def save(root: str, locations: List[Dict]) -> Tuple[bool, str]:
                 data = loaded
         except Exception:
             data = {}
-    clean = [normalise_entry(loc) for loc in locations]
+    # Each entry is written exactly as given: same keys, same order, same
+    # values. Turning what the user typed into a value (a number, "0" for
+    # nobody, leaving a key out for "engine default") is the editor's job,
+    # done only for the fields the user changed; Save never tidies, so a
+    # save with no edits changes no bytes.
+    clean = [dict(loc) for loc in locations]
     if "heal_locations" in data:
         data["heal_locations"] = clean      # same position among top keys
     else:
@@ -297,13 +299,21 @@ def validate(root: str, locations: List[Dict],
 
 def missing_required(root: str, locations: List[Dict]) -> Dict[str, List[str]]:
     """``{loc_id: [key, ...]}`` for entries lacking a key this project's
-    template prints on every entry (one it does not guard with ``existsIn``).
-    The build fails on such an entry. Empty when the template is unreadable.
+    template would print for them: a key printed for every entry, or one
+    printed inside another key's ``existsIn`` test when the entry has that
+    other key (``respawn_y`` when ``respawn_x`` is set). The build fails on
+    such an entry. Empty when the template is unreadable.
     """
-    required = [k for k, opt in engine_fields(root).items() if not opt]
+    text = _read_template(root)
+    if text is None:
+        return {}
+    usages = _usages(text)
     out: Dict[str, List[str]] = {}
     for loc in locations:
-        miss = [k for k in required if k not in loc]
+        have = set(loc)
+        miss = [k for k, gs in usages.items()
+                if k not in have
+                and any(k not in g and g <= have for g in gs)]
         if miss:
             out[str(loc.get("id", "?"))] = miss
     return out

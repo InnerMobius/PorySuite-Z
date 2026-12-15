@@ -35,9 +35,12 @@ from PyQt6.QtWidgets import QApplication, QLabel  # noqa: E402
 
 @pytest.fixture(scope='module')
 def mod():
-    QApplication.instance() or QApplication([])
+    # Held for the whole module: an application nothing refers to is deleted
+    # on the spot, and the first widget built after that ends the process.
+    app = QApplication.instance() or QApplication([])
     import eventide.ui.event_editor_tab as m
-    return m
+    yield m
+    del app
 
 
 # Phrases that claim the song starts now, or follows the player elsewhere.

@@ -4,6 +4,10 @@ This guide covers common setup issues and how to reset the application if someth
 
 ## Pokemon graphics
 
+### A Pokemon shows a "?" in battle, the PC or the party, but its art shows in PorySuite
+
+The game picks each species' pictures from its picture tables, not from its folder. Species added by hand or with other tools often start with "?" placeholder rows, and adding the art to the folder later does not change them. Select the species in the Graphics tab: if a yellow note says the game still shows a placeholder, click **Use This Art in the Game** (or **Check Every Species...** to find them all), then Save and rebuild. Saving art through the Graphics tab connects it automatically. If the note says the art cannot be connected, the species' own graphics are not declared in the project's source yet.
+
 ### "Import Normal + Shiny Set" gives a smeared/wrong palette
 This happens when one sprite in the set was exported as **RGBA** (with an alpha channel) while its siblings are RGB — the two convert to indexed colours differently and the shared palette comes out wrong. The importer now flattens any alpha channel to plain RGB first, so it's handled automatically. If you still see it, re-export the odd sprite as RGB (or indexed) so the whole set matches.
 
@@ -1104,6 +1108,10 @@ Entries for the event pages work:
 - **A banner under the toolbar says the map's script file has damage.** Older builds could leave stray stubs
   or duplicate text blocks. Nothing is removed on its own any more: **Repair…** lists what it would remove and
   asks first.
+- **A simple event opens as locked text ("advanced commands...").** Fixed for scripts that only show a message
+  belonging to another map; they open as normal commands again.
+- **An event made from a template shows another map's message.** Fixed. Templates now use their own words. An event
+  made earlier keeps the old message until the template is applied again.
 - **The first page tab will not drag.** By design. The default page is the fallback wherever it sits, so its
   tab is pinned. The condition tabs to its right drag, and their order is the order they are checked in.
 - **A `\l` appears in dialogue, or a line counter is red on text that fits in game.** Fixed. A scroll code now

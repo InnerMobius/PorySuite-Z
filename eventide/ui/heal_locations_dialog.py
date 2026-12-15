@@ -484,7 +484,13 @@ class HealLocationsDialog(QDialog):
             elif val is None:
                 loc.pop(key, None)          # engine default: no key at all
             elif key == "respawn_npc" and val == "":
-                loc[key] = _NOBODY
+                # Field emptied by the user: where this project's engine
+                # lets an entry leave it out, leave it out; where every
+                # entry needs one, "0" (nobody) keeps the build working.
+                if self._optional(key):
+                    loc.pop(key, None)
+                else:
+                    loc[key] = _NOBODY
             else:
                 loc[key] = val
         self._shown = now

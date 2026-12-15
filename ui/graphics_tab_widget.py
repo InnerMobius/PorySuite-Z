@@ -16,6 +16,7 @@ dicts). Edits mark window dirty.  Call ``flush_to_disk()`` on Save to write.
 
 from __future__ import annotations
 
+import logging
 import os
 from typing import Dict, List, Optional, Tuple
 
@@ -1412,6 +1413,9 @@ class GraphicsTabWidget(QWidget):
     """Drop-in replacement for the contents of the Pokemon Graphics sub-tab."""
 
     modified = pyqtSignal()  # anything user-editable was touched
+    # Item Animation Positions window applied staged values for these species
+    # (it can stage several at once, so the editor marks each one's row).
+    item_anim_positions_applied = pyqtSignal(list)
 
     def __init__(self, res_dir: str, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -1455,6 +1459,9 @@ class GraphicsTabWidget(QWidget):
         # their own dirty sets + the icon keeps its imported colour table).
         self._icon_png_dirty: set[str] = set()
         self._footprint_png_dirty: set[str] = set()
+        # Species whose "?" placeholder table rows the user asked to point at
+        # their own art (the banner's buttons). Written on Save, cleared on load.
+        self._wire_pending: set[str] = set()
         # Raw (un-remapped) artwork for a pending imported icon, kept so the
         # icon can be re-fitted whenever the species' shared icon-palette slot
         # (0/1/2) changes — the icon never owns its palette.
@@ -1530,6 +1537,32 @@ class GraphicsTabWidget(QWidget):
             "Open this species' folder in your OS file browser"
         )
         left.addWidget(self._open_folder_btn)
+
+        # Shown when the game still draws a "?" placeholder for this species
+        # although its own art is in its folder (rows never pointed at it).
+        self._wire_banner = QWidget()
+        _wb = QVBoxLayout(self._wire_banner)
+        _wb.setContentsMargins(6, 6, 6, 6)
+        self._wire_banner.setStyleSheet(
+            "QWidget { background: #3d2e00; border-radius: 4px; }")
+        self._wire_lbl = QLabel("")
+        self._wire_lbl.setWordWrap(True)
+        self._wire_lbl.setMaximumWidth(220)
+        _wb.addWidget(self._wire_lbl)
+        self._wire_btn = QPushButton("Use This Art in the Game")
+        self._wire_btn.setToolTip(
+            "Point this species' placeholder rows in the game's picture, "
+            "palette and icon tables at its own art. Written on Save.")
+        self._wire_btn.clicked.connect(self._stage_wire_current)
+        _wb.addWidget(self._wire_btn)
+        self._wire_all_btn = QPushButton("Check Every Species…")
+        self._wire_all_btn.setToolTip(
+            "Find every species whose game tables still show a placeholder "
+            "although its own art exists, and connect them all on Save.")
+        self._wire_all_btn.clicked.connect(self._stage_wire_all)
+        _wb.addWidget(self._wire_all_btn)
+        self._wire_banner.setVisible(False)
+        left.addWidget(self._wire_banner)
         left.addStretch(1)
 
         outer.addLayout(left, 0)
@@ -1592,6 +1625,16 @@ class GraphicsTabWidget(QWidget):
         pos_row.addWidget(self._shiny_preview_cb, 1, 2, 1, 2)
 
         pg_layout.addLayout(pos_row)
+
+        self._item_anim_btn = QPushButton("Item Animation Positions...")
+        self._item_anim_btn.setToolTip(
+            "Open a preview of the scene the game shows when a TM/HM or an "
+            "item is used on this Pokemon from the bag, and position the "
+            "disc or item over it. Changes are applied here and written on "
+            "File > Save.")
+        self._item_anim_btn.clicked.connect(self._open_item_anim_positions)
+        pg_layout.addWidget(self._item_anim_btn, 0,
+                            Qt.AlignmentFlag.AlignLeft)
         center.addWidget(preview_group)
         center.addStretch(1)
 
@@ -1868,6 +1911,42 @@ class GraphicsTabWidget(QWidget):
         gl.addWidget(inner)
         return g
 
+    # ─────────────────────────────────────────── item animation positions ──
+    def set_species_navigation(self, species_list_fn, front_path_fn) -> None:
+        """Hooks the Item Animation Positions window uses: *species_list_fn*
+        returns [(SPECIES_CONST, display name)] in editor order;
+        *front_path_fn(const)* returns that species' front sprite path."""
+        self._species_list_fn = species_list_fn
+        self._front_path_fn = front_path_fn
+
+    def _open_item_anim_positions(self) -> None:
+        if not self._project_root or not self._data:
+            QMessageBox.information(self, "Item Animation Positions",
+                                    "Open a project first.")
+            return
+        from ui.item_anim_positions_dialog import ItemAnimPositionsDialog
+        species: list = []
+        fn = getattr(self, "_species_list_fn", None)
+        if fn is not None:
+            try:
+                species = list(fn() or [])
+            except Exception:
+                species = []
+        cur = self._current_species or ""
+        cur_front = (self._sprite_paths.get(cur) or {}).get("front", "")
+        front_fn = getattr(self, "_front_path_fn", None)
+
+        def _front(sp: str) -> str:
+            if sp == cur and cur_front:
+                return cur_front
+            return front_fn(sp) if front_fn else ""
+
+        dlg = ItemAnimPositionsDialog(self._project_root,
+                                      self._data.special_anim, species, cur,
+                                      _front, self)
+        dlg.applied.connect(self.item_anim_positions_applied.emit)
+        dlg.exec()
+
     # ────────────────────────────────────────────────────────── loading ──
     def set_project_root(self, root: str) -> None:
         """Called once on project load.  Loads and caches all C tables."""
@@ -1896,6 +1975,8 @@ class GraphicsTabWidget(QWidget):
         self._icon_png_dirty.clear()
         self._footprint_png_dirty.clear()
         self._icon_import_src.clear()
+        self._wire_pending.clear()
+        self._wire_banner.setVisible(False)
         # Refresh the icon rows with loaded palettes
         self._loading = True
         try:
@@ -1979,6 +2060,7 @@ class GraphicsTabWidget(QWidget):
             self._refresh_preview_sprites()
         finally:
             self._loading = False
+        self._refresh_wire_banner()
 
     def _tick_icon_anim(self) -> None:
         if not self._icon_src or self._icon_src.isNull():
@@ -3168,6 +3250,7 @@ class GraphicsTabWidget(QWidget):
             or self._sprite_png_dirty
             or self._icon_png_dirty
             or self._footprint_png_dirty
+            or self._wire_pending
         )
 
     def flush_to_disk(self) -> tuple[int, list[str]]:
@@ -3184,6 +3267,16 @@ class GraphicsTabWidget(QWidget):
         """
         total_ok = 0
         all_errors: list[str] = []
+        # (getattr: test stubs that predate the banner have no such set.)
+        _wire_pending: set[str] = getattr(self, "_wire_pending", set())
+        # Every species whose art or palette this save writes. After the
+        # writes, any of its table rows that still point at the "?" placeholder
+        # are pointed at its own art (core/species_art_wiring) — otherwise the
+        # editor shows the new art while the game keeps drawing the "?".
+        _art_touched: set[str] = (
+            set(self._sprite_png_dirty) | set(self._normal_pal_dirty)
+            | set(self._shiny_pal_dirty) | set(self._icon_png_dirty)
+            | set(self._footprint_png_dirty) | set(_wire_pending))
         # C tables
         if self._data:
             ok, errs = self._data.save_all()
@@ -3434,4 +3527,120 @@ class GraphicsTabWidget(QWidget):
                     all_errors.append(
                         f"{sp} footprint not written — {last_export_error()}")
             self._footprint_png_dirty.intersection_update(_foot_failed)
+
+            # Connect saved art to the game: placeholder rows only, only for
+            # species saved now. A species whose save failed is left for the
+            # retry, so its rows are never pointed at a half-written file.
+            _failed_now = (set(self._sprite_png_dirty)
+                           | set(self._normal_pal_dirty)
+                           | set(self._shiny_pal_dirty)
+                           | set(self._icon_png_dirty)
+                           | set(self._footprint_png_dirty))
+            _wire = sorted(_art_touched - _failed_now)
+            if _wire:
+                try:
+                    from core.species_art_wiring import find_and_wire
+                    res = find_and_wire(self._project_root, _wire)
+                    for sp, labels in res["wired"].items():
+                        total_ok += 1
+                        logging.info("Graphics save: %s now uses its own art "
+                                     "in the game (%s)", sp, ", ".join(labels))
+                    for sp, why in res["skipped"].items():
+                        logging.info("Graphics save: %s rows left as they "
+                                     "are: %s", sp, why)
+                    for err in res["errors"]:
+                        all_errors.append(
+                            f"Saved art could not be connected to the game's "
+                            f"picture tables — {err}")
+                    if not res["errors"]:
+                        # Asked-for species that could not be connected say why.
+                        for sp in sorted(_wire_pending):
+                            if sp in res["skipped"] and sp not in res["wired"]:
+                                all_errors.append(
+                                    f"{sp}: its art could not be connected to "
+                                    f"the game — {res['skipped'][sp]}")
+                        _wire_pending.clear()
+                except Exception as exc:
+                    logging.exception("species art wiring failed")
+                    all_errors.append(
+                        f"Saved art could not be connected to the game's "
+                        f"picture tables ({exc}). The art files were saved.")
+            if hasattr(self, "_wire_banner"):
+                self._refresh_wire_banner()
         return total_ok, all_errors
+
+    # ─────────────────────────────────────── placeholder-row banner ──
+    def _refresh_wire_banner(self) -> None:
+        """Show the banner when the game draws a "?" for the selected species
+        although its own art exists. Read-only: looking never stages anything."""
+        sp = self._current_species
+        root = self._project_root
+        self._wire_banner.setVisible(False)
+        if not sp or not root:
+            return
+        try:
+            from core.species_art_wiring import find_and_wire
+            res = find_and_wire(root, [sp], apply=False)
+        except Exception:
+            logging.exception("placeholder-row check failed for %s", sp)
+            return
+        labels = res["wired"].get(sp)
+        why = res["skipped"].get(sp, "")
+        if sp in self._wire_pending:
+            self._wire_lbl.setText(
+                "This species' art will be connected to the game on Save.")
+            self._wire_btn.setVisible(False)
+        elif labels:
+            self._wire_lbl.setText(
+                "The game still shows a \"?\" placeholder for this species' "
+                + ", ".join(labels) + ", although its own art is in its "
+                "folder. The pictures above are NOT what the game shows.")
+            self._wire_btn.setVisible(True)
+        elif why and "placeholder picture" not in why:
+            self._wire_lbl.setText(
+                "Part of this species' art cannot be connected to the game "
+                "automatically: " + why)
+            self._wire_btn.setVisible(False)
+        else:
+            return
+        self._wire_banner.setVisible(True)
+
+    def _stage_wire_current(self) -> None:
+        sp = self._current_species
+        if not sp:
+            return
+        self._wire_pending.add(sp)
+        self._mark_modified()
+        self._refresh_wire_banner()
+
+    def _stage_wire_all(self) -> None:
+        if not self._project_root:
+            return
+        try:
+            from core.species_art_wiring import find_and_wire
+            res = find_and_wire(self._project_root, None, apply=False)
+        except Exception as exc:
+            logging.exception("placeholder-row scan failed")
+            QMessageBox.warning(self, "Check Every Species",
+                                f"The check could not run ({exc}).")
+            return
+        found = sorted(set(res["wired"]) - self._wire_pending)
+        if not found:
+            QMessageBox.information(
+                self, "Check Every Species",
+                "No other species has a placeholder in the game while its own "
+                "art exists.")
+            return
+        names = ", ".join(s[len("SPECIES_"):] if s.startswith("SPECIES_")
+                          else s for s in found)
+        if QMessageBox.question(
+                self, "Check Every Species",
+                f"{len(found)} species still show a \"?\" placeholder in the "
+                f"game although their own art is in their folders:\n\n{names}"
+                f"\n\nConnect their art to the game on the next Save? Only "
+                f"their placeholder rows change.") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self._wire_pending.update(found)
+        self._mark_modified()
+        self._refresh_wire_banner()

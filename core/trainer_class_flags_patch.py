@@ -354,18 +354,28 @@ def ensure_constants(root: str) -> List[str]:
         else:
             raise RuntimeError("could not find gTrainers extern in battle.h")
 
-    # 3. table include in src/pokemon.c
+    # 3. table include in src/pokemon.c -- AFTER battle.h. battle.h declares the table without a size; agbcc (the
+    #    plain `make` build) crashes ("stor-layout.c:203: Internal compiler error") when that size-less extern comes
+    #    after the full definition. Modern GCC accepts either order. Older versions put the include right after
+    #    data.h, before battle.h: move it.
     ppath = os.path.join(root, "src", "pokemon.c")
     ptext = _read(ppath)
-    if 'data/trainer_class_flags.h' not in ptext:
-        anchor = '#include "data.h"'
-        inc = '#include "data/trainer_class_flags.h" // PORYSUITE-GEN trainer-class-flags'
+    inc = '#include "data/trainer_class_flags.h" // PORYSUITE-GEN trainer-class-flags'
+    battle_inc = '#include "battle.h"\n'
+    if inc + "\n" in ptext and battle_inc in ptext and ptext.index(inc) < ptext.index(battle_inc):
+        ptext = ptext.replace(inc + "\n", "", 1)
+        pos = ptext.index(battle_inc) + len(battle_inc)
+        ptext = ptext[:pos] + inc + "\n" + ptext[pos:]
+        _write(ppath, ptext)
+        applied.append("Moved the trainer_class_flags.h include below battle.h in pokemon.c (plain make build)")
+    elif 'data/trainer_class_flags.h' not in ptext:
+        anchor = battle_inc if battle_inc in ptext else '#include "data.h"\n'
         if anchor in ptext:
-            ptext = ptext.replace(anchor, anchor + "\n" + inc, 1)
+            ptext = ptext.replace(anchor, anchor + inc + "\n", 1)
             _write(ppath, ptext)
             applied.append("Added trainer_class_flags.h include to pokemon.c")
         else:
-            raise RuntimeError('could not find #include "data.h" in pokemon.c')
+            raise RuntimeError('could not find #include "battle.h" or "data.h" in pokemon.c')
     return applied
 
 

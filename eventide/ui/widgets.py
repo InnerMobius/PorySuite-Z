@@ -92,8 +92,21 @@ class ConstantPicker(QComboBox):
 
         self.addItems(display_items)
 
+        # The numbered flags and variables (VAR_0x402B, FLAG_0x020) are left
+        # out of the scroll list on purpose — there are hundreds — but they
+        # are exactly what people type, so typing '402' or '402B' must offer
+        # them. They go into the type-ahead suggestions only.
+        search_items = list(display_items)
+        for c in self._numbered_names():
+            if c in self._raw_constants:
+                continue
+            display = (f'{c[c.index("_") + 1:]}  ({c})'
+                       if show_pretty else c)
+            self._display_to_raw[display] = c
+            search_items.append(display)
+
         # Enable type-ahead filtering
-        completer = QCompleter(display_items, self)
+        completer = QCompleter(search_items, self)
         completer.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
         completer.setFilterMode(Qt.MatchFlag.MatchContains)
         completer.setMaxVisibleItems(20)
@@ -101,6 +114,11 @@ class ConstantPicker(QComboBox):
 
         # Live feedback as the user types — see invalid_reason() below.
         self.currentTextChanged.connect(lambda _t: self._refresh_validity())
+        # A flag/variable typed by its number ('VAR_402B', '402b') is shown in
+        # its real spelling (VAR_0x402B) once the user leaves the box, so what
+        # the box shows is what Save writes.
+        if self.lineEdit() is not None:
+            self.lineEdit().editingFinished.connect(self._show_canonical)
 
     # ── Typed-in text that does not match anything ────────────────────────
     #
@@ -122,6 +140,12 @@ class ConstantPicker(QComboBox):
         if not text or not self._raw_constants:
             return None
         if text in self._display_to_raw or text in self._raw_constants:
+            return None
+        # 'VAR_402B' for VAR_0x402B: Save writes the real name
+        # (selected_constant), so it is not a mistake. The dropdown lists
+        # leave the numbered flags and variables out, which is exactly why
+        # people type them.
+        if self._known_canonical(text):
             return None
         if self._prefixes and not any(text.upper().startswith(p.upper())
                                       for p in self._prefixes):
@@ -157,6 +181,26 @@ class ConstantPicker(QComboBox):
         # constant (VAR_0x402C): scripts and map.json need a C-visible
         # name, and the raw text would break the game build.
         text = text.strip()
+        return self._canonical(text) or text
+
+    def _numbered_names(self) -> list[str]:
+        """The project's numbered flags/variables (VAR_0x…, FLAG_0x…) for
+        this box's families, read from its headers."""
+        out: list[str] = []
+        if not any(p in ('VAR_', 'FLAG_') for p in self._prefixes):
+            return out
+        from eventide.backend.constants_manager import ConstantsManager
+        for p in self._prefixes:
+            if p not in ('VAR_', 'FLAG_'):
+                continue
+            names = (ConstantsManager.VARS_ALL if p == 'VAR_'
+                     else ConstantsManager.FLAGS_ALL) or []
+            out.extend(n for n in names if n.startswith(f'{p}0x'))
+        return out
+
+    def _canonical(self, text: str) -> str:
+        """The flag/variable constant *text* stands for, or '' when this box
+        is not a flag/variable box or the text needs no correcting."""
         for p in self._prefixes:
             if p in ('VAR_', 'FLAG_'):
                 from eventide.backend.constants_manager import (
@@ -164,7 +208,32 @@ class ConstantPicker(QComboBox):
                 fixed = ConstantsManager.canonical_flag_or_var(text, p)
                 if fixed != text:
                     return fixed
-        return text
+        return ''
+
+    def _known_canonical(self, text: str) -> str:
+        """Like ``_canonical``, but only a name the project's headers
+        actually define (or this box lists)."""
+        fixed = self._canonical(text)
+        if not fixed:
+            return ''
+        from eventide.backend.constants_manager import ConstantsManager
+        known = (fixed in self._raw_constants
+                 or fixed in (ConstantsManager.VARS_ALL or [])
+                 or fixed in (ConstantsManager.FLAGS_ALL or []))
+        return fixed if known else ''
+
+    def _show_canonical(self) -> None:
+        """After the user typed in the box, show the real spelling of a
+        numbered flag/variable. Only typed text is touched: a value merely
+        displayed is never rewritten."""
+        le = self.lineEdit()
+        if le is None or not le.isModified():
+            return
+        text = self.currentText().strip()
+        fixed = self._known_canonical(text)
+        if fixed and fixed != text:
+            self.set_constant(fixed)
+            le.setModified(False)
 
     def set_constant(self, raw: str) -> None:
         """Set the picker to the given raw constant."""

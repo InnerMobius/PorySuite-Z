@@ -57,12 +57,41 @@ _ICON_IDX_RE = re.compile(
 
 # ── Readers ─────────────────────────────────────────────────────────────────
 
+# Files are decoded with surrogateescape and written back from the same text,
+# so every byte the writers do not deliberately change (CRLF line endings,
+# non-UTF-8 bytes in comments or strings) survives exactly.
+_ENC = "utf-8"
+_ENC_ERRORS = "surrogateescape"
+
+
 def _read_text(path: str) -> str:
+    """The file's text, byte-exact (no newline translation). "" if unreadable."""
     try:
-        with open(path, "r", encoding="utf-8") as f:
-            return f.read()
-    except Exception:
+        with open(path, "rb") as f:
+            return f.read().decode(_ENC, _ENC_ERRORS)
+    except OSError:
         return ""
+
+
+def _line_ending(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _write_text(path: str, text: str) -> bool:
+    """Write text back exactly as encoded, atomically. True on success."""
+    tmp = path + ".porysuite-tmp"
+    try:
+        data = text.encode(_ENC, _ENC_ERRORS)
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        return True
+    except (OSError, UnicodeError):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        return False
 
 
 def parse_pic_coords(path: str) -> Dict[str, dict]:
@@ -130,12 +159,7 @@ def update_pic_coord_y_offset(path: str, species: str, new_y: int) -> bool:
     new_text, n = pat.subn(lambda m: f"{m.group(1)}{new_y}{m.group(2)}", text)
     if n == 0:
         return False
-    try:
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(new_text)
-        return True
-    except Exception:
-        return False
+    return _write_text(path, new_text)
 
 
 def update_enemy_elevation(path: str, species: str, new_val: int) -> bool:
@@ -169,14 +193,9 @@ def update_enemy_elevation(path: str, species: str, new_val: int) -> bool:
         end_brace = text.rfind("};")
         if end_brace < 0:
             return False
-        insertion = f"    [{species}] = {new_val},\n"
+        insertion = f"    [{species}] = {new_val},{_line_ending(text)}"
         new_text = text[:end_brace] + insertion + text[end_brace:]
-    try:
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(new_text)
-        return True
-    except Exception:
-        return False
+    return _write_text(path, new_text)
 
 
 def update_icon_palette_index(path: str, species: str, new_idx: int) -> bool:
@@ -203,12 +222,7 @@ def update_icon_palette_index(path: str, species: str, new_idx: int) -> bool:
     )
     if n == 0:
         return False
-    try:
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(before + new_body + after)
-        return True
-    except Exception:
-        return False
+    return _write_text(path, before + new_body + after)
 
 
 # ── Convenience loader for the whole dataset ────────────────────────────────
@@ -229,12 +243,22 @@ class GraphicsDataCache:
         self._dirty_back: set[str] = set()
         self._dirty_elev: set[str] = set()
         self._dirty_icon: set[str] = set()
+        # Special item-use animation positions (sMonPosAttributes). Staged
+        # here like the tables above and written by save_all().
+        from core.special_anim_positions import SpecialAnimPositions
+        self.special_anim = SpecialAnimPositions(project_root)
 
     def load(self) -> None:
         self.front = parse_pic_coords(os.path.join(self.root, FRONT_COORDS_REL))
         self.back = parse_pic_coords(os.path.join(self.root, BACK_COORDS_REL))
         self.elevation = parse_enemy_elevation(os.path.join(self.root, ELEVATION_REL))
         self.icon_idx = parse_icon_palette_indices(os.path.join(self.root, ICON_PAL_IDX_REL))
+        try:
+            self.special_anim.load()
+        except Exception:
+            import logging
+            logging.getLogger("PorySuite.ItemAnimPositions").exception(
+                "special-anim position table failed to load")
 
     def get_front_y(self, species: str) -> int:
         return int(self.front.get(species, {}).get("y_offset", 0))
@@ -280,10 +304,15 @@ class GraphicsDataCache:
         return bool(
             self._dirty_front or self._dirty_back
             or self._dirty_elev or self._dirty_icon
+            or self.special_anim.has_pending_changes()
         )
 
     def save_all(self) -> tuple[int, list[str]]:
-        """Flush pending changes to disk.  Returns (ok_count, errors)."""
+        """Flush pending changes to disk.  Returns (ok_count, errors).
+
+        A species whose write failed stays in its dirty set (and is
+        reported), so the edit is still pending and the next Save retries it.
+        """
         errors: list[str] = []
         ok = 0
         # Front coords
@@ -291,33 +320,38 @@ class GraphicsDataCache:
         for sp in list(self._dirty_front):
             if update_pic_coord_y_offset(path, sp, self.front[sp]["y_offset"]):
                 ok += 1
+                self._dirty_front.discard(sp)
             else:
                 errors.append(f"front:{sp}")
-        self._dirty_front.clear()
         # Back coords
         path = os.path.join(self.root, BACK_COORDS_REL)
         for sp in list(self._dirty_back):
             if update_pic_coord_y_offset(path, sp, self.back[sp]["y_offset"]):
                 ok += 1
+                self._dirty_back.discard(sp)
             else:
                 errors.append(f"back:{sp}")
-        self._dirty_back.clear()
         # Elevation
         path = os.path.join(self.root, ELEVATION_REL)
         for sp in list(self._dirty_elev):
             if update_enemy_elevation(path, sp, self.elevation.get(sp, 0)):
                 ok += 1
+                self._dirty_elev.discard(sp)
             else:
                 errors.append(f"elev:{sp}")
-        self._dirty_elev.clear()
         # Icon palette index
         path = os.path.join(self.root, ICON_PAL_IDX_REL)
         for sp in list(self._dirty_icon):
             if update_icon_palette_index(path, sp, self.icon_idx.get(sp, 0)):
                 ok += 1
+                self._dirty_icon.discard(sp)
             else:
                 errors.append(f"icon:{sp}")
-        self._dirty_icon.clear()
+        # Item animation positions: refused species stay pending and are
+        # reported, so nothing is silently dropped.
+        sa_ok, sa_errors = self.special_anim.save()
+        ok += sa_ok
+        errors.extend(sa_errors)
         return ok, errors
 
 

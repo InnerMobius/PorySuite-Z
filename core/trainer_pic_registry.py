@@ -68,16 +68,16 @@ def derive_names_from_filename(png_filename: str) -> Tuple[str, str, str]:
     """Map a PNG filename to (constant, symbol, base_name).
 
     Conventions matched against vanilla pokefirered:
-      • Constant:  ``TRAINER_PIC_DARK_LINK``       (UPPER_SNAKE_CASE)
-      • Symbol:    ``DarkLink``                    (CamelCase, no separator)
-      • Base name: ``dark_link``                   (snake_case, used in
+      • Constant:  ``TRAINER_PIC_TALL_SAGE``       (UPPER_SNAKE_CASE)
+      • Symbol:    ``TallSage``                    (CamelCase, no separator)
+      • Base name: ``tall_sage``                   (snake_case, used in
                                                     file paths and the
                                                     palette filename)
 
     The base name is derived by stripping the ``.png`` extension and the
     optional trailing ``_front_pic`` suffix from the PNG's basename. So
-    ``dark_link_front_pic.png`` becomes base ``dark_link``, constant
-    ``TRAINER_PIC_DARK_LINK``, symbol ``DarkLink``.
+    ``tall_sage_front_pic.png`` becomes base ``tall_sage``, constant
+    ``TRAINER_PIC_TALL_SAGE``, symbol ``TallSage``.
     """
     base = os.path.basename(png_filename)
     if base.lower().endswith(".png"):
@@ -239,9 +239,9 @@ def add_trainer_pic(
         source_png_path: path to the user's indexed PNG (may be inside or
             outside the project — copied into ``graphics/trainers/front_pics/``
             if not already there).
-        constant: e.g. ``TRAINER_PIC_DARK_LINK``.
-        symbol: e.g. ``DarkLink``.
-        base_name: snake_case base used for file naming, e.g. ``dark_link``.
+        constant: e.g. ``TRAINER_PIC_TALL_SAGE``.
+        symbol: e.g. ``TallSage``.
+        base_name: snake_case base used for file naming, e.g. ``tall_sage``.
             The PNG ends up at ``<base>_front_pic.png`` and the palette at
             ``<base>.pal``.
         coord_size, coord_y_offset: ``MonCoords`` values for this pic.

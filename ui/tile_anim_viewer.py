@@ -1548,8 +1548,12 @@ class TileAnimEditorWidget(QWidget):
         for frame in anim.frames:
             self._load_frame_png(frame.png_path)
 
-        # Determine palette slot
-        pal_slot = anim.palette_hint if anim.palette_hint >= 0 else 0
+        # Determine palette slot. With no hint from the source, show the
+        # tileset palette the frames themselves were drawn with (their PNGs
+        # carry it), not palette 0 — a water animation shown in the grass
+        # palette looks broken even when its frames are right.
+        pal_slot = anim.palette_hint if anim.palette_hint >= 0 else \
+            self._slot_matching_frames()
 
         # Apply selected palette to frames for rendering
         self._loading = True
@@ -1667,6 +1671,19 @@ class TileAnimEditorWidget(QWidget):
         pm = QPixmap(16, 16)
         pm.fill(QColor(255, 0, 255))
         self._frame_pixmaps.append(pm)
+
+    def _slot_matching_frames(self) -> int:
+        """The tileset palette slot equal to the first frame's own colour
+        table (slot 0, the transparent colour, ignored), or 0."""
+        own = self._frames_own_palette()
+        if not own or not any(c != (0, 0, 0) for c in own[1:]):
+            return 0
+        q = [(r & 0xF8, g & 0xF8, b & 0xF8) for (r, g, b) in own[1:16]]
+        for i, pal in enumerate(self._all_palettes or []):
+            if [(r & 0xF8, g & 0xF8, b & 0xF8)
+                    for (r, g, b) in list(pal)[1:16]] == q:
+                return i
+        return 0
 
     def _extract_palette_from_frames(self):
         """Extract palette from the first frame's color table as fallback."""
@@ -2482,9 +2499,12 @@ class TileAnimEditorWidget(QWidget):
         * An RGB/RGBA ``.png`` or a ``.bmp`` is REMAPPED onto the tab's current
           working palette by matching each pixel's colour to the nearest slot
           (fully transparent pixels go to slot 0) — see
-          :meth:`_remap_image_to_palette`. Returns False if there is no usable
-          palette to match against, so the caller can tell the user to load one
-          (matching onto an empty/black palette would silently blacken the frame).
+          :meth:`_remap_image_to_palette`, onto the palette
+          :meth:`_palette_for_import` picks (one holding every colour exactly).
+          Returns False if there is no usable palette to match against, so the
+          caller can tell the user to load one (matching onto an empty/black
+          palette would silently blacken the frame), and None when the user
+          declined to have colours approximated — nothing was written.
         """
         ext = os.path.splitext(src_path)[1].lower()
         img = QImage(src_path)
@@ -2498,9 +2518,114 @@ class TileAnimEditorWidget(QWidget):
         if ext == ".png" and img.format() == QImage.Format.Format_Indexed8:
             shutil.copy2(src_path, dest_png)
             return True
-        return self._remap_image_to_palette(img, dest_png)
+        pal = self._palette_for_import(img, src_path)
+        if pal is None:
+            return None     # the user chose not to approximate
+        return self._remap_image_to_palette(img, dest_png, pal)
 
-    def _remap_image_to_palette(self, img: QImage, dest_png: str) -> bool:
+    # ── which palette an imported RGB image is matched onto ────────────────
+
+    @staticmethod
+    def _image_colours(img: QImage) -> set:
+        """The image's opaque colours, GBA-quantised (5 bits a channel)."""
+        if img.format() != QImage.Format.Format_ARGB32:
+            img = img.convertToFormat(QImage.Format.Format_ARGB32)
+        out = set()
+        for y in range(img.height()):
+            for x in range(img.width()):
+                px = img.pixel(x, y)
+                if ((px >> 24) & 0xFF) < 128:
+                    continue
+                out.add(((px >> 16) & 0xF8, (px >> 8) & 0xF8, px & 0xF8))
+        return out
+
+    @staticmethod
+    def _holds(pal, colours: set) -> bool:
+        have = {(r & 0xF8, g & 0xF8, b & 0xF8) for (r, g, b) in pal}
+        return bool(pal) and colours <= have
+
+    def _frames_own_palette(self) -> List[Color]:
+        """The colour table the animation's first frame PNG carries."""
+        if not self._frame_images:
+            return []
+        out = []
+        for entry in self._frame_images[0].colorTable()[:16]:
+            out.append(clamp_to_gba((entry >> 16) & 0xFF,
+                                    (entry >> 8) & 0xFF, entry & 0xFF))
+        return out
+
+    @staticmethod
+    def _companion_palette(src_path: str) -> List[Color]:
+        """A palette file saved next to the image (``frame.bmp`` +
+        ``frame.pal``): JASC text, 16 x RGBX (64 bytes) or 16 x GBA BGR555
+        (32 bytes). Empty when there is none or it can't be read."""
+        pal_path = os.path.splitext(src_path)[0] + ".pal"
+        if not os.path.isfile(pal_path):
+            return []
+        try:
+            cols = read_jasc_pal(pal_path, max_colors=16)
+        except Exception:
+            cols = None
+        if cols:
+            return list(cols)
+        try:
+            with open(pal_path, "rb") as fh:
+                raw = fh.read()
+        except OSError:
+            return []
+        if len(raw) == 64:
+            return [clamp_to_gba(raw[i], raw[i + 1], raw[i + 2])
+                    for i in range(0, 64, 4)]
+        if len(raw) == 32:
+            out = []
+            for i in range(0, 32, 2):
+                v = raw[i] | (raw[i + 1] << 8)
+                out.append(((v & 31) << 3, ((v >> 5) & 31) << 3,
+                            ((v >> 10) & 31) << 3))
+            return out
+        return []
+
+    def _palette_for_import(self, img: QImage, src_path: str):
+        """The palette to match an RGB image's colours onto.
+
+        The first of these that holds EVERY colour of the image exactly:
+        the palette on screen, the animation's own frames' palette, each of
+        the tileset's palettes, then a ``.pal`` saved beside the image. An
+        exact fit keeps the picture as drawn; matching onto a palette that
+        lacks the colours snaps them to the nearest ones it has (water
+        greens become grass green and the frame looks blank).
+
+        When nothing fits, the user is asked before colours are
+        approximated onto the palette on screen. Returns None if they say
+        no; the palette on screen (possibly unusable — the caller's check
+        handles that) otherwise.
+        """
+        working = list(self._palette_colors or [])
+        colours = self._image_colours(img)
+        candidates = [working, self._frames_own_palette()]
+        candidates += [list(p) for p in (self._all_palettes or [])]
+        candidates.append(self._companion_palette(src_path))
+        for pal in candidates:
+            if any(c != (0, 0, 0) for c in pal[1:]) and self._holds(pal, colours):
+                return pal
+        have = {(r & 0xF8, g & 0xF8, b & 0xF8) for (r, g, b) in working}
+        missing = len(colours - have)
+        if missing and any(c != (0, 0, 0) for c in working[1:]):
+            reply = QMessageBox.question(
+                self, "Colours not in any palette",
+                f"{missing} of this image's {len(colours)} colours are not in "
+                f"the palette shown, the animation's own palette, or any of "
+                f"this tileset's palettes.\n\nThey would be swapped for the "
+                f"nearest colours in the palette shown, which can make the "
+                f"frame look wrong or blank.\n\nImport it anyway?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                return None
+        return working
+
+    def _remap_image_to_palette(self, img: QImage, dest_png: str,
+                                palette: Optional[List[Color]] = None) -> bool:
         """Write *img* into *dest_png* as an indexed PNG whose indices are the
         tab's CURRENT working palette slots, chosen by matching each pixel's
         colour (a fully transparent pixel goes to slot 0).
@@ -2518,7 +2643,7 @@ class TileAnimEditorWidget(QWidget):
         Remapping onto black would silently turn the whole frame black (the exact
         breakage that damaged the flower animation before), so instead we refuse
         and let the caller prompt the user to load the animation's palette."""
-        pal = list(self._palette_colors or [])
+        pal = list(self._palette_colors if palette is None else palette)
         pal = (pal + [(0, 0, 0)] * 16)[:16]
         if not any(c != (0, 0, 0) for c in pal[1:]):
             return False  # nothing but slot-0 to match onto → refuse
@@ -3271,7 +3396,10 @@ class TileAnimEditorWidget(QWidget):
                 return
 
         try:
-            if not self._write_frame_from_source(path, frame.png_path):
+            wrote = self._write_frame_from_source(path, frame.png_path)
+            if wrote is None:
+                return
+            if not wrote:
                 QMessageBox.warning(
                     self, "Palette needed",
                     "This image isn't an indexed PNG, so its colours have to be "
@@ -3353,7 +3481,10 @@ class TileAnimEditorWidget(QWidget):
         _tmp_png = os.path.join(
             tempfile.gettempdir(),
             os.path.splitext(os.path.basename(path))[0] + "_anim.png")
-        if not self._write_frame_from_source(path, _tmp_png):
+        wrote = self._write_frame_from_source(path, _tmp_png)
+        if wrote is None:
+            return
+        if not wrote:
             QMessageBox.warning(
                 self, "Palette needed",
                 "This image isn't an indexed PNG, so its colours have to be "

@@ -74,9 +74,9 @@ def _palettes_dir(root: str) -> str:
 def derive_back_names_from_filename(png_filename: str) -> Tuple[str, str, str]:
     """Map a PNG filename to (constant, symbol, base_name) for a back pic.
 
-      • Constant:  ``TRAINER_BACK_PIC_DARK_LINK``   (UPPER_SNAKE_CASE)
-      • Symbol:    ``DarkLink``                      (CamelCase)
-      • Base:      ``dark_link``                      (snake_case, file naming)
+      • Constant:  ``TRAINER_BACK_PIC_TALL_SAGE``   (UPPER_SNAKE_CASE)
+      • Symbol:    ``TallSage``                      (CamelCase)
+      • Base:      ``tall_sage``                      (snake_case, file naming)
 
     Strips ``.png`` and an optional ``_back_pic`` suffix from the basename.
     """

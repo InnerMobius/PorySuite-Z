@@ -1363,8 +1363,7 @@ def _stringize(cmd_tuple: tuple) -> str:
     pc = None if cmd in _FRIENDLY_NAMES else _project_command(cmd)
     if pc is not None:
         args = _split_args(str(cmd_tuple[1])) if len(cmd_tuple) > 1 else []
-        shown = [_project_value_name(a, pc.params[i][2] if i < len(pc.params)
-                                     else ()) for i, a in enumerate(args)]
+        shown = [_project_arg_name(pc, i, a) for i, a in enumerate(args)]
         return (f'@>{pc.label}: {", ".join(shown)}' if shown
                 else f'@>{pc.label}')
 
@@ -2077,7 +2076,8 @@ class _MessageWidget(_CommandWidget):
 
         # GameTextEdit handles escape codes, $ stripping, char limits,
         # the formatting toolbar, color preview, and right-click insert menu
-        self.text_edit = GameTextEdit(max_chars_per_line=36, max_lines=20)
+        self.text_edit = GameTextEdit(max_chars_per_line=36, max_lines=20,
+                                      mark_overflow=True)
         self.text_edit.setMaximumHeight(120)
         self.text_edit.setPlaceholderText('Message text...')
         self.text_edit.set_eventide_text(text or '')
@@ -7107,7 +7107,18 @@ class _ProjectCommandWidget(_CommandWidget):
         form.setContentsMargins(4, 2, 4, 2)
         for i, (param, label, prefixes) in enumerate(pc.params):
             value = values[i] if i < len(values) else ''
-            if prefixes:
+            kind = pc.kind_of(param.name)
+            if kind == 'object':
+                # The same "which character" picker the built-in movement
+                # commands use: this map's objects, written back as their
+                # real local ids; anything typed (another map's id, a VAR_)
+                # is kept exactly as typed.
+                box = _make_object_combo(value)
+                if not value:
+                    box.setCurrentIndex(-1)
+                    box.setEditText('')
+                getter = box.selected_object
+            elif prefixes:
                 pool: list[str] = []
                 for pfx in prefixes:
                     pool += [c for c in ConstantsManager.with_prefix(pfx)
@@ -7126,7 +7137,9 @@ class _ProjectCommandWidget(_CommandWidget):
                     box.setCurrentIndex(-1)
                     box.setEditText('')
                 getter = box.selected_value
-            kinds = (' or '.join(prefixes) + ' names' if prefixes
+            kinds = ('the characters on this map (or type an id)'
+                     if kind == 'object'
+                     else ' or '.join(prefixes) + ' names' if prefixes
                      else 'a number or one of the project’s constants')
             need = 'Required.' if param.required else (
                 'Optional — leave it empty to use the command’s own default.')
@@ -7174,6 +7187,22 @@ def _project_command(cmd: str):
         logging.getLogger('EVENTide.ProjectCommands').debug(
             'project command lookup failed for %s', cmd, exc_info=True)
         return None
+
+
+def _project_arg_name(pc, i: int, value: str) -> str:
+    """Readable name for argument *i* of project command *pc*."""
+    if i >= len(pc.params):
+        return _project_value_name(value, ())
+    param, _, prefixes = pc.params[i]
+    kind = pc.kind_of(param.name)
+    if kind == 'object':
+        # The same label the picker shows for this map's characters; an id
+        # from elsewhere reads as itself.
+        for raw, label in _OBJECT_CHOICES:
+            if raw == value:
+                return label
+        return _project_value_name(value, ('LOCALID_',))
+    return _project_value_name(value, prefixes)
 
 
 def _project_value_name(value: str, prefixes) -> str:
@@ -12170,9 +12199,9 @@ class EventEditorTab(QWidget):
         return bool(labels & touched)
 
     @staticmethod
-    def _borrowed_compare_key(cmds) -> list:
-        """A borrowed script's commands in the form two versions of it are
-        compared in.
+    def _script_compare_key(cmds) -> list:
+        """A script's commands in the form two versions of it are compared
+        in: what was read at load against what a save would write.
 
         A LABELED message's embedded words are left out: the script file
         only ever holds `message <label>` — the words live in a text file
@@ -12180,8 +12209,10 @@ class EventEditorTab(QWidget):
         before the words are filled in, so comparing them made every
         message-bearing shared script look permanently "changed" and
         rewrote its file (comment/whitespace churn) on every untouched
-        save. An INLINE message (no label) embeds its words in the script
-        line, so those still compare.
+        save. The same holds for a script this map OWNS that shows a message
+        another map owns: it opened as a Raw Page over nothing. An INLINE
+        message (no label) embeds its words in the script line, so those
+        still compare.
         """
         out = []
         for c in cmds or []:
@@ -12204,8 +12235,8 @@ class EventEditorTab(QWidget):
         blocks = self._object_to_save_pages(obj, borrowed_only=True)
         for label, cmds in blocks.items():
             if (label not in base
-                    or self._borrowed_compare_key(cmds)
-                    != self._borrowed_compare_key(base[label])):
+                    or self._script_compare_key(cmds)
+                    != self._script_compare_key(base[label])):
                 out[label] = cmds
         return out
 
@@ -12264,7 +12295,8 @@ class EventEditorTab(QWidget):
                        for ent in missing_entries):
                     continue  # defining a missing script is the fix
                 return True  # would mint a label that is not on disk
-            if [tuple(c) for c in (cmds or [])] != baseline[label]:
+            if (self._script_compare_key(cmds)
+                    != self._script_compare_key(baseline[label])):
                 return True
         return False
 
@@ -12455,10 +12487,10 @@ class EventEditorTab(QWidget):
         back as the file reads becomes a Raw Page. Detection is empirical
         (compare what Save would write against the load baseline), never a
         guess about which commands look 'advanced'. In vanilla FireRed
-        this catches 18 of 2572 events (harbor sailors, prize clerks, a
-        few guards). It was 62 until scripts owned by another map were
-        loaded: 44 of those were only "raw" because their script had never
-        been read, and showed an empty box."""
+        this catches 8 of 2572 events (a door guard, a few townspeople).
+        It was 62 until scripts owned by another map were loaded, and 18
+        until a message borrowed from another map stopped counting as a
+        difference."""
         n = 0
         for obj in self._objects:
             if obj.get('_event_type') == 'map_script':
@@ -19752,8 +19784,9 @@ class EventEditorTab(QWidget):
         pages = obj.get('_pages', [])
         if not (0 <= self._current_page_idx < len(pages)):
             return
-        cmds = [c for c in pages[self._current_page_idx].get('commands', [])
-                if c and c[0] != '_label_marker']
+        cmds = self._own_template_texts(
+            c for c in pages[self._current_page_idx].get('commands', [])
+            if c and c[0] != '_label_marker')
         if not cmds:
             QMessageBox.information(
                 self, 'Save Template',
@@ -19835,6 +19868,36 @@ class EventEditorTab(QWidget):
     #: every event made from it would share one flag and they would all vanish
     #: together the first time any of them fired.
     TEMPLATE_UNUSED_FLAG = '$UNUSED_FLAG$'
+
+    def _own_template_texts(self, cmds) -> list:
+        """A template's messages, freed from the text label they came with.
+
+        A template stores each message's words AND the label those words had
+        on the map it was built on. The label belongs to that one place: kept,
+        every event made from the template showed whatever that label says now
+        (the template's own words were ignored), and rewording one reworded
+        them all. Without it the words are the template's, and Save gives
+        each event its own label in its own map's text file.
+
+        Kept as they are: a project-wide text (``data/text/``) whose words the
+        template did not change, a label stored without words (nothing to make
+        a copy from), and braille (its text cannot be written without one).
+        """
+        from eventide.backend.eventide_utils import _strip_braille_prefix
+        one_place = (set(getattr(self, '_local_text_labels', ()) or ())
+                     | set(getattr(self, '_external_text_files', ()) or ()))
+        out = []
+        for cmd in cmds:
+            c = tuple(cmd)
+            if (c and c[0] == 'message' and len(c) > 2 and c[1] and c[2]
+                    and not (len(c) > 4 and c[4] == 'braille')):
+                shared = self._texts.get(c[1])
+                common = (shared is not None and c[1] not in one_place
+                          and _strip_braille_prefix(shared) == c[2])
+                if not common:
+                    c = (c[0], None) + c[2:]
+            out.append(c)
+        return out
 
     def _fill_template_flag(self, name, cmds, props, title):
         """Swap ``$UNUSED_FLAG$`` for one real unused flag.
@@ -20026,6 +20089,7 @@ class EventEditorTab(QWidget):
         if filled is None:
             return
         cmds, _, chosen = filled
+        cmds = self._own_template_texts(cmds)
         cmds = self._fill_template_params(name, cmds, 'Insert Template')
         if cmds is None:
             self._mw.log_message(
@@ -20120,6 +20184,7 @@ class EventEditorTab(QWidget):
         if filled is None:
             return
         cmds, props, chosen = filled
+        cmds = self._own_template_texts(cmds)
         cmds = self._fill_template_params(name, cmds, 'Apply Template')
         if cmds is None:
             self._mw.log_message(
@@ -21828,8 +21893,8 @@ class EventEditorTab(QWidget):
                             and _label not in dangling_entries):
                         del save_pages[_label]
                     continue
-                _now = [tuple(c) for c in (save_pages[_label] or [])]
-                if _now == baseline[_label]:
+                if (self._script_compare_key(save_pages[_label])
+                        == self._script_compare_key(baseline[_label])):
                     del save_pages[_label]
                 elif _label not in touched:
                     del save_pages[_label]

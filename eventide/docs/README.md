@@ -91,8 +91,8 @@ on Route 22); the editor does the stacking.
   one and back.
 
 **Raw Pages.** A script the editor cannot rebuild exactly as the file has it opens as a Raw Page: the script
-text as written, plus an **Edit Raw Code** button. Under 1% of stock FireRed's events load this way (harbor
-sailors, prize clerks, a few guards). Position, graphic and the other properties stay editable.
+text as written, plus an **Edit Raw Code** button. Well under 1% of stock FireRed's events load this way
+(a door guard, a few townspeople). Position, graphic and the other properties stay editable.
 Removing a block in a raw edit asks first, and a block that something else still uses is kept.
 
 **Scripts that live in another file.** An event can run a script that another map's `scripts.inc` or a shared
@@ -232,6 +232,13 @@ proper command instead, with a name, a description, a place in **Add Command**, 
   the project's own treasure ids). A label can come first, before a `|`. A setting with no `param` line gets the
   ordinary value picker. A required setting must be picked before the dialog will close, and an optional one left
   empty uses the macro's own default.
+- **A setting that names a character**: instead of prefixes, write `@object` after the `|`, for example
+  `@ eventide param who: Character | @object`. That setting then gets the same "which character?" box the built-in
+  movement commands use: *This event*, *The player*, and every character on the map you are editing, listed by who
+  they are. What is saved is the character's real local id (a `LOCALID_` name or a number), and switching maps
+  switches the list. An id from another map, a number or a variable that is not in the list is kept exactly as
+  written. An `@` word EVENTide does not know is ignored, so the setting falls back to its prefixes or the plain
+  value picker.
 
 These are comments, so the build never sees them. The command list then reads `@>Give Treasure: Nugget`.
 
@@ -267,6 +274,9 @@ A `message` command saved in a **My Templates** entry can leave its label blank.
 `<Map>_Text_<n>`, picking a number that is not already taken, and writes the text into the map's `text.inc`.
 That means one template can be applied to several events on the same map without their text labels colliding —
 each gets its own, and each is edited in the normal Show Message dialog with the usual line-limit counter.
+
+A message that does carry a label works the same way: the words stored in the template are used, and each event
+gets its own copy in its own map's `text.inc`. Only a project-wide text from `data/text/` keeps its shared label.
 
 Templates can also carry `$UNUSED_FLAG$`, which is swapped for a real spare flag each time the template is
 applied.

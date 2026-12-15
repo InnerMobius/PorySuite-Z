@@ -95,3 +95,76 @@ def test_constant_picker_returns_the_canonical_var(qapp):
     assert picker.selected_constant() == 'MY_STORY_COUNTER'
     picker.deleteLater()
     qapp.processEvents()
+
+
+def test_a_numbered_var_typed_by_hand_is_not_called_a_mistake(qapp):
+    """'VAR_402B' typed for VAR_0x402B used to turn the box red with "is not
+    one of this project's VAR_… names" — while Save quietly wrote the right
+    name. The note and the save must agree."""
+    from eventide.ui.widgets import ConstantPicker
+    picker = ConstantPicker(['VAR_STARTER_MON'], prefix='VAR_')
+    for typed in ('VAR_402C', '402c', '0x402C', 'var_0x402c'):
+        picker.setEditText(typed)
+        assert picker.invalid_reason() is None, typed
+        assert picker.selected_constant() == 'VAR_0x402C', typed
+    # A real typo is still pointed out.
+    picker.setEditText('VAR_STARTR_MON')
+    assert picker.invalid_reason()
+    picker.deleteLater()
+    qapp.processEvents()
+
+
+def test_leaving_the_box_shows_the_real_spelling(qapp):
+    from eventide.ui.widgets import ConstantPicker
+    picker = ConstantPicker(['VAR_STARTER_MON'], prefix='VAR_')
+    le = picker.lineEdit()
+    le.setText('VAR_402c')
+    le.setModified(True)
+    le.editingFinished.emit()
+    assert picker.currentText() == 'VAR_0x402C'
+    picker.deleteLater()
+    qapp.processEvents()
+
+
+def test_a_displayed_value_is_never_rewritten(qapp):
+    """Looking is not editing: a stored spelling the user did not type over
+    stays exactly as it is."""
+    from eventide.ui.widgets import ConstantPicker
+    picker = ConstantPicker(['VAR_STARTER_MON'], prefix='VAR_')
+    picker.set_constant('var_0x402c')
+    picker.lineEdit().editingFinished.emit()
+    assert picker.currentText() == 'var_0x402c'
+    picker.deleteLater()
+    qapp.processEvents()
+
+
+def test_an_unknown_number_is_still_flagged(qapp, monkeypatch):
+    """A number the headers do not define is reported, not silently
+    accepted: the build would reject it."""
+    from eventide.ui.widgets import ConstantPicker
+    picker = ConstantPicker(['VAR_STARTER_MON'], prefix='VAR_')
+    picker.setEditText('VAR_4999')
+    assert picker.invalid_reason()
+    picker.deleteLater()
+    qapp.processEvents()
+
+
+def test_typing_part_of_a_number_offers_the_numbered_vars(qapp):
+    """The scroll list leaves VAR_0x… out, but typing '402' or '402B' must
+    suggest them so they can be picked instead of spelled out."""
+    from eventide.ui.widgets import ConstantPicker
+    picker = ConstantPicker(['VAR_STARTER_MON'], prefix='VAR_')
+    # Not in the scroll list...
+    assert picker.findText('0x402C  (VAR_0x402C)') < 0
+    comp = picker.completer()
+    for typed in ('402', '402c', '0x402C'):
+        comp.setCompletionPrefix(typed)
+        found = [comp.completionModel().index(i, 0).data()
+                 for i in range(comp.completionCount())]
+        assert '0x402C  (VAR_0x402C)' in found, (typed, found)
+    # ...and picking the suggestion gives the real constant, with no warning.
+    picker.setEditText('0x402C  (VAR_0x402C)')
+    assert picker.selected_constant() == 'VAR_0x402C'
+    assert picker.invalid_reason() is None
+    picker.deleteLater()
+    qapp.processEvents()

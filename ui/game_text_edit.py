@@ -615,6 +615,31 @@ def display_char_count(line: str) -> int:
     return len(clean)
 
 
+def overflow_start(line: str, max_cpl: int) -> Optional[int]:
+    """Index in *line* of the first character past *max_cpl*, or None.
+
+    Counts the way ``display_char_count`` does: ``{COMMAND}`` tokens and a
+    ``\\l`` break take no columns, so the mark starts at the character the
+    counter calls number ``max_cpl + 1``.
+    """
+    if display_char_count(line) <= max_cpl:
+        return None
+    n = i = 0
+    while i < len(line):
+        m = _COMMAND_RE.match(line, i)
+        if m:
+            i = m.end()
+            continue
+        if line.startswith("\\l", i):
+            i += 2
+            continue
+        n += 1
+        if n > max_cpl:
+            return i
+        i += 1
+    return None
+
+
 # ── Counter HTML rendering ─────────────────────────────────────────────────
 
 
@@ -776,8 +801,13 @@ class GameTextEdit(QWidget):
         parent: QWidget | None = None,
         show_toolbar: bool = True,
         lines_per_page: int = DEFAULT_LINES_PER_PAGE,
+        mark_overflow: bool = False,
     ):
         super().__init__(parent)
+        # Opt-in: tint the characters past the per-line limit red. Drawn as
+        # an overlay (extra selections), never written into the document, so
+        # it can never reach the saved text or its colour tokens.
+        self._mark_overflow = mark_overflow
         self._max_cpl = max_chars_per_line
         self._max_lines = max_lines
         # How many lines this window shows at once — drives the counter's
@@ -1074,6 +1104,34 @@ class GameTextEdit(QWidget):
             _build_counter_html(lines, self._max_cpl, self._max_lines,
                                 self._lines_per_page)
         )
+        if self._mark_overflow:
+            self._refresh_overflow_marks(lines)
+
+    #: Same red as the per-line limit marking elsewhere; white letters so the
+    #: marked text stays readable on it.
+    _OVERFLOW_BG = "#7f1d1d"
+    _OVERFLOW_FG = "#ffffff"
+
+    def _refresh_overflow_marks(self, lines: list[str]) -> None:
+        doc = self._edit.document()
+        sels = []
+        for i, line in enumerate(lines):
+            start = overflow_start(line, self._max_cpl)
+            if start is None:
+                continue
+            block = doc.findBlockByNumber(i)
+            cur = QTextCursor(block)
+            cur.setPosition(block.position() + start)
+            cur.setPosition(block.position() + len(line),
+                            QTextCursor.MoveMode.KeepAnchor)
+            sel = QTextEdit.ExtraSelection()
+            fmt = QTextCharFormat()
+            fmt.setBackground(QColor(self._OVERFLOW_BG))
+            fmt.setForeground(QColor(self._OVERFLOW_FG))
+            sel.format = fmt
+            sel.cursor = cur
+            sels.append(sel)
+        self._edit.setExtraSelections(sels)
 
 
 # ── attach_game_text_ui (legacy — pre-existing API) ────────────────────────

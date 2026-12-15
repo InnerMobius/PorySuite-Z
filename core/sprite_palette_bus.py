@@ -333,6 +333,28 @@ class SpritePaletteBus(QObject):
             self._cache[(CAT_ITEM_ICON, key)] = list(colors)
         return list(colors)
 
+    def ensure_item_palette_file(self, pal_path: str,
+                                 item_slug: str = "") -> List[Color]:
+        """Resolve an item icon palette from the palette's OWN .pal file.
+
+        For icons whose palette is named differently from the icon - every
+        TM/HM disc shares ``tm_hm.png`` but takes a per-type palette such as
+        ``fighting_tm_hm.pal`` - so the icon path cannot name it. Cached under
+        *item_slug* (the palette file's stem, matching
+        :meth:`ensure_item_palette`) or, without one, the .pal path.
+        """
+        key = item_slug or pal_path
+        pal = self.get_palette(CAT_ITEM_ICON, key)
+        if pal is not None:
+            return pal
+        if not pal_path or not os.path.isfile(pal_path):
+            return []
+        from ui.palette_utils import read_jasc_pal
+        colors = read_jasc_pal(pal_path, 16) or []
+        if colors:
+            self._cache[(CAT_ITEM_ICON, key)] = list(colors)
+        return list(colors)
+
     # ── Icon palette (shared 0/1/2) ──────────────────────────────────
 
     def set_icon_palette(self, idx: int, colors: List[Color]) -> None:

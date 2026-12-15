@@ -45,6 +45,20 @@ class EncounterRecord:
     max_level: int
     slot_count: int = 1     # how many slots this species occupies
     _table_id: str = ""     # internal: base_label for merge disambiguation
+    # Time-of-day tables (the Wild Encounters tab's per-phase split): the
+    # phases this species appears in, and every phase the table has. Both
+    # empty for an ordinary table, which means "at any time".
+    times: tuple = ()
+    all_times: tuple = ()
+
+    def time_note(self) -> str:
+        """'Morning, Day' when the species only appears at some times of day,
+        '' when it appears at any time."""
+        if not self.times or set(self.times) >= set(self.all_times):
+            return ""
+        order = {t: i for i, t in enumerate(self.all_times)}
+        shown = sorted(self.times, key=lambda t: order.get(t, len(order)))
+        return ", ".join(t.replace("_", " ").title() for t in shown)
 
 
 @dataclass
@@ -216,18 +230,35 @@ def load_encounter_database(project_root: str) -> EncounterDatabase:
                 if not method_data or not isinstance(method_data, dict):
                     continue
 
-                mons = method_data.get("mons", [])
-                if not mons:
-                    continue
-
-                if method_key == "fishing_mons" and fishing_groups:
-                    _process_fishing(
-                        result, mons, fishing_groups,
-                        location, map_const, base_label)
+                # A table split by time of day keeps its creatures in one
+                # list per phase; its own "mons" is then only a placeholder.
+                phases = method_data.get("time_of_day")
+                if isinstance(phases, list) and phases:
+                    names = tuple(str(ph.get("phase", ""))
+                                  for ph in phases if isinstance(ph, dict))
+                    tables = [(str(ph.get("phase", "")), ph.get("mons") or [],
+                               names)
+                              for ph in phases if isinstance(ph, dict)]
                 else:
-                    _process_method(
-                        result, mons, method_display,
-                        location, map_const, base_label)
+                    tables = [("", method_data.get("mons", []), ())]
+
+                for phase, mons, all_phases in tables:
+                    if not mons:
+                        continue
+                    start = {k: len(v) for k, v in result.items()}
+                    if method_key == "fishing_mons" and fishing_groups:
+                        _process_fishing(
+                            result, mons, fishing_groups,
+                            location, map_const, base_label)
+                    else:
+                        _process_method(
+                            result, mons, method_display,
+                            location, map_const, base_label)
+                    if phase:
+                        for k, v in result.items():
+                            for r in v[start.get(k, 0):]:
+                                r.times = (phase,)
+                                r.all_times = all_phases
 
     # Sort each species' encounters: by location name, then method
     db = EncounterDatabase()
@@ -318,6 +349,7 @@ def _merge_records(records: List[EncounterRecord]) -> List[EncounterRecord]:
             existing.min_level = min(existing.min_level, r.min_level)
             existing.max_level = max(existing.max_level, r.max_level)
             existing.slot_count += r.slot_count
+            _merge_times(existing, r)
         else:
             per_table[key] = EncounterRecord(
                 location=r.location,
@@ -326,6 +358,8 @@ def _merge_records(records: List[EncounterRecord]) -> List[EncounterRecord]:
                 min_level=r.min_level,
                 max_level=r.max_level,
                 slot_count=r.slot_count,
+                times=r.times,
+                all_times=r.all_times,
             )
 
     # Phase 2: merge across floors/versions by display location
@@ -337,6 +371,7 @@ def _merge_records(records: List[EncounterRecord]) -> List[EncounterRecord]:
             existing.min_level = min(existing.min_level, r.min_level)
             existing.max_level = max(existing.max_level, r.max_level)
             existing.slot_count = max(existing.slot_count, r.slot_count)
+            _merge_times(existing, r)
         else:
             merged[key] = EncounterRecord(
                 location=r.location,
@@ -345,5 +380,17 @@ def _merge_records(records: List[EncounterRecord]) -> List[EncounterRecord]:
                 min_level=r.min_level,
                 max_level=r.max_level,
                 slot_count=r.slot_count,
+                times=r.times,
+                all_times=r.all_times,
             )
     return list(merged.values())
+
+
+def _merge_times(into: EncounterRecord, other: EncounterRecord) -> None:
+    """Combine the time-of-day phases of two records for one place/method.
+    Either one being "any time" makes the result "any time"."""
+    if not into.times or not other.times:
+        into.times, into.all_times = (), ()
+        return
+    into.times = tuple(dict.fromkeys(into.times + other.times))
+    into.all_times = tuple(dict.fromkeys(into.all_times + other.all_times))

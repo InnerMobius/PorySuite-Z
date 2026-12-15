@@ -3,9 +3,10 @@
 docs/EVENTIDE_PAGES_REDESIGN_PLAN.md Phase 3. Detection is empirical: an
 event whose normally-built pages would save differently from the file
 becomes a Raw Page (in vanilla FireRed that was 61 of 2572 events when this
-was written and is 18 since 2026-11-30, when scripts another map owns
-started loading as ordinary events instead of as empty Raw Pages — harbor
-sailors, prize clerks, a few guards). A Raw Page shows the ON-DISK script text with a plain-English
+was written; 18 from 2026-11-30, when scripts another map owns started
+loading as ordinary events instead of as empty Raw Pages; and 8 since
+2026-12-15, when a script that merely SHOWS another map's message — the
+harbor sailors — stopped counting as one). A Raw Page shows the ON-DISK script text with a plain-English
 explanation; the only edit path is the validating Raw Code editor, whose
 accepted text is spliced into scripts.inc byte-for-byte as typed.
 
@@ -524,11 +525,22 @@ def _load_vanilla(qapp, tmp_path, monkeypatch, map_name):
 
 
 @requires_vanilla
-def test_vanilla_harbor_sailor_is_a_raw_page(qapp, tmp_path, monkeypatch):
-    """One of the vanilla events the pipeline can't round-trip."""
+def test_vanilla_harbor_sailor_is_an_ordinary_event(qapp, tmp_path,
+                                                    monkeypatch):
+    """Was a Raw Page until 2026-12-15 only because its goodbye line is a
+    message another map owns. Nothing in it is beyond the command list."""
     tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, 'OneIsland_Harbor')
+    obj = next(o for o in tab._objects
+               if o.get('script') == 'OneIsland_Harbor_EventScript_Sailor')
+    assert not obj.get('_raw_mode')
+
+
+@requires_vanilla
+def test_vanilla_door_guard_is_a_raw_page(qapp, tmp_path, monkeypatch):
+    """One of the vanilla events the pipeline can't round-trip."""
+    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, 'SaffronCity')
     obj = next((o for o in tab._objects
-                if o.get('script') == 'OneIsland_Harbor_EventScript_Sailor'),
+                if o.get('script') == 'SaffronCity_EventScript_DoorGuardGrunt'),
                None)
     assert obj is not None and obj.get('_raw_mode')
     i = tab._objects.index(obj)
@@ -536,7 +548,7 @@ def test_vanilla_harbor_sailor_is_a_raw_page(qapp, tmp_path, monkeypatch):
     tab._display_object(i)
     tab._loading = False
     assert tab._right_stack.currentIndex() == 2
-    assert 'OneIsland_Harbor_EventScript_Sailor::' in \
+    assert 'SaffronCity_EventScript_DoorGuardGrunt::' in \
         tab._raw_view.toPlainText()
 
 
@@ -589,8 +601,8 @@ def test_vanilla_raw_events_survive_selection_and_save(qapp, tmp_path,
         return out
 
     shared_before = _shared_state()
-    for map_name in ('OneIsland_Harbor', 'SixIsland_DottedHole_B1F',
-                     'TrainerTower_2F', 'Route16'):
+    for map_name in ('SaffronCity', 'SixIsland_DottedHole_B1F',
+                     'TrainerTower_2F', 'ViridianCity'):
         tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, map_name)
         before = {n: (d / n).read_bytes()
                   for n in ('scripts.inc', 'text.inc', 'map.json')

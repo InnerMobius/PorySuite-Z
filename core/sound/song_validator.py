@@ -50,16 +50,72 @@ def _project_root_from_path(s_path: Optional[str]) -> Optional[str]:
     return s_path[:idx].rstrip('\\/') or None
 
 
+def _code_parts(lines: list[str]) -> list[str]:
+    """Each line with its assembler comments removed, so checks that look for
+    tokens only see what the assembler reads. ARM GNU ``as`` treats ``@`` as
+    the start of a comment anywhere on a line, ``#`` as one at the start of a
+    line, and ``/* ... */`` as a block comment that may span lines. Text inside
+    double quotes (``.include "MPlayDef.s"``) is kept as is.
+
+    Without this, comment text that merely looks like a velocity was rejected:
+    the ``@ song-guard v1 ...`` record PorySuite writes on line 1 of every
+    protected song made every exported song fail "Replace with .s File"
+    (BUGS.md, 2026-12-04, owner-authorized fix)."""
+    out: list[str] = []
+    in_block = False
+    for ln in lines:
+        if not in_block and ln.lstrip().startswith('#'):
+            out.append('')
+            continue
+        code: list[str] = []
+        i, n, in_str = 0, len(ln), False
+        while i < n:
+            ch = ln[i]
+            if in_block:
+                if ln.startswith('*/', i):
+                    in_block = False
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if in_str:
+                code.append(ch)
+                if ch == '\\' and i + 1 < n:
+                    code.append(ln[i + 1])
+                    i += 2
+                    continue
+                if ch == '"':
+                    in_str = False
+                i += 1
+                continue
+            if ch == '"':
+                in_str = True
+            elif ch == '@':
+                break
+            elif ln.startswith('/*', i):
+                in_block = True
+                code.append(' ')
+                i += 2
+                continue
+            code.append(ch)
+            i += 1
+        out.append(''.join(code))
+    return out
+
+
 def validate_s_text(text: str, song_label: str) -> list[str]:
     """Validate the GENERATED .s text. Returns a list of error strings."""
     errors: list[str] = []
     lines = text.split('\n')
+    code_lines = _code_parts(lines)
 
     # 1. Velocity tokens must be exactly 3 digits (v053, not v53). `\bv\d+\b`
     #    won't match `c_v+64` or `reverb` (the `v` there isn't on a word
     #    boundary / isn't followed by digits), so this is false-positive safe.
-    for i, ln in enumerate(lines, 1):
-        for mo in re.finditer(r'\bv(\d+)\b', ln):
+    #    Only the code part of each line is checked: comments (the song-guard
+    #    record `@ song-guard v1 ...`, `@ v1 notes`) are not assembled.
+    for i, (ln, code) in enumerate(zip(lines, code_lines), 1):
+        for mo in re.finditer(r'\bv(\d+)\b', code):
             if len(mo.group(1)) != 3:
                 errors.append(
                     f"line {i}: velocity 'v{mo.group(1)}' is not 3 digits "

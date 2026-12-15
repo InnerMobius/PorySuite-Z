@@ -890,6 +890,23 @@ def _trim_rematch_trainers(trainers: list[str]) -> list[str]:
     return out
 
 
+def _map_const_for_folder(root: str, folder: str) -> str:
+    """Return the map's MAP_ constant as its own map.json declares it.
+
+    Never derive it by upper-casing the folder name: ``PalletTown`` is
+    ``MAP_PALLET_TOWN``, and a made-up constant breaks the game's build.
+    Returns "" when map.json is missing, unreadable or names no constant."""
+    import json
+    path = os.path.join(root, "data", "maps", folder, "map.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            const = json.load(f).get("id")
+    except Exception as exc:
+        log.warning("_map_const_for_folder %s: %s", folder, exc)
+        return ""
+    return const if isinstance(const, str) else ""
+
+
 def _write_rematch_table(raw_lines: list[str], entries: list[dict]) -> list[str]:
     """Return vs_seeker.c with sRematches[] updated to *entries*, in place.
 
@@ -3977,8 +3994,8 @@ class TrainersTabWidget(QWidget):
         self.changed.emit()
 
     def _find_trainer_map(self, trainer_const: str) -> str:
-        """Find which map contains this trainer's trainerbattle command.
-        Searches all data/maps/*/scripts.inc for the trainer constant."""
+        """Return the MAP_ constant of the map whose scripts.inc names this
+        trainer, or "" when no map does."""
         maps_dir = os.path.join(self._project_root, "data", "maps")
         if not os.path.isdir(maps_dir):
             return ""
@@ -3988,10 +4005,13 @@ class TrainersTabWidget(QWidget):
                 continue
             try:
                 with open(scripts_path, encoding="utf-8", errors="replace") as f:
-                    if trainer_const in f.read():
-                        return f"MAP_{map_name.upper()}"
+                    found = trainer_const in f.read()
             except Exception:
                 continue
+            if found:
+                const = _map_const_for_folder(self._project_root, map_name)
+                if const:
+                    return const
         return ""
 
     def _on_add_to_rematch(self, trainer_const: str):

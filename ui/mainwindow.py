@@ -749,6 +749,12 @@ QTabBar::tab:hover:!selected {
             self.graphics_tab_widget.modified.connect(
                 self._on_species_field_edited
             )
+            self.graphics_tab_widget.item_anim_positions_applied.connect(
+                self._on_item_anim_positions_applied
+            )
+            self.graphics_tab_widget.set_species_navigation(
+                self._item_anim_species_list, self._item_anim_front_path
+            )
             self.ui.tab_pokemon_graphics_grid.addWidget(
                 self.graphics_tab_widget, 0, 0, 1, 1
             )
@@ -10997,6 +11003,48 @@ QTabBar::tab:hover:!selected {
                 )
         except Exception:
             pass
+
+    def _item_anim_species_list(self):
+        """[(SPECIES_CONST, name)] in the species tree's order, for the
+        Item Animation Positions window's Previous/Next navigation."""
+        out = []
+        tree = getattr(self.ui, "tree_pokemon", None)
+        if tree is None:
+            return out
+        for i in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(i)
+            const = item.text(1)
+            if const and const.startswith("SPECIES_") and const != "SPECIES_NONE":
+                out.append((const, item.text(0) or const))
+        return out
+
+    def _item_anim_front_path(self, species: str) -> str:
+        try:
+            return self.source_data.get_species_image_path(
+                species, "frontPic") or ""
+        except Exception:
+            return ""
+
+    def _on_item_anim_positions_applied(self, species_list):
+        """The Item Animation Positions window staged values for several
+        species at once: mark each one's tree row, the Pokemon section dot
+        and the title-bar asterisk, like any other species field edit."""
+        if not species_list:
+            return
+        try:
+            self.setWindowModified(True)
+            self.sectionDirtyChanged.emit("species", True)
+        except Exception:
+            pass
+        tree = getattr(self.ui, "tree_pokemon", None)
+        if tree is None:
+            return
+        for sp in species_list:
+            try:
+                self._mark_list_item_dirty(tree, True, match_col=1,
+                                           match_value=sp)
+            except Exception:
+                pass
 
     # Amber stylesheet applied to a starter groupbox when it has unsaved edits.
     _STARTER_DIRTY_SS = (

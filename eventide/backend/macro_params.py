@@ -83,6 +83,14 @@ class MacroParam:
 #            prefix's names are offered in one searchable dropdown. A
 #            parameter with no line gets a plain value box. An optional label
 #            can come first, before a bar: `param item: Reward | ITEM_`.
+#            Instead of prefixes, a parameter can name one of the editor's own
+#            pickers with an `@` word (see PARAM_KINDS):
+#                @ eventide param who: Character | @object
+#            `@object` is the "which character on this map" picker the
+#            built-in movement commands use: it lists the objects of the map
+#            being edited and writes back their real local ids. An `@` word
+#            the editor does not know is ignored, and the parameter falls back
+#            to its prefixes or a plain value box.
 #
 # These are comments, so the build never sees them, and a project that writes
 # none loses nothing.
@@ -92,19 +100,32 @@ _ANNOT_RE = re.compile(
     r"(?P<val>.*?)\s*$", re.I)
 
 
+# The editor pickers a `param` line can ask for with an `@` word.
+#   object  a character (object event) on the map being edited, by local id
+PARAM_KINDS = ("object",)
+
+
 class ProjectCommand:
     """A project macro that described itself for the editor."""
 
-    __slots__ = ("name", "label", "section", "help", "params")
+    __slots__ = ("name", "label", "section", "help", "params", "kinds")
 
     def __init__(self, name: str, label: str, section: str, help_: str,
-                 params: List[Tuple[MacroParam, str, Tuple[str, ...]]]):
+                 params: List[Tuple[MacroParam, str, Tuple[str, ...]]],
+                 kinds: Optional[Dict[str, str]] = None):
         self.name = name
         self.label = label
         self.section = section
         self.help = help_
         # (parameter, label shown beside its box, constant prefixes)
         self.params = params
+        # parameter name -> editor picker (one of PARAM_KINDS), for the
+        # parameters that asked for one with an `@` word
+        self.kinds: Dict[str, str] = dict(kinds or {})
+
+    def kind_of(self, param_name: str) -> str:
+        """The editor picker this parameter asked for, or ''."""
+        return self.kinds.get(param_name, "")
 
 
 _CMD_CACHE: Dict[str, Dict[str, ProjectCommand]] = {}
@@ -139,15 +160,25 @@ def _parse_project_commands(root_dir: str) -> Dict[str, ProjectCommand]:
             if m and notes.get("name"):
                 name = m.group("name")
                 params = []
+                kinds: Dict[str, str] = {}
                 for p in macros.get(name, []):
                     spec = notes.get(f"param {p.name.lower()}", "")
                     label, _, prefixes = spec.rpartition("|")
                     label = label.strip() or p.name.replace("_", " ").title()
-                    pfx = tuple(x for x in re.split(r"[\s,]+", prefixes) if x)
+                    words = [x for x in re.split(r"[\s,]+", prefixes) if x]
+                    pfx = tuple(x for x in words if not x.startswith("@"))
+                    for w in words:
+                        if not w.startswith("@"):
+                            continue
+                        if w[1:].lower() in PARAM_KINDS:
+                            kinds.setdefault(p.name, w[1:].lower())
+                        else:
+                            _log.debug("macro %s, param %s: unknown picker %s "
+                                       "ignored", name, p.name, w)
                     params.append((p, label, pfx))
                 out.setdefault(name, ProjectCommand(
                     name, notes["name"], notes.get("section", ""),
-                    notes.get("help", ""), params))
+                    notes.get("help", ""), params, kinds))
             notes = {}
     _log.debug("found %d described project commands under %s",
                len(out), root_dir)

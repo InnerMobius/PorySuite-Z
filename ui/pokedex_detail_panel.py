@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 
 from PyQt6.QtCore import Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPen, QPixmap
+from PyQt6.QtGui import QFont, QImage, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QDoubleSpinBox, QFormLayout, QFrame, QGroupBox,
     QHBoxLayout, QLabel, QLineEdit, QPushButton,
@@ -44,39 +44,23 @@ def _lbs_to_hg(lbs: float) -> int:
     return round(float(lbs) * 4536 / 1000)
 
 
-# ── size-comparison derivation constants (see docs/POKEDEX_SIZE_FACTS.md) ──────
-# THE MODEL (scale drives height):
-#   The monster's Pokémon Scale is the ONE user input. Height is a READ-ONLY output
-#   derived live from it. The player is a FIXED 4'7" (14 dm) sprite: it stays full
-#   size while the monster still fits the 64px box, and SHRINKS + drops only once the
-#   user grows the monster PAST the box. A short monster (small art) just grows and
-#   never shrinks the player — the player shrinks solely because the box can't hold a
-#   bigger monster, so the whole scene scales down and the shorter player with it.
-#
-# On-screen art height = OCCUPIED art px × 256 / scale (GBA affine scale is INVERSE:
-# 256 = natural size; a bigger scale number draws SMALLER). So:
-#   monster on-screen  = mon_occ    × 256 / pokemonScale
-#   player  on-screen  = player_occ × 256 / trainerScale
-# Measured anchor (docs/POKEDEX_SIZE_FACTS.md): the player front pic art is 55 px
-# tall and the player is 14 dm ⇒ the height any monster reads as is
-#   height_dm = 14 × (monster on-screen px) / (player_occ px at full size).
-_NAT_SCALE           = 256    # native GBA affine scale (art drawn 1:1)
-_BOX_PX              = 64      # OAM frame: art bigger than this clips, so it's the limit
-_PLAYER_GROUND_C     = 24     # engine ground line G≈128 screen-Y, minus sprite y=104
-_PLAYER_FEET_K       = 26     # Link's foot texture row ≈58 of 64 (row - 32)
-_PLAYER_HEIGHT_DM    = 14     # fixed 4'7" reference player (never changes)
-_TRAINER_SCALE_FLOOR = 256    # player drawn full-size while the monster is at/under natural
-_SCALE_CEIL          = 65535  # u16 ceiling for either scale
-_PLAYER_MIN_DISP_PX  = 10     # giant clamp: player never shrinks below ~10px on screen
-# trainerOffset = 24 - 26 × 256 / trainerScale — regressed from the vanilla
-# gPokedexEntries table (RMSE 1.31 over 26 mons); the player is grounded on a fixed
-# engine line so its offset is a function of its own scale alone.
-_PLAYER_OCC_PX_FALLBACK = 55  # measured red/leaf front pic occupied height
-_MON_OCC_PX_FALLBACK    = 64  # if a mon PNG can't be measured, assume full frame
+# ── size comparison ──────────────────────────────────────────────────────────
+# The four per-entry values (pokemonScale, pokemonOffset, trainerScale,
+# trainerOffset) are edited exactly as stored. `core.pokedex_size` draws them the
+# way the game does — in the project's own frame, with the project's own player
+# pics — and offers Auto-fit, which only ever runs when the user clicks it.
+# Background: docs/POKEDEX_SIZE_FACTS.md (private).
 
 from ui.dex_description_edit import DexDescriptionEdit
 from core.sprite_render import load_sprite_pixmap
-from core.sprite_palette_bus import get_bus as _get_palette_bus, CAT_POKEMON
+from core.sprite_palette_bus import (
+    get_bus as _get_palette_bus, CAT_POKEMON, CAT_TRAINER_PIC,
+)
+from core import pokedex_size as _size
+
+_SIZE_KEYS = ("pokemonScale", "pokemonOffset", "trainerScale", "trainerOffset")
+_SIZE_LABELS = {"pokemonScale": "Pokémon Scale", "pokemonOffset": "Pokémon Offset",
+                "trainerScale": "Trainer Scale", "trainerOffset": "Trainer Offset"}
 
 # ── shared card style (same palette as items / species panels) ───────────────
 
@@ -143,221 +127,118 @@ def _lbl(text: str) -> QLabel:
     return l
 
 
-def _render_sprite(path: str | None, palette=None) -> QPixmap | None:
-    """Render a sprite through the sanctioned pipeline when we have a palette.
-
-    Finding F8. `_load_gba_sprite` below reads the PNG's own baked-in colour
-    table, which is stale the moment the user edits that sprite's palette —
-    the authoritative palette lives in the `.pal` file, and unsaved edits live
-    only in `core/sprite_palette_bus`. `core/sprite_render.load_sprite_pixmap`
-    is the one sanctioned way to combine the two.
-
-    Falls back to the old loader only when no palette could be resolved, so a
-    sprite still appears rather than vanishing.
-    """
-    if not path:
-        return None
-    if palette:
-        try:
-            pm = load_sprite_pixmap(path, palette)
-            if pm is not None and not pm.isNull():
-                return pm
-        except Exception:
-            pass
-    return _load_gba_sprite(path)
-
-
-def _load_gba_sprite(path: str) -> QPixmap | None:
-    """
-    Load a 4-bit indexed GBA PNG and make its background transparent.
-
-    Qt does not reliably apply the tRNS chunk for 4-bit indexed PNGs, so the
-    background colour (palette index 0, always at pixel 0,0) stays opaque.
-    We strip it manually: convert to ARGB32, read the top-left pixel's RGB,
-    then zero out every pixel whose RGB matches.  GBA artists never reuse the
-    background colour inside the sprite art, so this is safe.
-    """
-    if not path or not os.path.isfile(path):
-        return None
-    img = QImage(path)
-    if img.isNull():
-        return None
-    img = img.convertToFormat(QImage.Format.Format_ARGB32)
-    # palette index 0 colour (the transparent background)
-    bg_rgb = img.pixel(0, 0) & 0x00FFFFFF
-    for iy in range(img.height()):
-        for ix in range(img.width()):
-            if (img.pixel(ix, iy) & 0x00FFFFFF) == bg_rgb:
-                img.setPixel(ix, iy, 0x00000000)
-    return QPixmap.fromImage(img)
-
-
-# Occupied-height cache, keyed by PNG path. A palette re-colour never changes which
-# pixels are the index-0 background, so the occupied height can't change without the
-# PNG art itself changing (which reloads the entry and re-measures).
-_OCC_HEIGHT_CACHE: dict[str, int] = {}
-
-
-def _measure_occupied_height(path: str | None, *, fallback: int) -> int:
-    """Occupied (non-background) bounding-box HEIGHT in px of the FIRST 64×64 frame of
-    a 4bpp indexed GBA front pic. Background = palette index 0 == the top-left pixel's
-    colour (GBA art never reuses the bg colour inside the sprite). Multi-frame sheets
-    (64×128 etc.) are handled by scanning only rows 0..63. Returns *fallback* when the
-    file is missing / unreadable / entirely background. Cached per path."""
-    if not path:
-        return fallback
-    cached = _OCC_HEIGHT_CACHE.get(path)
-    if cached is not None:
-        return cached
-    if not os.path.isfile(path):
-        return fallback
-    img = QImage(path)
-    if img.isNull():
-        return fallback
-    img = img.convertToFormat(QImage.Format.Format_ARGB32)
-    w = min(64, img.width())
-    h = min(64, img.height())
-    if w <= 0 or h <= 0:
-        return fallback
-    bg = img.pixel(0, 0) & 0x00FFFFFF
-    top = bot = None
-    for iy in range(h):
-        for ix in range(w):
-            if (img.pixel(ix, iy) & 0x00FFFFFF) != bg:
-                if top is None:
-                    top = iy
-                bot = iy
-                break
-    if top is None:
-        return fallback              # nothing but background → safe fallback
-    occ = bot - top + 1
-    _OCC_HEIGHT_CACHE[path] = occ
-    return occ
-
-
 class _SizePreview(QWidget):
-    """
-    Re-implementation of the in-game Pokédex size-comparison box.
+    """Pixel-for-pixel re-creation of the Pokédex size page.
 
-    Coordinate math derived directly from pokefirered/src/sprite.c and
-    pokedex_screen.c:
+    Draws the strip of the game screen that holds the comparison, the way the
+    hardware does (see `core.pokedex_size`): the page background, the player
+    then the monster as 64x64 normal-affine sprites (the monster was created
+    first, so it is in front), and the frame line from background layer 0 on
+    top of both, since that layer outranks the sprites. Nothing is clipped to
+    the frame, because the game clips nothing to it either; art that reaches
+    past the line shows past it here too.
 
-      CreateMonPicSprite(…, x=40, y=104)  → Pokémon sprite
-      CreateTrainerPicSprite(…, x=80, y=104) → Trainer sprite
-
-      CalcCenterToCornerVec for 64×64 square sprite:
-          centerToCornerVecX = centerToCornerVecY = -32
-
-      oam.top_left = (sprite.x - 32,  sprite.y + y2_offset - 32)
-        Pokémon OAM TL in game space: (8,  72 + pokemonOffset)
-        Trainer  OAM TL in game space: (48, 72 + trainerOffset)
-
-    Canvas mapping (game → canvas): canvas_y = game_y - 60
-        Pokémon OAM TL in canvas: (8,  12 + pokemonOffset)
-        Trainer  OAM TL in canvas: (48, 12 + trainerOffset)
-
-    GBA affine matrix element a = scale_value is an INVERSE scale:
-        visible_size = 64 × (256 / scale_value)
-        content is centered within the 64×64 OAM bounding box.
-
-    draw_top_left = oam_canvas_tl + (64 - visible_size) / 2
+    By default both sprites are silhouettes in the page's silhouette palette,
+    which is what the game shows. "Colours" paints them through their real
+    palettes instead (RAM-first through the palette bus — finding F8), which
+    is easier to recognise but is not what the game draws.
     """
 
-    # Canvas: game OAM positions (8 and 48) + 64px sprite + small margins
-    _W           = 128
-    _H           = 96
-    _GAME_Y_OFF  = 60   # subtract from game-space y to get canvas y
-    # Sprite x positions in game space; OAM TL = sprite_x - 32
-    _POKE_X      = 40   # → OAM left = 8
-    _TRAIN_X     = 80   # → OAM left = 48
-    _SPRITE_Y    = 104  # both sprites share this game-space y centre
-    # Engine ground line: game-space Y≈128 (where Link's feet land at native
-    # scale) → canvas Y = 128 - _GAME_Y_OFF(60) = 68. The user plants each mon's
-    # feet on THIS line with pokemonScale + pokemonOffset.
-    _GROUND_Y    = 68
+    _ZOOM = 2
+    _X0, _Y0, _X1, _Y1 = 0, 48, 112, 160      # screen area shown (end exclusive)
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(self._W, self._H)
-        self._trainer_pm: QPixmap | None = None
-        self._pokemon_pm: QPixmap | None = None
-        self._poke_scale   = 256
-        self._poke_offset  = 0
-        self._train_scale  = 256
-        self._train_offset = 0
+        self.setFixedSize((self._X1 - self._X0) * self._ZOOM,
+                          (self._Y1 - self._Y0) * self._ZOOM)
+        self._page = _size.SizePage()
+        self._mon_path: str | None = None
+        self._mon_pal = None
+        self._trainer_path: str | None = None
+        self._trainer_pal = None
+        self._silhouette = True
+        self._mon_grid = None
+        self._trainer_grid = None
+        self._values = (256, 0, 256, 0)
+        self._image: QImage | None = None
 
     # ── public API ────────────────────────────────────────────────────────────
 
-    # Finding F8. Both of these used to take a PATH ONLY and render it through
-    # `_load_gba_sprite`, a flat `QImage(path)` that reads whatever colour
-    # table the PNG happens to carry. That bypasses the sprite pipeline
-    # CLAUDE.md requires, so a palette edited in the Graphics tab recoloured
-    # the header sprite right beside this preview and left the preview itself
-    # on the old colours — two renderings of the same creature disagreeing on
-    # one screen. The palette is now passed in and the sanctioned renderer
-    # used when one is available.
+    def set_page(self, page: "_size.SizePage") -> None:
+        self._page = page
+        self._reload()
 
+    def set_silhouette(self, on: bool) -> None:
+        self._silhouette = bool(on)
+        self._reload()
+
+    # Finding F8: both setters take the palette, so a palette edit made on
+    # another tab reaches this preview in "Colours" mode.
     def set_trainer(self, path: str | None, palette=None) -> None:
-        self._trainer_pm = _render_sprite(path, palette)
-        self.update()
+        self._trainer_path, self._trainer_pal = path, palette
+        self._trainer_grid = self._load(path, palette)
+        self._compose()
 
     def set_pokemon(self, path: str | None, palette=None) -> None:
-        self._pokemon_pm = _render_sprite(path, palette)
-        self.update()
+        self._mon_path, self._mon_pal = path, palette
+        self._mon_grid = self._load(path, palette)
+        self._compose()
 
     def set_values(self, poke_scale: int, poke_offset: int,
                    train_scale: int, train_offset: int) -> None:
-        self._poke_scale   = max(poke_scale,  1)
-        self._poke_offset  = poke_offset
-        self._train_scale  = max(train_scale, 1)
-        self._train_offset = train_offset
-        self.update()
+        self._values = (int(poke_scale), int(poke_offset),
+                        int(train_scale), int(train_offset))
+        self._compose()
 
-    # ── paint ─────────────────────────────────────────────────────────────────
+    def image(self) -> QImage | None:
+        """The composed game-screen strip at 1:1 (used by tests)."""
+        return self._image
+
+    # ── drawing ───────────────────────────────────────────────────────────────
+
+    def _load(self, path, palette):
+        if self._silhouette:
+            return _size.load_grid(path, self._page.silhouette, silhouette=True)
+        return _size.load_grid(path, palette or self._page.silhouette)
+
+    def _reload(self):
+        self._mon_grid = self._load(self._mon_path, self._mon_pal)
+        self._trainer_grid = self._load(self._trainer_path, self._trainer_pal)
+        self._compose()
+
+    def _compose(self):
+        w, h = self._X1 - self._X0, self._Y1 - self._Y0
+        img = QImage(w, h, QImage.Format.Format_ARGB32)
+        page = self._page
+        tile = page.page_tile
+        for y in range(h):
+            for x in range(w):
+                if tile:
+                    r, g, b = tile[(self._Y0 + y) % 8][(self._X0 + x) % 8]
+                else:
+                    r, g, b = 255, 255, 255
+                img.setPixel(x, y, 0xFF000000 | (r << 16) | (g << 8) | b)
+        ps, po, ts, to = self._values
+        # Player first, then the monster in front of it, then the frame line.
+        for grid, pos, scale, y2 in ((self._trainer_grid, page.player_pos, ts, to),
+                                     (self._mon_grid, page.mon_pos, ps, po)):
+            for sx, sy, argb in _size.draw_sprite(grid, pos, scale, y2):
+                x, y = sx - self._X0, sy - self._Y0
+                if 0 <= x < w and 0 <= y < h:
+                    img.setPixel(x, y, argb)
+        for (sx, sy), (r, g, b) in page.frame_pixels.items():
+            x, y = sx - self._X0, sy - self._Y0
+            if 0 <= x < w and 0 <= y < h:
+                img.setPixel(x, y, 0xFF000000 | (r << 16) | (g << 8) | b)
+        self._image = img
+        self.update()
 
     def paintEvent(self, _event):
         p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        p.setClipRect(self.rect())
-
-        p.fillRect(self.rect(), QColor("#1a1a1a"))
-
-        # Subtle ground reference line
-        p.setPen(QPen(QColor("#3a3a3a"), 1))
-        p.drawLine(0, self._GROUND_Y, self._W, self._GROUND_Y)
-
-        # Pokémon (left, x=40 in game → OAM left=8)
-        self._draw_sprite(p, self._pokemon_pm,
-                          oam_left=self._POKE_X  - 32,
-                          poke_offset=self._poke_offset,
-                          scale=self._poke_scale)
-
-        # Trainer (right, x=80 in game → OAM left=48)
-        self._draw_sprite(p, self._trainer_pm,
-                          oam_left=self._TRAIN_X - 32,
-                          poke_offset=self._train_offset,
-                          scale=self._train_scale)
-
+        if self._image is not None:
+            # Nearest-neighbour: every game pixel becomes a crisp square.
+            p.drawImage(self.rect(), self._image)
         p.end()
-
-    def _draw_sprite(self, p: QPainter, pm: QPixmap | None,
-                     oam_left: int, poke_offset: int, scale: int) -> None:
-        if pm is None or pm.isNull():
-            return
-
-        # GBA affine: scale value is INVERSE — larger value = smaller sprite
-        vis = 64.0 * (256.0 / scale)
-
-        # OAM bounding-box top-left in canvas space
-        oam_top = (self._SPRITE_Y + poke_offset - 32) - self._GAME_Y_OFF
-
-        # Visible content is centred inside the 64×64 OAM box
-        margin = (64.0 - vis) / 2.0
-        dx = int(oam_left + margin)
-        dy = int(oam_top  + margin)
-        sz = max(1, int(vis))
-
-        p.drawPixmap(dx, dy, sz, sz, pm)
 
 
 class PokedexDetailPanel(QWidget):
@@ -371,21 +252,34 @@ class PokedexDetailPanel(QWidget):
     changed = pyqtSignal()
     play_cry_requested = pyqtSignal()
 
+    _AUTO_FIT_TIP = (
+        "Work out all four values from this monster's Height and the art of "
+        "both sprites: both drawn true to height against the player, standing "
+        "on the frame's floor, every pixel inside the frame. Only runs when "
+        "clicked; it changes nothing else.")
+
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self._loading   = False
         self._dex_const: str | None = None
-        self._trainer_sprite_path: str | None = None
         # Bus-aware sprite state. We remember the species const so a live
         # palette edit on another tab (Graphics / Trainer Graphics) can
         # re-render our header sprite without reloading the whole entry.
         self._species_const: str | None = None
         self._sprite_path: str | None = None
         self._project_root: str = ""
-        # Measured occupied art height (px) of the current mon front pic and the
-        # player front pic — the real sprite footprints that drive auto sizing.
-        self._mon_occ_px: int    = _MON_OCC_PX_FALLBACK
-        self._player_occ_px: int = _PLAYER_OCC_PX_FALLBACK
+        # Size page as the open project draws it, and whether its engine uses
+        # the four stored values at all. Refreshed by `set_project_root`.
+        self._page = _size.SizePage()
+        self._scaling = _size.ScalingMode(False, "")
+        self._player_paths: dict[str, str] = {}
+        self._player_grids: dict = {}          # gender -> silhouette grid
+        self._mon_grid = None                  # current monster, silhouette grid
+        self._gender = "male"
+        # Stored values that are not plain numbers (a macro, an expression):
+        # shown, never edited, written back exactly as they were.
+        self._kept_raw: dict = {}
+        self._implied_dm: int | None = None    # height the drawing reads as
         # The values `collect` would have written straight after the entry
         # loaded; None when no entry is shown. See `collect`.
         self._shown: dict | None = None
@@ -499,30 +393,24 @@ class PokedexDetailPanel(QWidget):
         cat_row.addWidget(self._cat_counter)
         id_form.addRow(_lbl("Category"), cat_row)
 
-        # Height: shown as feet'inches" (stored as decimeters). This is a READ-ONLY
-        # OUTPUT — it is derived live from the Pokémon Scale below (how big the
-        # monster's sprite is drawn versus the fixed 4'7" player) and is NEVER typed
-        # in. Grow the monster ⇒ this climbs; shrink it ⇒ this drops.
-        self.f_height_ft = QSpinBox(); self.f_height_ft.setRange(0, 99)
+        # Height: shown as feet'inches" (stored as decimeters), the units the
+        # game prints. It is an ordinary stored value: what is shown is what the
+        # game prints, and it changes only when it is edited (or when "Use as
+        # Height" below is clicked).
+        self.f_height_ft = QSpinBox(); self.f_height_ft.setRange(0, 9999)
         self.f_height_ft.setSuffix(" ft")
         self.f_height_in = QSpinBox(); self.f_height_in.setRange(0, 11)
         self.f_height_in.setSuffix(" in")
         for w in (self.f_height_ft, self.f_height_in):
-            w.setReadOnly(True)
-            w.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
-            w.setToolTip(
-                "Read-only: this monster's height is derived from the Pokémon Scale "
-                "below (how big its sprite is drawn next to the fixed 4'7\" player). "
-                "Set the size by eye with the Pokémon Scale and this updates live.")
+            w.setToolTip("The height the Pokédex prints for this monster. Auto-fit "
+                         "uses it to size the comparison, and so does a game that "
+                         "sizes the comparison automatically.")
         self._height_conv = QLabel("")
         self._height_conv.setStyleSheet("color: #666; font-size: 10px;")
-        self._height_auto = QLabel("(auto)")
-        self._height_auto.setStyleSheet("color: #555; font-size: 9px; font-style: italic;")
         height_row = QHBoxLayout()
         height_row.setSpacing(6)
         height_row.addWidget(self.f_height_ft)
         height_row.addWidget(self.f_height_in)
-        height_row.addWidget(self._height_auto)
         height_row.addWidget(self._height_conv)
         height_row.addStretch(1)
         id_form.addRow(_lbl("Height"), height_row)
@@ -544,41 +432,68 @@ class PokedexDetailPanel(QWidget):
         root.addWidget(id_card)
 
         # ── Scale / Offset card ───────────────────────────────────────────────
+        # The four boxes ARE the four stored values — what the game feeds to the
+        # sprite hardware. Nothing derives or rewrites them except an edit or a
+        # click on Auto-fit.
         scale_card, scale_form = _card("Sprite Scale & Offset")
 
-        self.f_pokemon_scale  = QSpinBox(); self.f_pokemon_scale.setRange(1, 65535)
-        self.f_pokemon_offset = QSpinBox(); self.f_pokemon_offset.setRange(-128, 127)
-        self.f_trainer_scale  = QSpinBox(); self.f_trainer_scale.setRange(0, 65535)
-        self.f_trainer_offset = QSpinBox(); self.f_trainer_offset.setRange(-128, 127)
-        # The player scale + offset are always derived from Height (the player is a
-        # fixed 4'7" character) — never user-set, so both are read-only.
-        self.f_trainer_scale.setReadOnly(True)
-        self.f_trainer_offset.setReadOnly(True)
-        self.f_trainer_scale.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
-        self.f_trainer_offset.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
-        self.f_pokemon_scale.setToolTip(
-            "THE size control. How big THIS monster's sprite is drawn next to the "
-            "fixed 4'7\" player (GBA scale is inverse: SMALLER number = BIGGER "
-            "sprite; 256 = natural art size). Set it by eye — the Height above "
-            "updates live from it. Grow the monster past the player and the player "
-            "sprite shrinks and drops (vanilla behaviour).")
-        self.f_pokemon_offset.setToolTip(
-            "Moves ONLY this mon's sprite up/down to plant its feet on the ground "
-            "line in the preview. Each mon's art sits differently, so this is "
-            "hand-set per species. It never moves the player sprite or the Height.")
-        self.f_trainer_scale.setToolTip(
-            "Read-only: the player is a fixed 4'7\" character. Its sprite stays full "
-            "size while the monster is at/under its natural size, and shrinks once "
-            "you grow the monster bigger — driven entirely by the Pokémon Scale, "
-            "never set by hand.")
-        self.f_trainer_offset.setToolTip(
-            "Read-only: the player's grounding offset follows its own scale, so it "
-            "shifts down as the player shrinks. Independent of the monster.")
+        self._scaling_banner = QLabel("")
+        self._scaling_banner.setWordWrap(True)
+        self._scaling_banner.setStyleSheet(
+            "color: #ffcc80; background: #3a2e14; border: 1px solid #6b5420; "
+            "border-radius: 4px; padding: 5px; font-size: 11px;")
+        self._scaling_banner.setVisible(False)
+        scale_form.addRow(self._scaling_banner)
 
-        scale_form.addRow(_lbl("Pokémon Scale"),  self.f_pokemon_scale)
-        scale_form.addRow(_lbl("Pokémon Offset"), self.f_pokemon_offset)
-        scale_form.addRow(_lbl("Trainer Scale"),  self.f_trainer_scale)
-        scale_form.addRow(_lbl("Trainer Offset"), self.f_trainer_offset)
+        self.f_pokemon_scale  = QSpinBox(); self.f_pokemon_scale.setRange(0, 65535)
+        self.f_pokemon_offset = QSpinBox(); self.f_pokemon_offset.setRange(-32768, 65535)
+        self.f_trainer_scale  = QSpinBox(); self.f_trainer_scale.setRange(0, 65535)
+        self.f_trainer_offset = QSpinBox(); self.f_trainer_offset.setRange(-32768, 65535)
+        _scale_tip = ("{who}: the sprite's affine scale. 256 draws the art at its "
+                      "natural size; a BIGGER number draws it SMALLER (512 = half "
+                      "size). Below 256 enlarges it, but the game then cuts the "
+                      "art off at the edges of its 64x64 sprite square.")
+        _offset_tip = ("{who}: moves the sprite up or down by this many screen "
+                       "pixels (positive = down). Use it to stand the art on the "
+                       "floor of the frame.")
+        self.f_pokemon_scale.setToolTip(_scale_tip.format(who="Monster"))
+        self.f_pokemon_offset.setToolTip(_offset_tip.format(who="Monster"))
+        self.f_trainer_scale.setToolTip(_scale_tip.format(who="Player"))
+        self.f_trainer_offset.setToolTip(_offset_tip.format(who="Player"))
+        self._size_spins = {"pokemonScale": self.f_pokemon_scale,
+                            "pokemonOffset": self.f_pokemon_offset,
+                            "trainerScale": self.f_trainer_scale,
+                            "trainerOffset": self.f_trainer_offset}
+        for key, spin in self._size_spins.items():
+            scale_form.addRow(_lbl(_SIZE_LABELS[key]), spin)
+
+        tools = QHBoxLayout()
+        tools.setSpacing(6)
+        self._auto_fit_btn = QPushButton("Auto-fit to frame")
+        self._auto_fit_btn.setToolTip(self._AUTO_FIT_TIP)
+        self._auto_fit_btn.clicked.connect(self._on_auto_fit)
+        tools.addWidget(self._auto_fit_btn)
+        tools.addStretch(1)
+        tools.addWidget(_lbl("Player:"))
+        self._gender_btns = {}
+        for gender, text in (("male", "Male"), ("female", "Female")):
+            b = QPushButton(text)
+            b.setCheckable(True)
+            b.setAutoExclusive(True)
+            b.setToolTip("Which player front pic to show (the game uses the "
+                         "player's gender). Auto-fit always checks both.")
+            b.clicked.connect(lambda _c=False, g=gender: self._set_gender(g))
+            tools.addWidget(b)
+            self._gender_btns[gender] = b
+        self._gender_btns["male"].setChecked(True)
+        self._colour_btn = QPushButton("Colours")
+        self._colour_btn.setCheckable(True)
+        self._colour_btn.setToolTip(
+            "Off (default): grey silhouettes, exactly what the game shows.\n"
+            "On: the sprites in their real palettes, easier to recognise.")
+        self._colour_btn.toggled.connect(self._on_colour_toggled)
+        tools.addWidget(self._colour_btn)
+        scale_form.addRow(tools)
 
         # Live size-comparison preview
         self._size_preview = _SizePreview()
@@ -587,6 +502,25 @@ class PokedexDetailPanel(QWidget):
         preview_row.addWidget(self._size_preview)
         preview_row.addStretch(1)
         scale_form.addRow(preview_row)
+
+        self._size_status = QLabel("")
+        self._size_status.setWordWrap(True)
+        self._size_status.setStyleSheet("color: #aaaaaa; font-size: 11px;")
+        self._use_height_btn = QPushButton("Use as Height")
+        self._use_height_btn.setToolTip(
+            "Set the Height above to the height this drawing makes the monster "
+            "look, judged against the player.")
+        self._use_height_btn.clicked.connect(self._on_use_implied_height)
+        status_row = QHBoxLayout()
+        status_row.addWidget(self._size_status, 1)
+        status_row.addWidget(self._use_height_btn, 0, Qt.AlignmentFlag.AlignTop)
+        scale_form.addRow(status_row)
+
+        self._fit_report = QLabel("")
+        self._fit_report.setWordWrap(True)
+        self._fit_report.setStyleSheet("color: #81c784; font-size: 11px;")
+        self._fit_report.setVisible(False)
+        scale_form.addRow(self._fit_report)
 
         root.addWidget(scale_card)
 
@@ -611,13 +545,10 @@ class PokedexDetailPanel(QWidget):
         self.f_category.textChanged.connect(self._emit)
         self.f_weight_lbs.valueChanged.connect(self._emit)
         self.f_weight_lbs.valueChanged.connect(self._update_weight_conv)
-        # SCALE drives everything. The Pokémon Scale is the single size input; the
-        # Offset only re-grounds the mon. Either one recomputes the derived Height,
-        # the player scale + offset, and the preview. Height ft/in and Trainer
-        # Scale/Offset are read-only outputs — they are only written programmatically
-        # (blockSignals) and never feed back in.
-        self.f_pokemon_scale.valueChanged.connect(self._recompute_from_scale)
-        self.f_pokemon_offset.valueChanged.connect(self._recompute_from_scale)
+        for w in (self.f_height_ft, self.f_height_in):
+            w.valueChanged.connect(self._on_height_edited)
+        for spin in self._size_spins.values():
+            spin.valueChanged.connect(self._on_size_edited)
 
     # ── helpers ───────────────────────────────────────────────────────────────
 
@@ -633,88 +564,159 @@ class PokedexDetailPanel(QWidget):
         hg = _lbs_to_hg(self.f_weight_lbs.value())
         self._weight_conv.setText(f"= {hg} hg ({hg / 10:.1f} kg)")
 
-    # ── SCALE ⇒ height + player. The Pokémon Scale (the spinbox) is the single size
-    #    DRIVER the user sets by eye. Everything else is derived from it:
-    #      • monster on-screen art = mon_occ × 256 / drawnScale (bigger monster = LOWER
-    #        scale). The monster GROWS as you lower the scale — up to filling the 64px
-    #        box. Its art is never drawn past the box (that clips).
-    #      • the PLAYER stays full-size (trainerScale 256) while the monster still fits
-    #        the box. Only once the user pushes the monster PAST the box does the player
-    #        shrink (and drop) so the monster reads as taller — a SHORT monster never
-    #        shrinks the player.
-    #      • height_dm = 14 × (monster on-screen) / (player on-screen at full size).
-    #    Confirmed against pokedex_screen.c — see docs/POKEDEX_SIZE_FACTS.md.
+    # ── size comparison ───────────────────────────────────────────────────────
 
-    @staticmethod
-    def _trainer_offset_for_scale(tscale: int) -> int:
-        """Player grounding offset for a given trainer scale — the ONE formula.
-        Derived from vanilla: the player is grounded on a fixed engine ground line,
-        so its offset is a pure function of its own scale (it drops as it shrinks)
-        and never involves the monster's pokemonOffset."""
-        toff = round(_PLAYER_GROUND_C - _PLAYER_FEET_K * 256.0 / max(int(tscale), 1))
-        return max(-128, min(127, toff))
+    def _height_dm(self) -> int:
+        return _ftin_to_dm(self.f_height_ft.value(), self.f_height_in.value())
 
-    def _scale_hard_min(self) -> int:
-        """Smallest Pokémon-Scale the spinbox allows. Below this the player would be
-        shrunk past the ~10px giant floor, so there's nothing more to show. In the
-        box-fit model that scale is 4 × mon_occ × 10 / player_occ."""
-        player_occ = max(self._player_occ_px, 1)
-        mon_occ = max(self._mon_occ_px, 1)
-        return max(1, -(-4 * mon_occ * _PLAYER_MIN_DISP_PX // player_occ))
+    def _stored_size(self) -> dict:
+        return {k: s.value() for k, s in self._size_spins.items()}
 
-    def _derive(self, scale: int) -> tuple[int, int, int, int]:
-        """Turn the Pokémon-Scale driver into (drawnScale, trainerScale, trainerOffset,
-        height_dm). This is the whole model in one place.
-
-        Let intended = mon_occ × 256 / scale (the monster's wanted on-screen height):
-          intended ≤ 64  → monster fits the box: drawnScale = scale, player FULL (256).
-          intended > 64  → monster pinned at the box (drawnScale = mon_occ × 4, 64px) and
-                           the player shrinks by the overflow: trainerScale = 256 ×
-                           intended / 64.
-
-        A SHORT monster (small art) therefore keeps the player full and just grows; the
-        player only shrinks once the monster is pushed bigger than the whole box. The
-        height is one continuous, monotonic curve height = 14 × mon_occ × 256 /
-        (player_occ × scale) in both regimes — no pop at the crossover.
-        """
-        scale = max(int(scale), 1)
-        player_occ = max(self._player_occ_px, 1)
-        mon_occ = max(self._mon_occ_px, 1)
-        intended = mon_occ * 256.0 / scale
-        if intended <= _BOX_PX:
-            drawn  = scale                      # monster grows with the scale, still fits
-            tscale = _TRAINER_SCALE_FLOOR       # player full-size
-        else:
-            drawn  = max(1, round(mon_occ * 256.0 / _BOX_PX))   # monster pinned at the box
-            tscale = round(_TRAINER_SCALE_FLOOR * intended / _BOX_PX)  # player shrinks
-        # Giant clamp: the player never shrinks below ~10px on screen.
-        tcap = int(player_occ * 256 / _PLAYER_MIN_DISP_PX)
-        tscale = max(_TRAINER_SCALE_FLOOR, min(tscale, tcap, _SCALE_CEIL))
-        toff = self._trainer_offset_for_scale(tscale)
-        # Height from the ACTUAL drawn sizes (so the stored scales reproduce it on reload).
-        height_dm = max(1, round(_PLAYER_HEIGHT_DM * mon_occ * tscale /
-                                 (player_occ * drawn)))
-        return drawn, tscale, toff, height_dm
-
-    def _recompute_from_scale(self, *_):
-        """Re-derive the read-only Height + player scale/offset + preview from the
-        current Pokémon Scale. Called on every Scale / Offset edit and on load."""
-        scale = max(int(self.f_pokemon_scale.value()), 1)
-        poff  = int(self.f_pokemon_offset.value())
-        drawn, tscale, toff, height_dm = self._derive(scale)
-        ft, inch = _dm_to_ftin(height_dm)
-        # Write the derived outputs without re-firing their signals.
-        for w, v in ((self.f_trainer_scale, tscale),
-                     (self.f_trainer_offset, toff),
-                     (self.f_height_ft, ft),
-                     (self.f_height_in, inch)):
-            w.blockSignals(True); w.setValue(v); w.blockSignals(False)
+    def _on_height_edited(self, *_):
         self._update_height_conv()
-        # The preview draws the monster at the CAPPED (drawn) scale, not the raw driver,
-        # so its art can never exceed the 64px box.
-        self._size_preview.set_values(drawn, poff, tscale, toff)
+        self._refresh_size_view()
+        self._emit()
+
+    def _on_size_edited(self, *_):
         if not self._loading:
-            self._emit()
+            self._fit_report.setVisible(False)
+        self._refresh_size_view()
+        self._emit()
+
+    def _set_gender(self, gender: str) -> None:
+        self._gender = gender
+        self._push_trainer_to_preview()
+        self._refresh_size_view()
+
+    def _on_colour_toggled(self, on: bool) -> None:
+        self._size_preview.set_silhouette(not on)
+
+    def _push_trainer_to_preview(self) -> None:
+        path = self._player_paths.get(self._gender)
+        pal = None
+        if path:
+            try:
+                pal = _get_palette_bus().ensure_trainer_palette_from_png(path) or None
+            except Exception:
+                pal = None
+        self._size_preview.set_trainer(path, pal)
+
+    def _estimated_auto(self):
+        """The game's automatic sizing isn't readable from here, so a project
+        that scales automatically is previewed with Auto-fit's own result."""
+        return _size.auto_fit(self._page, self._mon_grid, self._height_dm(),
+                              list(self._player_grids.values()))
+
+    def _refresh_size_view(self) -> None:
+        """Redraw the preview and rewrite the status line. Display only: this
+        never writes a value."""
+        auto = self._scaling.automatic
+        vals = self._stored_size()
+        if auto:
+            est = self._estimated_auto()
+            if est is not None:
+                vals = est.values
+        self._size_preview.set_values(vals["pokemonScale"], vals["pokemonOffset"],
+                                      vals["trainerScale"], vals["trainerOffset"])
+        player = self._player_grids.get(self._gender)
+        lines = []
+        if self._mon_grid is None:
+            lines.append("No front pic found for this monster.")
+        if player is None:
+            lines.append("No player front pic found in this project.")
+        if self._mon_grid is not None and player is not None:
+            page = self._page
+            parts = []
+            for who, grid, pos, s, y2 in (
+                    ("monster", self._mon_grid, page.mon_pos,
+                     vals["pokemonScale"], vals["pokemonOffset"]),
+                    ("player", player, page.player_pos,
+                     vals["trainerScale"], vals["trainerOffset"])):
+                over = _size.overflow(page, _size.drawn_bounds(grid, pos, s, y2))
+                if over:
+                    edge = {"above": "top", "below": "bottom",
+                            "left": "left side", "right": "right side"}
+                    sides = ", ".join(f"{n} px past the {edge[side]}"
+                                      for side, n in over.items())
+                    parts.append(f"the {who}'s art pokes {sides} of the frame")
+            prefix = "Estimated in-game: " if auto else "In-game: "
+            lines.append(prefix + ("; ".join(parts) + "." if parts
+                                   else "both sprites sit inside the frame."))
+            implied = _size.comparison_height_dm(page, self._mon_grid,
+                                                 vals["pokemonScale"], player,
+                                                 vals["trainerScale"])
+            if implied is not None and not auto:
+                ft, inch = _dm_to_ftin(implied)
+                sft, sin = _dm_to_ftin(self._height_dm())
+                lines.append(f"Next to the player this drawing reads as about "
+                             f"{ft}'{inch:02d}\" (Height is {sft}'{sin:02d}\").")
+            self._implied_dm = implied
+        else:
+            self._implied_dm = None
+        self._size_status.setText("\n".join(lines))
+        self._use_height_btn.setVisible(
+            not auto and self._implied_dm is not None
+            and self._implied_dm != self._height_dm()
+            and "height" not in self._kept_raw)
+
+    def _apply_scaling_mode(self) -> None:
+        auto = self._scaling.automatic
+        self._scaling_banner.setVisible(auto)
+        if auto:
+            self._scaling_banner.setText(
+                self._scaling.detail + " The four values below are kept exactly "
+                "as stored. The preview is an estimate made with Auto-fit's own "
+                "rule from Height; the game's exact placement may differ.")
+        for key, spin in self._size_spins.items():
+            spin.setEnabled(not auto and key not in self._kept_raw)
+        self._auto_fit_btn.setEnabled(not auto)
+        self._auto_fit_btn.setToolTip(
+            "Not used: this project sizes the comparison automatically in-game."
+            if auto else self._AUTO_FIT_TIP)
+
+    def _on_use_implied_height(self) -> None:
+        dm = self._implied_dm
+        if dm is None:
+            return
+        ft, inch = _dm_to_ftin(dm)
+        self.f_height_ft.setValue(ft)
+        self.f_height_in.setValue(inch)
+
+    def _on_auto_fit(self) -> None:
+        """Explicit, user-clicked: set the four values so both sprites stand
+        true to height inside the frame, and say exactly what changed."""
+        if self._scaling.automatic or self._shown is None:
+            return
+        kept = [k for k in ("height",) + _SIZE_KEYS if k in self._kept_raw]
+        if kept:
+            self._show_fit_report(
+                "Auto-fit did nothing: "
+                + ", ".join(_SIZE_LABELS.get(k, "Height") for k in kept)
+                + " is stored as text, not a number, and is left as it is.", ok=False)
+            return
+        res = _size.auto_fit(self._page, self._mon_grid, self._height_dm(),
+                             list(self._player_grids.values()))
+        if res is None:
+            self._show_fit_report(
+                "Auto-fit did nothing: it needs this monster's front pic and the "
+                "player's front pics.", ok=False)
+            return
+        before = self._stored_size()
+        for key in _SIZE_KEYS:
+            self._size_spins[key].setValue(res.values[key])
+        changes = [f"{_SIZE_LABELS[k]} {before[k]} → {res.values[k]}"
+                   for k in _SIZE_KEYS if before[k] != res.values[k]]
+        text = ("Auto-fit changed " + "; ".join(changes) + "." if changes
+                else "Auto-fit: the values already fit; nothing changed.")
+        if res.notes:
+            text += " Note: " + "; ".join(res.notes) + "."
+        self._show_fit_report(text, ok=res.fits)
+
+    def _show_fit_report(self, text: str, *, ok: bool = True) -> None:
+        self._fit_report.setStyleSheet(
+            f"color: {'#81c784' if ok else '#ffb74d'}; font-size: 11px;")
+        self._fit_report.setText(text)
+        self._fit_report.setVisible(True)
 
     # ── public API ────────────────────────────────────────────────────────────
 
@@ -723,18 +725,23 @@ class PokedexDetailPanel(QWidget):
         self.f_description.set_limits(max_chars_per_line, max_lines)
 
     def set_project_root(self, root: str) -> None:
-        """Set the pokefirered repo root so the trainer sprite can be found."""
+        """Read the open project's size page: frame, sprite positions, player
+        front pics, and whether its engine uses the four stored values."""
         self._project_root = root or ""
-        trainer_path = os.path.join(
-            root, "graphics", "trainers", "front_pics", "red_front_pic.png"
-        )
-        self._trainer_sprite_path = trainer_path
-        self._player_occ_px = _measure_occupied_height(
-            trainer_path, fallback=_PLAYER_OCC_PX_FALLBACK)
-        # The Scale floor is player-driven (giant clamp), so refresh it now that we
-        # know the real player footprint.
-        self.f_pokemon_scale.setMinimum(self._scale_hard_min())
-        self._size_preview.set_trainer(trainer_path)
+        self._page = _size.read_size_page(self._project_root)
+        self._scaling = _size.detect_scaling_mode(self._project_root)
+        self._player_paths = _size.player_pic_paths(self._project_root)
+        self._player_grids = {
+            g: _size.load_grid(p, self._page.silhouette, silhouette=True)
+            for g, p in self._player_paths.items()}
+        self._player_grids = {g: v for g, v in self._player_grids.items() if v}
+        if self._mon_grid is not None and self._sprite_path:
+            self._mon_grid = _size.load_grid(self._sprite_path, self._page.silhouette,
+                                             silhouette=True)
+        self._size_preview.set_page(self._page)
+        self._push_trainer_to_preview()
+        self._apply_scaling_mode()
+        self._refresh_size_view()
 
     def set_sprite(self, png_path: str | None,
                    species_const: str | None = None) -> None:
@@ -750,12 +757,11 @@ class PokedexDetailPanel(QWidget):
         """
         self._sprite_path = png_path
         self._species_const = species_const
-        # Re-measure the mon's real art footprint. The Scale is never allowed to
-        # enlarge the monster past natural (drawnScale ≥ 256), so the art can't clip
-        # the box regardless of Scale; the spinbox floor is the player giant-clamp.
-        self._mon_occ_px = _measure_occupied_height(
-            png_path, fallback=_MON_OCC_PX_FALLBACK)
-        self.f_pokemon_scale.setMinimum(self._scale_hard_min())
+        # The monster's art as the game's silhouette — what auto-fit and the
+        # status line measure. A palette edit can't change which pixels are
+        # transparent, so this needs re-reading only when the pic changes.
+        self._mon_grid = _size.load_grid(png_path, self._page.silhouette,
+                                         silhouette=True)
         if not png_path or not os.path.isfile(png_path):
             self._sprite_lbl.setPixmap(QPixmap())
             self._size_preview.set_pokemon(png_path)
@@ -782,6 +788,11 @@ class PokedexDetailPanel(QWidget):
         preview right beside it on the old colours. Two renderings of the
         same creature, disagreeing, with nothing to explain it.
         """
+        if category == CAT_TRAINER_PIC:
+            # The player pic is pushed under its const and its PNG path; the
+            # const isn't known here, so any trainer-pic edit re-reads it.
+            self._push_trainer_to_preview()
+            return
         if category != CAT_POKEMON:
             return
         if not self._species_const or not self._sprite_path:
@@ -801,6 +812,20 @@ class PokedexDetailPanel(QWidget):
         except Exception:
             pass
 
+    def _set_number(self, key: str, spin, raw, default: int) -> None:
+        """Show a stored number. A value that isn't a plain number (a macro or
+        an expression) is kept aside, shown in the tooltip, and its box
+        disabled, so it is written back exactly as it was."""
+        if raw is None:
+            spin.setValue(default)
+            return
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            self._kept_raw[key] = raw
+            spin.setValue(default)
+            spin.setEnabled(False)
+            return
+        spin.setValue(raw)
+
     def load_entry(self, entry: dict, species_name: str = "",
                    sprite_path: str | None = None,
                    species_const: str | None = None):
@@ -809,10 +834,19 @@ class PokedexDetailPanel(QWidget):
         *species_const* (SPECIES_*) is used to resolve the live palette
         through the SpritePaletteBus so unsaved Graphics-tab edits show
         up on the dex card immediately.
+
+        Shows the stored values as they are. Nothing here derives, fits or
+        rewrites a value: loading an entry and saving it changes nothing.
         """
         self._loading = True
         try:
             self._dex_const = entry.get("dex_constant", "")
+            self._kept_raw = {}
+            self._fit_report.setVisible(False)
+            for spin in self._size_spins.values():
+                spin.setEnabled(True)
+            for w in (self.f_height_ft, self.f_height_in, self.f_weight_lbs):
+                w.setEnabled(True)
 
             self._hdr_name.setText(species_name or self._dex_const or "—")
             dex_num = entry.get("dex_num", "")
@@ -824,33 +858,32 @@ class PokedexDetailPanel(QWidget):
             self.f_description.setPlainText(entry.get("descriptionText") or "")
             self.f_category.setText(entry.get("categoryName") or "")
 
-            w = int(entry.get("weight", 0) or 0)
-            self.f_weight_lbs.setValue(_hg_to_lbs(w))
+            raw_w = entry.get("weight")
+            if raw_w is not None and not isinstance(raw_w, int):
+                self._kept_raw["weight"] = raw_w
+                self.f_weight_lbs.setEnabled(False)
+                raw_w = 0
+            self.f_weight_lbs.setValue(_hg_to_lbs(raw_w or 0))
             self._update_weight_conv()
 
-            # DELIBERATELY IGNORE entry["height"] — every monster carries a stale
-            # inherited height that means nothing. The Height shown is ALWAYS derived
-            # live from the sprite scales below.
-            #
-            # Reconstruct the Pokémon-Scale DRIVER from BOTH stored scales so the
-            # loaded state is a fixed point of the model — no "pop" on the first edit,
-            # and vanilla entries round-trip. Height is preserved because
-            #   height ∝ mon_occ × trainerScale / pokemonScale
-            # and driver = 256 × pokemonScale / trainerScale reproduces that ratio.
-            st_pscale = max(int(entry.get("pokemonScale", 256) or 256), 1)
-            st_tscale = max(int(entry.get("trainerScale", 256) or 256), 1)
-            if st_tscale <= _TRAINER_SCALE_FLOOR:
-                driver = st_pscale                       # short mon: player was full-size
-            else:                                        # tall mon: fold player-shrink back in
-                driver = max(1, round(_NAT_SCALE * st_pscale / st_tscale))
-            self.f_pokemon_scale.setValue(driver)
-            self.f_pokemon_offset.setValue(int(entry.get("pokemonOffset", 0) or 0))
+            raw_h = entry.get("height")
+            if raw_h is not None and not isinstance(raw_h, int):
+                self._kept_raw["height"] = raw_h
+                self.f_height_ft.setEnabled(False)
+                self.f_height_in.setEnabled(False)
+                raw_h = 0
+            ft, inch = _dm_to_ftin(raw_h or 0)
+            self.f_height_ft.setValue(ft)
+            self.f_height_in.setValue(inch)
+            self._update_height_conv()
 
-            # Derive Height + player scale/offset + preview from the driver. (The
-            # spinbox valueChanged may or may not have fired above depending on whether
-            # the value changed, so call it explicitly.)
-            self._recompute_from_scale()
+            defaults = {"pokemonScale": 256, "pokemonOffset": 0,
+                        "trainerScale": 256, "trainerOffset": 0}
+            for key, spin in self._size_spins.items():
+                self._set_number(key, spin, entry.get(key), defaults[key])
 
+            self._apply_scaling_mode()
+            self._refresh_size_view()
             self._shown = self._field_values()
 
         finally:
@@ -886,58 +919,49 @@ class PokedexDetailPanel(QWidget):
             else:
                 lvl = f"Lv {r.min_level}\u2013{r.max_level}"
 
+            # Time-of-day tables: say when, if it is not at every time.
+            note = r.time_note() if hasattr(r, "time_note") else ""
+            when = f', {note}' if note else ''
             line = (
                 f'<span style="color: {color};">\u25CF</span> '
                 f'<b>{r.location}</b> \u2014 '
                 f'<span style="color: {color};">{r.method}</span>'
-                f' <span style="color: #888;">({lvl})</span>'
+                f' <span style="color: #888;">({lvl}{when})</span>'
             )
             lines.append(line)
 
         self._enc_list.setText("<br>".join(lines))
 
-    # Written together: all four follow from the Pokemon-Scale driver.
-    _DERIVED_SIZE_KEYS = ("height", "pokemonScale", "trainerScale", "trainerOffset")
-
     def _field_values(self) -> dict:
-        """What the fields hold, as the values `collect` writes."""
-        drawn, tscale, toff, _height_dm = self._derive(self.f_pokemon_scale.value())
-        return {
+        """What the fields hold, as the values `collect` writes. A stored value
+        that isn't a plain number is returned exactly as it was stored."""
+        values = {
             "descriptionText": self.f_description.toPlainText(),
             "categoryName":    self.f_category.text(),
-            "height":          _ftin_to_dm(self.f_height_ft.value(), self.f_height_in.value()),
+            "height":          self._height_dm(),
             "weight":          _lbs_to_hg(self.f_weight_lbs.value()),
-            "pokemonScale":    drawn,
-            "pokemonOffset":   self.f_pokemon_offset.value(),
-            "trainerScale":    tscale,
-            "trainerOffset":   toff,
         }
+        values.update(self._stored_size())
+        values.update(self._kept_raw)
+        return values
 
     def collect(self, base: dict) -> dict:
         """Return updated copy of *base* with the fields the user CHANGED.
 
-        The stored monster scale is the DRAWN (capped) scale — never the raw driver —
-        so it can never draw the art past the 64px box (clip) in-game. The player
-        scale/offset and the height are the derived read-only values: when the
-        user changes the scale, all four are written together and the derived
-        height becomes the new stored value.
-
-        A field still showing what it was loaded with keeps the stored value.
-        Merely viewing an entry used to re-derive and save height and both
-        scales for every entry looked at (290 of 386 vanilla entries changed
-        with no edit), and cut a category longer than the box.
+        Each field is compared on its own with what it showed straight after
+        the entry loaded; only a field that differs is written. A field the
+        entry never had is not added unless it was edited, and with no entry
+        shown nothing is written at all. Viewing an entry therefore never
+        changes it. (Earlier versions re-derived height and both scales on
+        every look — 290 of 386 stock entries changed with no edit — and filled
+        missing fields with defaults.)
         """
         d = dict(base)
-        values = self._field_values()
         shown = self._shown
         if shown is None:
-            d.update(values)
             return d
-        size_changed = any(values[k] != shown.get(k) for k in self._DERIVED_SIZE_KEYS)
-        for key, val in values.items():
-            changed = (size_changed if key in self._DERIVED_SIZE_KEYS
-                       else val != shown.get(key))
-            if changed or key not in base:
+        for key, val in self._field_values().items():
+            if val != shown.get(key):
                 d[key] = val
         return d
 
@@ -947,6 +971,9 @@ class PokedexDetailPanel(QWidget):
             self._shown = None
             self._dex_const = None
             self._species_const = None
+            self._sprite_path = None
+            self._mon_grid = None
+            self._kept_raw = {}
             self._hdr_name.setText("—")
             self._hdr_dex.setText("")
             self._hdr_const.setText("")
@@ -956,17 +983,13 @@ class PokedexDetailPanel(QWidget):
             self.f_height_ft.setValue(0)
             self.f_height_in.setValue(0)
             self.f_weight_lbs.setValue(0)
-            self.f_pokemon_scale.setMinimum(self._scale_hard_min())
-            self.f_pokemon_scale.setValue(256)
-            self.f_pokemon_offset.setValue(0)
-            self.f_trainer_scale.setValue(256)   # read-only; player derived from Scale
-            self.f_trainer_offset.setValue(-2)
+            for key, spin in self._size_spins.items():
+                spin.setValue(256 if key.endswith("Scale") else 0)
             self._height_conv.setText("")
             self._weight_conv.setText("")
-            # Drop the stale mon footprint so it can't leak into the next derivation;
-            # the player pic is project-scoped and stays measured.
-            self._mon_occ_px = _MON_OCC_PX_FALLBACK
+            self._fit_report.setVisible(False)
             self._size_preview.set_pokemon(None)
+            self._refresh_size_view()
             self._enc_list.setText(
                 '<span style="color: #777; font-style: italic;">'
                 'Not found in the wild</span>'

@@ -1,6 +1,6 @@
 """Finding F8: the Pokédex size-comparison preview ignored palette edits.
 
-`_load_gba_sprite` is a flat `QImage(path)` that reads whatever colour table
+`_load_gba_sprite` (since removed) was a flat `QImage(path)` that reads whatever colour table
 the PNG happens to carry. The authoritative palette lives in the `.pal` file,
 and unsaved edits live only in `core/sprite_palette_bus` — so editing a
 palette in the Graphics tab recoloured the header sprite and left the size
@@ -10,6 +10,10 @@ creature, disagreeing on one screen, with nothing to explain it.
 CLAUDE.md's Sprite Rendering Pipeline rule names
 `core/sprite_render.load_sprite_pixmap` as the only sanctioned way to combine
 a sprite PNG with its palette.
+
+Since 2026-12-05 the preview draws the game's grey silhouettes by default
+(that is what the game shows) and the real palettes in "Colours" mode; these
+guards cover the "Colours" mode.
 
 DO NOT REGRESS:
   * `set_pokemon` / `set_trainer` must accept a palette. Passing a path alone
@@ -63,13 +67,10 @@ def _a_sprite():
     pytest.skip("no vanilla reference sprites available on this machine")
 
 
-def _fingerprint(pm):
-    if pm is None or pm.isNull():
+def _fingerprint(grid):
+    if not grid:
         return None
-    img = pm.toImage()
-    return tuple(img.pixel(x, y)
-                 for y in range(0, min(img.height(), 48), 12)
-                 for x in range(0, min(img.width(), 48), 12))
+    return tuple(grid[y][x] for y in range(0, 48, 12) for x in range(0, 48, 12))
 
 
 def test_the_preview_api_accepts_a_palette():
@@ -81,36 +82,40 @@ def test_the_preview_api_accepts_a_palette():
 
 
 def test_rendering_follows_the_palette():
+    """In "Colours" mode the preview draws through the palette it is given.
+    (By default it draws the game's silhouettes, where colour is irrelevant.)"""
     png, root = _a_sprite()
     from core.sprite_palette_bus import get_bus
     const = "SPECIES_" + os.path.basename(os.path.dirname(png)).upper()
     pal = get_bus().ensure_pokemon_palette(root, const, "normal")
     if not pal:
         pytest.skip("no palette resolved for the sample sprite")
-    before = _fingerprint(pdp._render_sprite(png, pal))
+    preview = pdp._SizePreview()
+    preview.set_silhouette(False)
+    preview.set_pokemon(png, pal)
+    before = _fingerprint(preview._mon_grid)
     edited = [((r + 97) % 256, (g + 151) % 256, (b + 203) % 256)
               for (r, g, b) in pal]
-    after = _fingerprint(pdp._render_sprite(png, edited))
+    preview.set_pokemon(png, edited)
+    after = _fingerprint(preview._mon_grid)
     assert before != after, "the preview still ignores the palette"
-
-
-def test_the_old_flat_loader_is_palette_blind():
-    """The premise. If this ever changes, the defect has moved."""
-    png, _root = _a_sprite()
-    a = _fingerprint(pdp._load_gba_sprite(png))
-    b = _fingerprint(pdp._load_gba_sprite(png))
-    assert a == b
 
 
 def test_a_sprite_still_appears_without_a_palette():
     """Degrade, never vanish."""
     png, _root = _a_sprite()
-    assert pdp._render_sprite(png, None) is not None
+    preview = pdp._SizePreview()
+    preview.set_silhouette(False)
+    preview.set_pokemon(png, None)
+    assert preview._mon_grid is not None
 
 
 def test_no_path_renders_nothing():
-    assert pdp._render_sprite(None, ["x"]) is None
-    assert pdp._render_sprite("", None) is None
+    preview = pdp._SizePreview()
+    preview.set_pokemon(None, None)
+    assert preview._mon_grid is None
+    preview.set_pokemon("", None)
+    assert preview._mon_grid is None
 
 
 def test_the_palette_handler_refreshes_the_preview_too():
