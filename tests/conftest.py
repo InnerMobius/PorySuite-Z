@@ -28,9 +28,88 @@ This is not as thorough as a process per file (``pytest-forked``, or
 plugin, which is why it is here.
 """
 
+import importlib.util
+import os
 import sys
 
 import pytest
+
+
+def _path_for_the_run() -> str:
+    """PATH as every test file and every test is given it.
+
+    `PyQt6/__init__.py` puts its own Qt folder at the front of PATH each time
+    it is imported. The isolation below makes many files import it afresh, so
+    PATH grew all through a full run until it passed the 32767 characters
+    Windows allows a variable; after that no child process (mid2agb, make,
+    git) could start and PyQt6 itself could not be imported (2026-12-15).
+
+    So PATH gets that folder once, here, and is put back to exactly this
+    after every import and every test. `find_spec` only locates the package;
+    it does not import it.
+    """
+    path = os.environ.get('PATH', '')
+    try:
+        spec = importlib.util.find_spec('PyQt6')
+    except (ImportError, ValueError):
+        spec = None
+    if spec is not None and spec.origin:
+        qt = os.path.join(os.path.dirname(spec.origin), 'Qt6', 'bin')
+        if (os.path.isfile(os.path.join(qt, 'Qt6Core.dll'))
+                and qt not in path.split(os.pathsep)):
+            path = qt + os.pathsep + path
+    return path
+
+
+_RUN_PATH = _path_for_the_run()
+os.environ['PATH'] = _RUN_PATH
+
+
+def _restore_path() -> None:
+    if os.environ.get('PATH') != _RUN_PATH:
+        os.environ['PATH'] = _RUN_PATH
+
+
+class _SharedDllDirectory:
+    """What `os.add_dll_directory` returns here: the folder is shared by the
+    whole run, so closing one caller's handle leaves it in place."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+
+
+def _add_each_dll_directory_once() -> None:
+    """The same leak's second half. That same PyQt6 code also registers the
+    folder with Windows' DLL search on every import, and Windows caps that
+    list too: with PATH fixed, a full run got a little further and then every
+    fresh PyQt6 import failed with WinError 206. A folder already registered
+    does not need registering again."""
+    real = getattr(os, 'add_dll_directory', None)
+    if real is None:                      # not Windows
+        return
+    added = set()
+
+    def add_dll_directory(path):
+        key = os.path.normcase(os.path.abspath(path))
+        if key not in added:
+            real(path)
+            added.add(key)
+        return _SharedDllDirectory(path)
+
+    os.add_dll_directory = add_dll_directory
+
+
+_add_each_dll_directory_once()
+
 
 #: Exactly the namespaces the stub files stand in for, and nothing else.
 #:
@@ -130,6 +209,7 @@ class _IsolatedModule(pytest.Module):
         finally:
             _ENVS[self.nodeid] = _snapshot()
             _restore(before)
+            _restore_path()
 
 
 def pytest_pycollect_makemodule(module_path, parent):
@@ -142,7 +222,10 @@ def pytest_runtest_protocol(item, nextitem):
     module = item.getparent(pytest.Module)
     env = _ENVS.get(module.nodeid) if module is not None else None
     if env is None:
-        yield
+        try:
+            yield
+        finally:
+            _restore_path()
         return
     saved = _snapshot()
     _restore(env)
@@ -150,6 +233,7 @@ def pytest_runtest_protocol(item, nextitem):
         yield
     finally:
         _restore(saved)
+        _restore_path()
 
 
 # ═══════════════════════════════════════════════════════════════════════════

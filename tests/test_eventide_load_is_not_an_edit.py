@@ -407,33 +407,52 @@ def test_reloading_the_same_map_keeps_the_user_where_they_were(tmp_path, qapp):
         'reloading the same map bounced the user off the event they were on')
 
 
-@REAL
-def test_no_two_real_maps_share_a_scriptless_npc_identity(qapp):
-    """The reported shape, over the real project.
+def _maps_sharing_an_event_key(root, want=4):
+    """Stock maps whose events key the same, e.g. the Union Room attendant
+    every Pokemon Center's second floor borrows."""
+    by_script: dict = {}
+    for p in sorted((root / 'data' / 'maps').glob('*/map.json')):
+        for o in json.loads(p.read_text(encoding='utf-8')).get(
+                'object_events', []):
+            if not o.get('local_id') and o.get('script') not in (
+                    None, '', '0', 'NULL'):
+                by_script.setdefault(o['script'], {})[p.parent] = None
+    script, dirs = max(by_script.items(), key=lambda kv: len(kv[1]))
+    return script, list(dirs)[:want]
 
-    Only OBJECT events: a shared map script is legitimately one script in
-    many maps, and is handled by not restoring across maps at all.
+
+def test_stock_maps_sharing_a_script_never_carry_the_selection_across(
+        qapp, vanilla_mirror):
+    """The reported shape, over stock maps.
+
+    This used to demand that no two maps hold an event with the same key.
+    They legitimately do: one script can be used by an NPC on many maps. What
+    matters is that OPENING another map starts at its first event, while
+    reloading the same one stays put.
     """
-    import pathlib
-    maps = _some_real_maps(limit=40)
-    if len(maps) < 2:
-        pytest.skip('not enough maps in this project')
-    t, _mw = _tab(pathlib.Path(GAME))
-    seen: dict = {}
-    for d in maps:
-        try:
-            t._load_map(d)
-        except Exception:
-            continue
-        for o in t._objects:
-            k = t._object_identity(o)
-            if k is None or k[0] != 'object':
-                continue
-            if k in seen and seen[k] != d.name:
-                pytest.fail(
-                    f'{d.name} and {seen[k]} both contain a named event keyed '
-                    f'{k!r}, so switching between them restores the wrong one')
-            seen[k] = d.name
+    t, _mw = _tab(vanilla_mirror)
+    script, maps = _maps_sharing_an_event_key(vanilla_mirror)
+    assert len(maps) >= 2, 'the reference no longer has maps sharing a script'
+    key = ('object', script)
+
+    tried = 0
+    for here, there in zip(maps, maps[1:]):
+        t._load_map(there)
+        target = t._find_object_by_identity(key)
+        t._load_map(here)
+        idx = t._find_object_by_identity(key)
+        assert idx >= 0 and target >= 0, f'{script} did not key as {key!r}'
+        if target == 0 or idx == 0:
+            continue            # landing on 0 would prove nothing
+        tried += 1
+        t._on_object_changed(idx)
+        t._load_map(here)
+        assert t._current_obj_idx == idx, 'reloading the same map lost the place'
+        t._load_map(there)
+        assert t._current_obj_idx == 0, (
+            f'{here.name} -> {there.name} restored the selection onto the '
+            f'event that shares {script}')
+    assert tried, 'every shared event is the first on its map; nothing proven'
 
 
 # ─────────────────────────────────────────────────────────────────────────────
