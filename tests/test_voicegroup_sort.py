@@ -26,9 +26,12 @@ import sys
 import pytest
 
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
-for _p in (ROOT_DIR, os.path.join(ROOT_DIR, 'core')):
+for _p in (ROOT_DIR, os.path.join(ROOT_DIR, 'core'),
+           os.path.dirname(os.path.abspath(__file__))):
     if _p not in sys.path:
         sys.path.insert(0, _p)
+
+import _music_fixtures as MF  # noqa: E402
 
 GAME = os.path.join(ROOT_DIR, 'pokefirered')
 
@@ -178,66 +181,168 @@ def test_keysplit_detection_reads_the_real_file(game_copy):
     assert keysplits_into(game_copy, 'voicegroup013') == []
 
 
-@REAL
-def test_every_song_keeps_the_instrument_it_had(game_copy):
-    """The whole point. Slot numbers move, the sound does not."""
-    pytest.importorskip('mido')
-    from core.sound.song_compiler import find_mid2agb
-    if not find_mid2agb(game_copy):
-        pytest.skip('mid2agb is not available in this project')
+# Since 2026-12-15 (owner's authorization) the sort itself is checked on FIXED
+# songs, not on the project's: there it failed whenever somebody composed a song
+# on the voicegroup. tests/live_music_report.py reports on the project's songs.
+
+FIXED = pytest.mark.skipif(
+    not MF.have_reference(), reason='needs the read-only vanilla reference and mid2agb')
+
+#: Stock songs put on one stock voicegroup, 162, in a throwaway midi.cfg. Between
+#: them: repeats, loops, echo, held notes, several instrument changes, and the
+#: silent events of se_m_sing.
+SORTED_SONGS = ('mus_cycling', 'mus_net_center', 'mus_poke_center',
+                'mus_rs_vs_trainer', 'mus_victory_gym_leader', 'se_m_sing')
+
+
+@pytest.fixture
+def fixed_game(tmp_path):
     from core.sound.voicegroup_parser import parse_voice_groups
-    from core.sound.voicegroup_sort import apply_sort
+    root = str(tmp_path / 'game')
+    midi = MF.vanilla_project(root, SORTED_SONGS, voicegroup='162')
+    shutil.copy2(os.path.join(MF.REF, 'sound', 'voice_groups.inc'),
+                 os.path.join(root, 'sound'))
+    vg = parse_voice_groups(
+        os.path.join(root, 'sound', 'voice_groups.inc'))['voicegroup162']
+    yield root, midi, vg
+    from core.app_info import get_cache_dir
+    shutil.rmtree(get_cache_dir(root), ignore_errors=True)
+
+
+def _played(midi, label, instruments):
+    """The instrument OBJECTS a song picks, in order. Objects, not names: two
+    slots may share a name, and a swap between them must still be seen."""
     from core.sound.song_parser import parse_song_file
+    return [id(instruments[c.value])
+            for tr in parse_song_file(os.path.join(midi, label + '.s')).tracks
+            for c in tr.commands
+            if c.cmd == 'VOICE' and c.value is not None
+            and c.value < len(instruments)]
 
-    vgs = parse_voice_groups(os.path.join(game_copy, 'sound', 'voice_groups.inc'))
-    vg = vgs['voicegroup013']
-    before_names = [i.friendly_name if i else '' for i in vg.instruments]
 
-    # The REAL planning stage runs first. It either accepts the sort, or refuses
-    # it ONLY for the owner-decided engine limitation (2026-12-04): a voicegroup
-    # with slots past 127 cannot be sorted when a song plays an instrument the
-    # sort would move there (no MIDI program reaches it). Any other refusal --
-    # a placeholder, an out-of-step .s, lines that cannot be kept -- is a
-    # regression on this project. The whole planned sort is also exercised on a
-    # vanilla voicegroup in test_a_whole_vanilla_voicegroup_is_planned_and_sorted.
-    from core.sound import voicegroup_sort as vs
-    try:
-        plan = prepare(game_copy, vg)
-    except VoicegroupSortRefused as exc:
-        said = str(exc)
-        assert len(vg.instruments) > 128 and 'past slot 127' in said, said
-        for other in ('only source', 'no longer matches', 'shape of the rebuilt',
-                      'no .mid to renumber', 'keysplit', 'could not be found'):
-            assert other not in said, f'the sort was refused for another reason: {said}'
-        plan = vs.plan_sort(vg)
-    assert not plan.is_noop, 'voicegroup013 is not already sorted'
-    # One song is enough to prove the renumbering, and keeps the test quick:
-    # the first one the planning stage itself accepts.
-    plan.songs = [next(s for s in vs.songs_using(game_copy, vg.name)
-                       if isinstance(vs._renumbered_s(game_copy, s, plan.remap), tuple))]
-    label = plan.songs[0]
+def _everything_but_instruments(midi, label):
+    """What the song plays, its instrument numbers left out."""
+    from core.sound.safe_song_save import audible_signature
+    from core.sound.song_parser import parse_song_file
+    sig = audible_signature(parse_song_file(os.path.join(midi, label + '.s')))
+    return {t: {g: v for g, v in groups.items() if 'instrument' not in g}
+            for t, groups in sig.items()}
 
-    s_path = os.path.join(game_copy, 'sound', 'songs', 'midi', label + '.s')
-    played_before = []
-    for tr in parse_song_file(s_path).tracks:
-        played_before += [before_names[c.value] for c in tr.commands
-                          if c.cmd == 'VOICE' and c.value is not None
-                          and c.value < len(before_names)]
-    assert played_before, f'{label} picks no instrument to check'
 
-    apply_sort(game_copy, vg, plan)
+def _songs_the_sort_changed(root, midi, vg):
+    """Plan and carry out the REAL sort, then every way in which a song is not
+    what it was. Empty: every song keeps its instruments and all its music, and
+    its .s is exactly what its new .mid builds."""
+    from core.sound.safe_song_save import render_s_with_mid2agb
+    from core.sound.voicegroup_sort import apply_sort
+    labels = songs_using(root, vg.name)
+    before = {l: (_played(midi, l, vg.instruments),
+                  _everything_but_instruments(midi, l)) for l in labels}
+    assert all(p for p, _e in before.values()), 'a song picks no instrument to check'
+    plan = prepare(root, vg)                # refusing any of them is a failure
+    assert not plan.is_noop and sorted(plan.songs) == sorted(labels)
+    apply_sort(root, vg, plan)
+    wrong = []
+    for l in labels:
+        if _played(midi, l, vg.instruments) != before[l][0]:
+            wrong.append(f'{l} plays different instruments after the sort')
+        if _everything_but_instruments(midi, l) != before[l][1]:
+            wrong.append(f'{l} lost or changed music')
+        built = render_s_with_mid2agb(
+            root, l, MF.read(os.path.join(midi, l + '.mid')))
+        if MF.strict_difference(
+                MF.read_s(os.path.join(midi, l + '.s')), built, l):
+            wrong.append(f'{l}: its .mid no longer builds its .s')
+    return wrong
 
-    after_names = [i.friendly_name if i else '' for i in vg.instruments]
-    played_after = []
-    for tr in parse_song_file(s_path).tracks:
-        played_after += [after_names[c.value] for c in tr.commands
-                         if c.cmd == 'VOICE' and c.value is not None
-                         and c.value < len(after_names)]
-    assert played_after == played_before, (
-        'the song plays different instruments after the sort')
+
+@FIXED
+def test_every_song_keeps_the_instrument_it_had(fixed_game):
+    """The whole point. Slot numbers move, the sound does not. The real planning
+    stage must accept every song, and every song is sorted and checked."""
+    root, midi, vg = fixed_game
+    assert songs_using(root, 'voicegroup162') == sorted(SORTED_SONGS)
+    assert _songs_the_sort_changed(root, midi, vg) == []
     # And the voicegroup really is in order now: the named slots ascend.
-    named = [n for n in after_names if n][:40]
+    named = [i.friendly_name for i in vg.instruments
+             if i and i.friendly_name and not i.is_filler]
     assert named == sorted(named, key=str.lower), 'the slots are not sorted'
+
+
+@FIXED
+@pytest.mark.parametrize('broken', ['one track not renumbered', 'a note lost'])
+def test_the_instrument_check_notices_a_broken_sort(fixed_game, monkeypatch, broken):
+    """The check above must be able to fail. The renumbering is broken the two
+    ways that matter, and the same check has to report it."""
+    import io
+    import mido
+    from core.sound import voicegroup_sort as vs
+    real = vs.remap_midi
+
+    def remap(mid_bytes, table):
+        good = mido.MidiFile(file=io.BytesIO(real(mid_bytes, table)))
+        if broken == 'a note lost':
+            tr = next(t for t in good.tracks if any(m.type == 'note_on' for m in t))
+            note = next(m for m in tr if m.type == 'note_on' and m.velocity)
+            tr[tr.index(note)] = note.copy(velocity=1)
+        else:
+            old = mido.MidiFile(file=io.BytesIO(mid_bytes))
+            k = next(i for i, (a, b) in enumerate(zip(old.tracks, good.tracks))
+                     if a != b)
+            good.tracks[k] = old.tracks[k]
+        buf = io.BytesIO()
+        good.save(file=buf)
+        return buf.getvalue()
+    monkeypatch.setattr(vs, 'remap_midi', remap)
+    assert _songs_the_sort_changed(*fixed_game)
+
+
+@FIXED
+def test_slots_past_127_refuse_the_sort_for_that_reason_only(fixed_game):
+    """Owner's decision (2026-12-04): a voicegroup a sort would push a played
+    instrument past slot 127 in is refused, whole. Any other reason given for
+    these in-step songs is a regression."""
+    from core.sound.song_parser import parse_song_file
+    root, midi, _vg = fixed_game
+    used = {c.value for l in SORTED_SONGS
+            for tr in parse_song_file(os.path.join(midi, l + '.s')).tracks
+            for c in tr.commands if c.cmd == 'VOICE'}
+    vg = VG('voicegroup162', [I(('zz %03d' if n in used else 'aa %03d') % n, n)
+                              for n in range(160)])
+    before = {f: MF.read(os.path.join(midi, f)) for f in os.listdir(midi)}
+    with pytest.raises(VoicegroupSortRefused) as err:
+        prepare(root, vg)
+    said = str(err.value)
+    assert 'past slot 127' in said and 'Nothing was changed' in said
+    for other in ('only source', 'no longer matches', 'shape of the rebuilt',
+                  'no .mid to renumber', 'keysplit', 'could not be found'):
+        assert other not in said, f'the sort was refused for another reason: {said}'
+    assert before == {f: MF.read(os.path.join(midi, f)) for f in os.listdir(midi)}
+
+
+@pytest.mark.skipif(not MF.mid2agb(), reason='needs a built mid2agb')
+@pytest.mark.parametrize('label, sorts', [
+    (MF.SILENT_EVENTS, True), (MF.HEADER_SETTING, False), (MF.WRITTEN_OUT, False)])
+def test_songs_written_differently_are_sorted_or_refused_whole(tmp_path, label, sorts):
+    """What the sort does today with the three harmless differences of BUGS.md
+    2026-12-15. An .s that is exactly its .mid's build sorts, silent events and
+    all. One that is not, even harmlessly, stops the sort before anything is
+    written: the established contract (C70), pinned here, not changed."""
+    root = str(tmp_path / 'game')
+    midi = MF.fixture_project(root, [label])
+    vg = VG('voicegroup900', [I('slot %03d' % (127 - n), n) for n in range(128)])
+    try:
+        if sorts:
+            assert _songs_the_sort_changed(root, midi, vg) == []
+            return
+        before = {f: MF.read(os.path.join(midi, f)) for f in os.listdir(midi)}
+        with pytest.raises(VoicegroupSortRefused) as err:
+            prepare(root, vg)
+        assert label in str(err.value) and 'no longer matches' in str(err.value)
+        assert before == {f: MF.read(os.path.join(midi, f)) for f in os.listdir(midi)}
+    finally:
+        from core.app_info import get_cache_dir
+        shutil.rmtree(get_cache_dir(root), ignore_errors=True)
 
 
 REF = r'C:\GBA\READONLYREFERENCE\pokefirered'

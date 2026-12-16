@@ -260,10 +260,15 @@ That's expected — they're placeholders. Replace them with your own 32x32 PNG f
 ### Dynamic Palettes says "Active" but sprites have broken colors
 This happens when you replaced the pokefirered folder (e.g. with a fresh copy) after the Dynamic OW Palettes patch was applied. The old marker file (`.porysuite_dowp_enabled`) stayed behind from the previous folder, so PorySuite thought the patch was still applied. **Fixed in 2026-04-06**: PorySuite now checks the actual C source code for DOWP signatures instead of relying on the marker file. If the source is unpatched, the stale marker is automatically removed and the "Enable Dynamic Palettes" button re-enables. Just restart PorySuite after replacing the folder and the button will be available again.
 
+### A battle's dialogue disappeared after it was edited, or shows as empty in EVENTide
+
+Fixed in v0.1.58b. A battle moved to another map can keep its words in the old map's file. Editing one of those lines made the Trainer editor lose the whole dialogue, and EVENTide showed the boxes empty. Both editors now look the text up by its label in every map's file and save it back where it is. The words were still in the project: open the trainer again to see them. If a line cannot be written, Save names it and keeps the edit open.
+
 ### The trainer Dialogue tab says "No battle dialogue found"
 This happens when a trainer has no dialogue in disk `.inc` files, no pending in-RAM dialogue, and no live edits from the Event Editor. Normally you won't see this:
 - **New trainers** automatically get default Intro/Defeat/Post-battle text seeded into RAM as a `(Pending — not yet placed on a map)` entry the moment you add them. Default text comes from Settings → Trainer Defaults.
 - **Trainers placed on a map via the Event Editor** show up as `(live — unsaved edits)` here as soon as you add the trainerbattle command — no save needed.
+- **Battles moved to another map, or whose text is kept in another file,** are found by the text labels on the `trainerbattle` command, whichever file defines them. Edits are saved back to that file.
 - **Trainers placed on a map and saved** read from the map's `text.inc` using labels that contain the trainer's camel-case name (e.g. `PalletTown_Text_HikerFatManIntro`) or match the labels listed on the `trainerbattle` command in scripts.inc.
 
 If you still see "No battle dialogue found," check that the trainer's constant is actually referenced somewhere — use the search (Ctrl+Shift+F) from the Event Editor tab to find `trainerbattle TRAINER_YOUR_CONSTANT`.

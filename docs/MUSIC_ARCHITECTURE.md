@@ -1140,3 +1140,16 @@ Adding a new protected function means adding it to `tests/music_protected_manife
   No other contract was changed. **After this pass the music architecture is frozen again: general development
   requests must not be read as permission to revisit it.** BUGS "PorySuite: owner-authorized music correction pass —
   three audit regressions and protection gaps — FIXED 2026-12-04".
+- **2026-12-15 — two protected tests moved to fixed songs.** The owner explicitly authorized, and only authorized,
+  moving `test_named_songs_rebuild_exactly` (`test_song_save_fidelity.py`) and
+  `test_every_song_keeps_the_instrument_it_had` (`test_voicegroup_sort.py`) from the open project's songs to fixed
+  ones, because composing a song failed them. No contract and no application code changed.
+  - The strict checks are the same: the same lines in the same order. They now run on stock songs built from the
+    read-only reference, and on three invented songs in `tests/fixtures/music/`.
+  - Those three hold the differences found on 2026-12-15, which change nothing anyone hears: an unused header setting,
+    repeated bars written out in full, and silent MIDI events that a `.s` cannot hold. Both of their builds are frozen.
+  - Each defect the exporter once had is put back in a test, which requires the strict check to fail.
+  - `tests/live_music_report.py` reports on the open project's songs. It is read-only, and a difference it finds is
+    never a test failure.
+  - Found, reported and not changed: stock `mus_victory_trainer` is the one stock song of 347 that contract 13 does not
+    hold for line for line. Its repeated bars are numbered one lower after the round trip; it plays the same.

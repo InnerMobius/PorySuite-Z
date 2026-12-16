@@ -6,8 +6,8 @@ Why this exists
 A species added to a project (or one that took over a vanilla slot) is often
 given placeholder rows first, because its art does not exist yet::
 
-    SPECIES_SPRITE(HELMAROC, gMonFrontPic_CircledQuestionMark),
-    [SPECIES_HELMAROC] = gMonIcon_QuestionMark,
+    SPECIES_SPRITE(MYNEWMON, gMonFrontPic_CircledQuestionMark),
+    [SPECIES_MYNEWMON] = gMonIcon_QuestionMark,
 
 When the art arrives later it lands in ``graphics/pokemon/<slug>/`` and its
 ``gMonFrontPic_<Sym>`` symbols are declared, but nothing re-points those rows.

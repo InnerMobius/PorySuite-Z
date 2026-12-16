@@ -13766,9 +13766,13 @@ QTabBar::tab:hover:!selected {
 
             # Write edited dialogue text back to text.inc files
             try:
-                if self.trainers_editor.save_dialogue_edits():
+                written, problems = self.trainers_editor.save_dialogue_edits()
+                if written:
                     self.log("Trainer dialogue text saved to text.inc files.")
+                if problems:
+                    self._record_flush_errors("Trainer dialogue", problems)
             except Exception as exc:
+                self._record_flush_errors("Trainer dialogue", [str(exc)])
                 import logging
                 logging.getLogger(__name__).warning(
                     "_save_trainers_editor dialogue write: %s", exc

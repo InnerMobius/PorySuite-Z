@@ -1541,6 +1541,63 @@ class _PartySlotWidget(QWidget):
 # Trainer detail panel
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _battle_text_labels(content: str, trainer_const: str,
+                        rematch_too: bool = False) -> tuple[str, dict]:
+    """Which texts a trainer's battle uses, read from script source.
+
+    Returns ``(script label, {"intro"/"defeat"/"post": text label})``, or
+    ``("", {})`` when *content* starts no battle with this trainer. The post-
+    battle text is the first message after the battle, or the one inside the
+    after-battle script the command names (the gym leaders' pattern). A
+    ``_rematch`` battle counts only with *rematch_too* and only when there is
+    no ordinary one.
+    """
+    blocks: dict[str, list[str]] = {"": []}
+    cur = ""
+    for line in content.splitlines():
+        m = re.match(r"^(\w+)::?", line)
+        if m:
+            cur = m.group(1)
+            blocks[cur] = []
+        else:
+            blocks[cur].append(line.split("@", 1)[0].strip())
+
+    def _message(body: list[str]) -> str:
+        for line in body:
+            parts = line.split(None, 1)
+            if len(parts) == 2 and parts[0] == "msgbox":
+                return parts[1].split(",")[0].strip()
+        return ""
+
+    rematch = None
+    for block, body in blocks.items():
+        for i, line in enumerate(body):
+            parts = line.split(None, 1)
+            if len(parts) < 2 or not parts[0].startswith("trainerbattle"):
+                continue
+            cmd, args = parts[0], [a.strip() for a in parts[1].split(",")]
+            if args[0] != trainer_const:
+                continue
+            if "no_intro" in cmd:
+                found = {"defeat": args[1] if len(args) > 1 else ""}
+                rest = args[2:]
+            elif "earlyrival" in cmd:
+                found = {"defeat": args[2] if len(args) > 2 else ""}
+                rest = []
+            else:
+                found = {"intro": args[1] if len(args) > 1 else "",
+                         "defeat": args[2] if len(args) > 2 else ""}
+                rest = args[3:]
+            found["post"] = _message(body[i + 1:]) or next(
+                (t for t in (_message(blocks[a]) for a in rest if a in blocks)
+                 if t), "")
+            hit = block, {k: v for k, v in found.items() if v}
+            if "rematch" not in cmd:
+                return hit
+            rematch = rematch or hit
+    return rematch if rematch and rematch_too else ("", {})
+
+
 class _TrainerDetailPanel(QWidget):
     changed          = pyqtSignal()
     rename_requested = pyqtSignal(str)   # emits current const
@@ -1595,6 +1652,16 @@ class _TrainerDetailPanel(QWidget):
         self._music_extra_parts: list[str] = []
         self._party_slots: list[_PartySlotWidget] = []
         self._dialogue_labels: dict = {}   # {map_name: {type: (label, text)}}
+        # label -> the file that DEFINES it. Not always the map the battle is
+        # on: a moved battle shares its defeat text with a rematch script that
+        # stayed behind, so that text stays in the old map's file.
+        self._dialogue_files: dict[str, str] = {}
+        # What each text box showed when it was filled. Only a box the user
+        # changed is ever saved.
+        self._dialogue_shown: dict[tuple[str, str], str] = {}
+        # label -> (file, new text): edits typed but not saved yet. Kept here,
+        # not only in the boxes, because clicking another trainer rebuilds them.
+        self._unsaved_dialogue: dict[str, tuple[str, str]] = {}
         # Pending dialogue for newly-added trainers that aren't on a map yet.
         # {trainer_const: {type: (label, text)}} — held in RAM until the
         # trainer gets placed on a map via Event Editor.
@@ -1973,8 +2040,11 @@ class _TrainerDetailPanel(QWidget):
         # Harvest any edited pending dialogue for the previously-shown trainer
         # so the user's edits aren't lost when switching trainers.
         self._harvest_pending_dialogue()
+        self._harvest_dialogue()
         # Clear old dialogue widgets
         self._dialogue_edits.clear()
+        self._dialogue_shown.clear()
+        self._dialogue_files.clear()
         while self._dialogue_layout.count() > 0:
             item = self._dialogue_layout.takeAt(0)
             if item.widget():
@@ -2047,25 +2117,26 @@ class _TrainerDetailPanel(QWidget):
                     except Exception:
                         pass
 
-            # Find text labels related to this trainer
-            map_texts = {}
+            # The script says which texts the battle uses, wherever they
+            # are defined.
+            _block, labels = _battle_text_labels(
+                scripts_content, trainer_const, rematch_too=True)
+            map_texts = self._find_battle_texts(labels, texts, text_path)
+
+            # Anything the script does not name directly: go by the text
+            # labels named after the trainer.
             for label, content in texts.items():
                 label_lower = label.lower()
-                camel_lower = camel_name.lower()
-                if camel_lower not in label_lower:
+                if camel_name.lower() not in label_lower:
                     continue
-                if "intro" in label_lower:
-                    map_texts["intro"] = (label, content)
-                elif "defeat" in label_lower:
-                    map_texts["defeat"] = (label, content)
-                elif "postbattle" in label_lower or "post" in label_lower:
-                    map_texts["post"] = (label, content)
-
-            if not map_texts:
-                # Trainer referenced in scripts but no matching text labels found.
-                # Try to find text labels from the trainerbattle command arguments.
-                map_texts = self._extract_dialogue_from_script(
-                    scripts_content, trainer_const, texts)
+                for word, text_type in (("intro", "intro"),
+                                        ("defeat", "defeat"),
+                                        ("post", "post")):
+                    if word in label_lower:
+                        if text_type not in map_texts:
+                            map_texts[text_type] = (label, content)
+                            self._dialogue_files[label] = text_path
+                        break
 
             if map_texts:
                 found_any = True
@@ -2139,7 +2210,7 @@ class _TrainerDetailPanel(QWidget):
 
         # Flatten live scripts dict into a pseudo scripts.inc format.
         # We only need the trainerbattle lines + their args to be
-        # recognizable to _extract_dialogue_from_script and the
+        # recognizable to _battle_text_labels and the
         # "trainer_const in scripts_content" substring check.
         lines = []
         for label, cmds in _ALL_SCRIPTS.items():
@@ -2151,44 +2222,60 @@ class _TrainerDetailPanel(QWidget):
                     continue
                 name = cmd[0]
                 rest = cmd[1:]
-                if rest:
+                if name == 'message':
+                    # Only the label: the words may hold line breaks.
+                    lines.append(f'\tmsgbox {rest[0] if rest else ""}')
+                elif rest:
                     args = ', '.join(str(a) for a in rest)
                     lines.append(f'\t{name} {args}')
                 else:
                     lines.append(f'\t{name}')
         return (live_map, '\n'.join(lines), dict(live_texts))
 
-    def _extract_dialogue_from_script(self, scripts_content: str,
-                                       trainer_const: str,
-                                       texts: dict) -> dict:
-        """Parse trainerbattle command args to find text label references."""
+    def set_live_event_editor_text(self, label: str, text: str) -> None:
+        """Give the Event Editor's loaded copy of *label* the new words."""
+        try:
+            from eventide.ui.event_editor_tab import _ALL_SCRIPTS
+        except Exception:
+            return
+        live = _ALL_SCRIPTS.get('__texts__')
+        if live and label in live:
+            live[label] = text
+
+    def _find_battle_texts(self, labels: dict, texts: dict,
+                           text_path: str) -> dict:
+        """``{type: (label, words)}`` for every battle text in *labels*.
+
+        *texts* is what the battle's own map holds (in *text_path*). A text
+        that is not there is looked up in the rest of the project, and the
+        file that defines it is remembered in ``_dialogue_files`` so an edit
+        goes back to that file.
+        """
+        from pathlib import Path
+        from eventide.backend.eventide_utils import (
+            find_text_definitions, parse_text_inc)
+        wanted = {lbl for lbl in labels.values() if lbl}
+        try:
+            own = set(parse_text_inc(Path(text_path)))
+        except Exception:
+            own = set(texts)
+        elsewhere = find_text_definitions(
+            self._project_root, wanted - own, include_common=True)
         result = {}
-        for line in scripts_content.splitlines():
-            stripped = line.strip()
-            if not stripped.startswith("trainerbattle") or trainer_const not in stripped:
+        for text_type, label in labels.items():
+            if not label:
                 continue
-
-            # Parse: trainerbattle_single TRAINER_X, IntroLabel, DefeatLabel [, ContinueLabel]
-            # or:    trainerbattle_no_intro TRAINER_X, DefeatLabel
-            parts_after_cmd = stripped.split(None, 1)
-            if len(parts_after_cmd) < 2:
+            src = elsewhere.get(label)
+            if label in texts:
+                content = texts[label]
+            elif src is not None:
+                content = parse_text_inc(src).get(label)
+            else:
+                content = None
+            if content is None:
                 continue
-            cmd = parts_after_cmd[0]
-            args = [a.strip() for a in parts_after_cmd[1].split(",")]
-
-            if "no_intro" in cmd and len(args) >= 2:
-                defeat_label = args[1]
-                if defeat_label in texts:
-                    result["defeat"] = (defeat_label, texts[defeat_label])
-            elif len(args) >= 3:
-                intro_label = args[1]
-                defeat_label = args[2]
-                if intro_label in texts:
-                    result["intro"] = (intro_label, texts[intro_label])
-                if defeat_label in texts:
-                    result["defeat"] = (defeat_label, texts[defeat_label])
-            break
-
+            result[text_type] = (label, content)
+            self._dialogue_files[label] = str(src or text_path)
         return result
 
     def _extract_global_dialogue(self, trainer_const: str):
@@ -2197,107 +2284,34 @@ class _TrainerDetailPanel(QWidget):
 
         Returns ``(map_name, {type: (label, content)})`` or ``(None, {})``. The
         script's labels carry the owning map's name (``Route11_EventScript_Yasu``
-        / ``Route11_Text_YasuIntro``), so the text is loaded from that map's
-        ``text.inc`` — which is exactly where ``save_dialogue_edits`` writes back
-        (keyed by map_name), so edits land in the real source.
+        / ``Route11_Text_YasuIntro``), so that map's ``text.inc`` is read first.
         """
         global_path = os.path.join(
             self._project_root, "data", "scripts", "trainers.inc")
-        if not os.path.isfile(global_path):
-            return None, {}
         try:
             with open(global_path, encoding="utf-8", errors="replace") as f:
                 content = f.read()
-        except Exception:
-            return None, {}
-        if trainer_const not in content:
+        except OSError:
             return None, {}
 
-        # Split the file into label -> body-lines blocks up front so we can
-        # follow cross-block references (the post-battle "after" script).
-        label_re = re.compile(r"^(\w+)::")
-        blocks: dict[str, list[str]] = {}
-        cur = None
-        for line in content.splitlines():
-            m = label_re.match(line)
-            if m:
-                cur = m.group(1)
-                blocks[cur] = []
-            elif cur is not None:
-                blocks[cur].append(line)
-
-        def _first_text_msgbox(body: list[str]) -> str | None:
-            for bl in body:
-                s = bl.strip()
-                if s.startswith("msgbox"):
-                    parts = s.split(None, 1)
-                    if len(parts) > 1:
-                        lbl = parts[1].split(",")[0].strip()
-                        if "_Text_" in lbl:
-                            return lbl
-            return None
-
-        intro = defeat = post = None
-        block_label = None
-        for lbl, body in blocks.items():
-            hit = None
-            for bl in body:
-                s = bl.strip()
-                if (s.startswith("trainerbattle") and trainer_const in s
-                        and "rematch" not in s.split(None, 1)[0]):
-                    hit = s
-                    break
-            if hit is None:
-                continue
-            block_label = lbl
-            cmd = hit.split(None, 1)[0]
-            args = [a.strip() for a in hit.split(None, 1)[1].split(",")]
-            after_label = None
-            if "no_intro" in cmd and len(args) >= 2:
-                defeat = args[1]
-                if len(args) >= 3:
-                    after_label = args[2]
-            elif len(args) >= 3:
-                intro, defeat = args[1], args[2]
-                if len(args) >= 4:
-                    after_label = args[3]
-            # Post-battle text: an inline msgbox in this block, or (the common
-            # FR pattern) a msgbox inside the after-battle script named by the
-            # trainerbattle's last argument.
-            post = _first_text_msgbox(body)
-            if post is None and after_label and after_label in blocks:
-                post = _first_text_msgbox(blocks[after_label])
-            break
-
-        if not (intro or defeat or post):
-            return None, {}
-
-        # Owning map = the label's prefix (before _EventScript_ / _Text_).
-        ref = block_label or intro or defeat or post
+        block_label, labels = _battle_text_labels(content, trainer_const)
         map_name = ""
-        for marker in ("_EventScript_", "_Text_"):
-            if ref and marker in ref:
-                map_name = ref.split(marker, 1)[0]
-                break
+        for ref in [block_label, *labels.values()]:
+            for marker in ("_EventScript_", "_Text_"):
+                if not map_name and ref and marker in ref:
+                    map_name = ref.split(marker, 1)[0]
         if not map_name:
             return None, {}
 
         text_path = os.path.join(
             self._project_root, "data", "maps", map_name, "text.inc")
-        texts = {}
-        if os.path.isfile(text_path):
-            try:
-                from pathlib import Path
-                from eventide.backend.eventide_utils import parse_text_inc
-                texts = dict(parse_text_inc(Path(text_path)))
-            except Exception:
-                texts = {}
-
-        map_texts = {}
-        for text_type, lbl in (("intro", intro), ("defeat", defeat),
-                               ("post", post)):
-            if lbl and lbl in texts:
-                map_texts[text_type] = (lbl, texts[lbl])
+        try:
+            from pathlib import Path
+            from eventide.backend.eventide_utils import parse_text_inc
+            texts = dict(parse_text_inc(Path(text_path)))
+        except Exception:
+            texts = {}
+        map_texts = self._find_battle_texts(labels, texts, text_path)
         return (map_name, map_texts) if map_texts else (None, {})
 
     def _add_dialogue_group(self, map_name: str, map_texts: dict, text_path: str,
@@ -2340,7 +2354,12 @@ class _TrainerDetailPanel(QWidget):
 
             header = QHBoxLayout()
             header.addWidget(QLabel(type_labels.get(text_type, text_type)))
-            label_tag = QLabel(f"[{label_name}]")
+            src = self._dialogue_files.get(label_name, "")
+            kept_in = os.path.basename(os.path.dirname(src)) if src else ""
+            away = (f"  kept in {kept_in}/{os.path.basename(src)}"
+                    if src and os.path.normpath(src)
+                    != os.path.normpath(text_path) else "")
+            label_tag = QLabel(f"[{label_name}]{away}")
             label_tag.setStyleSheet("color: #777; font-size: 10px;")
             header.addWidget(label_tag)
             header.addStretch()
@@ -2350,7 +2369,9 @@ class _TrainerDetailPanel(QWidget):
                 max_chars_per_line=36,
                 max_lines=type_max_lines.get(text_type, 8),
             )
-            edit.set_inc_text(content or "")
+            unsaved = self._unsaved_dialogue.get(label_name)
+            edit.set_inc_text(unsaved[1] if unsaved else (content or ""))
+            self._dialogue_shown[(map_name, text_type)] = edit.get_inc_text()
             edit.setMaximumHeight(100)
             edit.setPlaceholderText(f"(empty {text_type} text)")
             edit.connectChanged(lambda: self.changed.emit())
@@ -2398,19 +2419,30 @@ class _TrainerDetailPanel(QWidget):
         """Drop the pending entry once the trainer is placed on a real map."""
         self._pending_dialogue.pop(trainer_const, None)
 
-    def collect_dialogue(self) -> dict:
-        """Collect edited dialogue text. Returns {(map, type): (label, new_text)}."""
-        # Keep pending dialogue in RAM in sync with the editor widgets so
-        # edits don't get lost at save-time or when switching trainers.
+    def _harvest_dialogue(self) -> None:
+        """Move what the user typed out of the text boxes into
+        ``_unsaved_dialogue``. A box nobody changed is left out: writing it
+        would put old words back over a change made elsewhere."""
+        for key, edit in self._dialogue_edits.items():
+            map_name, text_type = key
+            if map_name not in self._dialogue_labels or key not in self._dialogue_shown:
+                continue
+            label, _on_file = self._dialogue_labels[map_name][text_type]
+            src = self._dialogue_files.get(label)
+            text = edit.get_inc_text()
+            if src and text != self._dialogue_shown[key]:
+                self._unsaved_dialogue[label] = (src, text)
+                self._dialogue_shown[key] = text
+
+    def unsaved_dialogue(self) -> dict:
+        """Every battle text typed and not saved yet, for every trainer
+        visited: ``{label: (file that defines it, new text)}``."""
         self._harvest_pending_dialogue()
-        result = {}
-        for (map_name, text_type), edit in self._dialogue_edits.items():
-            if map_name in self._dialogue_labels:
-                map_texts = self._dialogue_labels[map_name]
-                if text_type in map_texts:
-                    label_name = map_texts[text_type][0]
-                    result[(map_name, text_type)] = (label_name, edit.get_inc_text())
-        return result
+        self._harvest_dialogue()
+        return dict(self._unsaved_dialogue)
+
+    def dialogue_saved(self, label: str) -> None:
+        self._unsaved_dialogue.pop(label, None)
 
     # ── Rematch tier support (integrated into Party tab) ────────────────────
 
@@ -3421,47 +3453,38 @@ class TrainersTabWidget(QWidget):
         # up for this edit just like every other edit.
         self.changed.emit()
 
-    def save_dialogue_edits(self) -> bool:
-        """Write edited dialogue text back to the correct text.inc files.
+    def save_dialogue_edits(self) -> tuple[bool, list[str]]:
+        """Write edited battle texts to the files that define them.
 
-        Returns True if any files were modified.
+        Returns (anything written, problems). An edit that could not be
+        written stays unsaved, so the next Save tries it again.
         """
         if not self._detail_panel:
-            return False
-
-        dialogue_data = self._detail_panel.collect_dialogue()
-        if not dialogue_data:
-            return False
-
-        # Group edits by text.inc file path
-        from collections import defaultdict as _dd
-        edits_by_file: dict[str, dict[str, str]] = _dd(dict)
-
-        for (map_name, text_type), (label, new_text) in dialogue_data.items():
-            text_path = os.path.join(
-                self._project_root, "data", "maps", map_name, "text.inc")
-            edits_by_file[text_path][label] = new_text
-
-        modified = False
-        for text_path, label_updates in edits_by_file.items():
-            if not os.path.isfile(text_path):
-                continue
+            return False, []
+        from pathlib import Path
+        from eventide.backend.eventide_utils import parse_text_inc, write_text_inc
+        _map, _scripts, live_texts = \
+            self._detail_panel._get_live_event_editor_state()
+        modified, problems = False, []
+        for label, (path, text) in self._detail_panel.unsaved_dialogue().items():
+            where = f"{os.path.basename(os.path.dirname(path))}/{os.path.basename(path)}"
             try:
-                from pathlib import Path
-                from eventide.backend.eventide_utils import parse_text_inc, write_text_inc
-                texts = parse_text_inc(Path(text_path))
-                changed = False
-                for label, new_text in label_updates.items():
-                    if label in texts and texts[label] != new_text:
-                        texts[label] = new_text
-                        changed = True
-                if changed:
-                    write_text_inc(texts, Path(text_path))
+                on_disk = parse_text_inc(Path(path)).get(label)
+                if on_disk is None and label not in live_texts:
+                    problems.append(f"{label}: it is no longer in {where}")
+                    continue
+                if on_disk is not None and on_disk != text:
+                    write_text_inc({label: text}, Path(path))
                     modified = True
             except Exception as exc:
-                log.warning("save_dialogue_edits write %s: %s", text_path, exc)
-
-        return modified
+                log.warning("save_dialogue_edits %s in %s: %s", label, path, exc)
+                problems.append(f"{label} in {where}: {exc}")
+                continue
+            # The Event Editor may hold the same text, and is saved next: the
+            # old words must not be written back over these.
+            self._detail_panel.set_live_event_editor_text(label, text)
+            self._detail_panel.dialogue_saved(label)
+        return modified, problems
 
     def show_script_warnings(self, const: str):
         """Scan script files for references to const and display warning."""
@@ -3928,7 +3951,7 @@ class TrainersTabWidget(QWidget):
         note = QLabel(
             "The NPC will be placed at tile (1, 1) on the destination map.\n"
             "Open Porymap afterward to move it to the right spot.\n\n"
-            "Tip: save your project first so your latest dialogue moves with it.")
+            "Dialogue you changed here is saved first, so it moves with the battle.")
         note.setStyleSheet("color: #888; font-size: 10px;")
         v.addWidget(note)
 
@@ -3945,6 +3968,16 @@ class TrainersTabWidget(QWidget):
                       else src_folders[0])
         dst_folder = dst_combo.currentData()
         if not dst_folder:
+            return
+
+        # The move renames texts on disk. An unsaved edit would be left naming
+        # a text that no longer exists, so it goes to disk first.
+        _saved, problems = self.save_dialogue_edits()
+        if problems:
+            QMessageBox.critical(
+                self, "Move cancelled",
+                "Your dialogue changes could not be saved, so nothing was "
+                "moved:\n\n" + "\n".join(problems))
             return
 
         res = mover.move(const, src_folder, dst_folder, x=1, y=1)

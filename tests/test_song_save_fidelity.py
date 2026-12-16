@@ -9,8 +9,13 @@ after it slid earlier (Kakariko 455 -> 283 notes, 98.8 s -> 72.0 s), echo /
 vibrato / bend-range / tuning commands vanished, closing silence was cut and
 volumes dropped by one.
 
-These tests run on COPIES of the project's real songs in temp folders, with
-the project's own mid2agb. Nothing in the project is ever written.
+These tests run on COPIES of songs in temp folders, with the project's own
+mid2agb. Nothing in the project is ever written.
+
+The exporter's named round trip runs on FIXED songs (tests/_music_fixtures.py)
+since 2026-12-15, by the owner's authorization: on the project's own songs it
+failed whenever somebody composed. The check is the same strict one. What the
+project's songs look like is reported, never failed: tests/live_music_report.py.
 
 Locked down:
   * The exporter: mid2agb run on song_to_midi(parse(.s)) gives back the .s,
@@ -44,18 +49,84 @@ from core.sound.midi_exporter import song_to_midi  # noqa: E402
 from core.sound.song_compiler import find_mid2agb  # noqa: E402
 from core.sound import safe_song_save as SSS  # noqa: E402
 
+import _music_fixtures as MF  # noqa: E402
+
 GAME = os.path.join(ROOT_DIR, "pokefirered")
 REAL_MIDI = os.path.join(GAME, "sound", "songs", "midi")
 _HAVE_PROJECT = bool(find_mid2agb(GAME)) and os.path.isfile(os.path.join(REAL_MIDI, "midi.cfg"))
 
-# Each one exposed a defect: repeats (kakariko, title, castle_town, faron_woods,
-# lostwoods, berry_pick), effects + echo + repeated tempos (vs_gigalakitu,
-# cycling, level_up), MEMACC (rs_vs_trainer), time signatures (se_note_a,
-# se_card_flip, se_m_sing, silph), trailing silence (se_door).
-SONGS = ["mus_kakariko", "mus_castle_town", "mus_title", "mus_faron_woods",
-         "mus_lostwoods", "mus_vs_gigalakitu", "mus_cycling", "mus_berry_pick",
+# Stock songs, one or more for every defect the exporter had: repeats (lavender,
+# title, berry_pick), effects + echo (poke_center, victory_gym_leader, cycling,
+# level_up), tempo changes (vs_deoxys, silph), held notes (vs_trainer), MEMACC
+# (rs_vs_trainer), time signatures (se_note_a, se_card_flip, se_m_sing, silph),
+# trailing silence (se_door).
+SONGS = ["mus_lavender", "mus_vs_trainer", "mus_title", "mus_poke_center",
+         "mus_victory_gym_leader", "mus_vs_deoxys", "mus_cycling", "mus_berry_pick",
          "mus_level_up", "mus_rs_vs_trainer", "se_note_a", "se_card_flip",
          "se_m_sing", "mus_silph", "se_door"]
+
+
+def _without(*controls):
+    """An exporter that loses these controllers, as the old one did."""
+    def export(song):
+        mid = song_to_midi(song)
+        for tr in mid.tracks:
+            held, kept = 0, []
+            for m in tr:
+                if m.type == "control_change" and m.control in controls:
+                    held += m.time
+                    continue
+                kept.append(m.copy(time=m.time + held))
+                held = 0
+            tr[:] = kept
+        return mid
+    return export
+
+
+def _changed(pick, change):
+    """An exporter whose messages that *pick* accepts are put through *change*."""
+    def export(song):
+        mid = song_to_midi(song)
+        hits = 0
+        for tr in mid.tracks:
+            for i, m in enumerate(tr):
+                if pick(m, i, tr):
+                    tr[i] = change(m)
+                    hits += 1
+        assert hits, "the broken exporter changed nothing, so it proves nothing"
+        return mid
+    return export
+
+
+def _patterns_take_no_time(song):
+    """The original defect: a called bar was not played, so all after it slid."""
+    for tr in song.tracks:
+        tr.commands[:] = [c for c in tr.commands if c.cmd != "PATT"]
+    return song_to_midi(song)
+
+
+# What the exporter once got wrong (BUGS_ARCHIVE 2026-11-15) -> (a fixed song that
+# must show it, an exporter with that defect put back).
+OLD_DEFECTS = {
+    "called bars dropped": ("mus_lavender", _patterns_take_no_time),
+    "echo dropped": ("mus_poke_center", _without(29, 30)),
+    "bend range dropped": ("mus_cycling", _without(20)),
+    "vibrato speed dropped": ("mus_title", _without(21)),
+    "memory commands dropped": ("mus_rs_vs_trainer", _without(12, 13, 14, 15, 16, 17)),
+    "volumes one lower": ("mus_victory_gym_leader", _changed(
+        lambda m, i, tr: m.type == "control_change" and m.control == 7 and m.value > 1,
+        lambda m: m.copy(value=m.value - 1))),
+    "later tempos lost": ("mus_vs_deoxys", _changed(
+        lambda m, i, tr: m.type == "set_tempo" and any(x.type == "set_tempo" for x in tr[:i]),
+        lambda m: m.copy(tempo=500000))),
+    "closing silence cut": ("se_door", _changed(
+        lambda m, i, tr: m.type == "end_of_track" and m.time > 0, lambda m: m.copy(time=0))),
+    "time signature lost": ("se_note_a", _changed(
+        lambda m, i, tr: m.type == "time_signature", lambda m: mido.MetaMessage(
+            "time_signature", numerator=7, denominator=8, time=m.time))),
+    "one note a tick short": ("mus_vs_trainer", _changed(
+        lambda m, i, tr: m.type == "note_off" and m.time > 4, lambda m: m.copy(time=m.time - 2))),
+}
 
 
 def _project_copy(d, labels):
@@ -81,18 +152,58 @@ def _read(path):
 class ExporterRoundTripTest(unittest.TestCase):
     """mid2agb(song_to_midi(parse(.s))) == .s — the exporter loses nothing."""
 
+    @unittest.skipUnless(MF.have_reference(), "needs the read-only vanilla reference")
     def test_named_songs_rebuild_exactly(self):
         with tempfile.TemporaryDirectory() as d:
-            _project_copy(d, [])
+            midi = MF.vanilla_project(os.path.join(d, "game"), SONGS)
             for label in SONGS:
                 with self.subTest(song=label):
-                    text = _read(os.path.join(REAL_MIDI, label + ".s")).decode("latin-1")
-                    buf = io.BytesIO()
-                    song_to_midi(parse_song_file(os.path.join(REAL_MIDI, label + ".s"))).save(file=buf)
-                    out = SSS.render_s_with_mid2agb(d, label, buf.getvalue())
+                    s_path = os.path.join(midi, label + ".s")
+                    text = _read(s_path).decode("latin-1")
+                    out = MF.rebuild_from_s(os.path.join(d, "game"), label, s_path)
                     diff = SSS.compare_s(text, out, label)
                     self.assertTrue(diff.same_length and not diff.changed,
                                     f"{label}: {diff.describe()}")
+
+    @unittest.skipUnless(MF.have_reference(), "needs the read-only vanilla reference")
+    def test_the_named_songs_still_expose_every_old_defect(self):
+        """The strict check is only as good as its songs. Each defect the exporter had is put
+        back into the rendered .mid, and the strict check must fail on the song kept for it."""
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "game")
+            midi = MF.vanilla_project(root, sorted({s for s, _e in OLD_DEFECTS.values()}))
+            for defect, (label, broken) in OLD_DEFECTS.items():
+                with self.subTest(defect=defect):
+                    self.assertIn(label, SONGS)
+                    s_path = os.path.join(midi, label + ".s")
+                    out = MF.rebuild_from_s(root, label, s_path, export=broken)
+                    self.assertTrue(MF.strict_difference(MF.read_s(s_path), out, label),
+                                    f"{label} does not notice: {defect}")
+
+    def test_known_layout_differences_build_exactly_the_frozen_files(self):
+        """Three songs whose .mid and .s are written differently and play the same (BUGS.md
+        2026-12-15). Still strict: both ways of building each one must give the frozen text,
+        line for line, so a real loss in them fails here like in any other song."""
+        with tempfile.TemporaryDirectory() as d:
+            root = os.path.join(d, "game")
+            midi = MF.fixture_project(root)
+            for label, from_mid, from_s in (
+                    (MF.HEADER_SETTING, ".expected_build.s", ".expected_build.s"),
+                    (MF.WRITTEN_OUT, ".expected_build.s", ".expected_build.s"),
+                    (MF.SILENT_EVENTS, ".s", ".expected_render_build.s")):
+                with self.subTest(song=label):
+                    s_path = os.path.join(midi, label + ".s")
+                    text = MF.read_s(s_path)
+                    built = SSS.render_s_with_mid2agb(
+                        root, label, _read(os.path.join(midi, label + ".mid")))
+                    self.assertEqual(
+                        MF.strict_difference(MF.read_s(MF.fixture(label + from_mid)), built, label), "")
+                    again = MF.rebuild_from_s(root, label, s_path)
+                    self.assertEqual(
+                        MF.strict_difference(MF.read_s(MF.fixture(label + from_s)), again, label), "")
+                    self.assertTrue(MF.strict_difference(text, again, label),
+                                    "this song no longer holds the difference it is kept for")
+                    self.assertEqual(MF.judge(text, again, label).kind, MF.LAYOUT)
 
     @unittest.skipUnless(os.environ.get("PORYSUITE_FULL_SONG_SWEEP"),
                          "set PORYSUITE_FULL_SONG_SWEEP=1 to check every song (~2 min)")

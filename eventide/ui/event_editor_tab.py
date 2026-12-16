@@ -5616,6 +5616,15 @@ class _PlayMonCryWidget(_CommandWidget):
 # Page 3 commands — Battles, Items & System
 # ═════════════════════════════════════════════════════════════════════════════
 
+def _battle_argument_labels(cmd) -> list:
+    """The names a trainer battle command passes after the trainer: its texts,
+    and possibly a script. Empty for every other command."""
+    if not (cmd and len(cmd) > 1 and str(cmd[0]).startswith('trainerbattle')):
+        return []
+    args = [a.strip() for a in ','.join(str(p) for p in cmd[1:]).split(',')]
+    return [a for a in args[1:] if re.fullmatch(r'[A-Za-z_]\w*', a)]
+
+
 def _make_text_field(label_combo, texts: dict, label_text: str = 'Text:'):
     """Create a label combo + editable text area pair.
 
@@ -9033,6 +9042,7 @@ class EventEditorTab(QWidget):
         # bare symbol and an edit to it was dropped on save.
         self._external_text_files: dict[str, Path] = {}
         self._external_text_baseline: dict[str, str] = {}
+        self._texts_at_load: dict[str, str] = {}
         # Content hash of every file this tab READ, taken at read time. Save
         # re-checks them and refuses to write over a file something else has
         # changed since. See _changed_on_disk().
@@ -10701,6 +10711,9 @@ class EventEditorTab(QWidget):
                 if (cmd and cmd[0] == 'message' and len(cmd) > 1
                         and cmd[1] and not (len(cmd) > 2 and cmd[2])):
                     yield str(cmd[1]).strip()
+                # A battle names its intro/defeat/... texts as arguments. One
+                # moved from another map can leave its defeat text there.
+                yield from _battle_argument_labels(cmd)
 
         def _walk(value):
             """Every command list inside *value*, whatever shape it is.
@@ -11101,6 +11114,7 @@ class EventEditorTab(QWidget):
         # reference it are loaded — the PC script comes from data/scripts/,
         # so its message labels are not known until the step above ran.
         self._resolve_external_texts()
+        self._texts_at_load = dict(self._texts)
 
         # Make available to stringizer for movement step lookups
         # Also stash texts under a special key so trainer battle stringizer
@@ -21908,6 +21922,8 @@ class EventEditorTab(QWidget):
         scripts_path = self._map_dir / 'scripts.inc'
         text_path = self._map_dir / 'text.inc'
 
+        self._claim_edited_battle_texts()
+
         try:
             # text.inc is written BEFORE scripts.inc, deliberately: a new
             # script usually references new text labels, so if the save
@@ -22116,6 +22132,26 @@ class EventEditorTab(QWidget):
 
         except Exception as e:
             QMessageBox.critical(self, 'Save', str(e))
+
+    def _claim_edited_battle_texts(self):
+        """Find a home for every battle text the user edited.
+
+        The battle's text boxes write straight into ``self._texts``, but Save
+        writes only this map's own texts and the borrowed ones it knows the
+        owner of. An edit to any other (a rematch text in ``data/text/``, a
+        label picked or typed in the battle itself) went nowhere, silently.
+        """
+        for obj in self._objects:
+            for page in obj.get('_pages') or ():
+                for cmd in page.get('commands') or ():
+                    for label in _battle_argument_labels(cmd):
+                        if label not in self._texts:
+                            continue
+                        content = self._texts[label]
+                        shown = self._texts_at_load.get(label)
+                        if (content != shown and self._raw_text_is_this_maps(
+                                label, content, shown)):
+                            self._local_text_labels.add(label)
 
     def _save_external_texts(self):
         """Write CHANGED borrowed texts back to the map that owns them.
