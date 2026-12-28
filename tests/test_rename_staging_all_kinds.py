@@ -773,7 +773,7 @@ def _species_window(root, on_screen):
             tree.setCurrentItem(tree.topLevelItem(i))
     win._mark_list_item_dirty = lambda *a, **k: None
     win.sectionDirtyChanged = types.SimpleNamespace(emit=lambda *a: None)
-    _bind(win, "_show_species_name", "_apply_species_name_only",
+    _bind(win, "_relabel_evo_species", "_show_species_name", "_apply_species_name_only",
           "_staged_rename_for", "_cancel_staged_rename")
     return win
 

@@ -390,3 +390,105 @@ def test_dialog_add_does_not_invent_conditional_keys(qapp, tmp_path,
     dlg._on_add()
     assert dlg._locs[-1] == {'id': 'HEAL_LOCATION_NEW', 'map': '', 'x': 0,
                              'y': 0, 'respawn_map': ''}
+
+
+# ── One spot for both: respawning on the landing tile ───────────────────────
+
+PAIR_TMPL = (
+    '## for heal_location in heal_locations\n'
+    '{{ heal_location.map }} {{ heal_location.x }} {{ heal_location.y }} '
+    '{{ heal_location.respawn_map }}\n'
+    '{% if existsIn(heal_location, "respawn_x") %}'
+    '{ {{ heal_location.respawn_x }}, {{ heal_location.respawn_y }} }'
+    '{% else %}{ -1, -1 }{% endif %}, // kept\n'
+    '## endfor\n')
+
+
+def _same_map(**extra):
+    return _entry(respawn_map='MAP_PALLET_TOWN', **extra)
+
+
+def _template(root):
+    return (root / 'src' / 'data' / 'heal_locations.json.txt').read_bytes()
+
+
+@pytest.mark.parametrize('template', [PAIR_TMPL, EXTENDED_TMPL])
+def test_one_spot_adds_only_its_branch(tmp_path, template):
+    root = _project(tmp_path, entries=[])
+    path = root / 'src' / 'data' / 'heal_locations.json.txt'
+    raw = template.replace('\n', '\r\n').encode()       # line endings kept
+    path.write_bytes(raw)
+    fields = hl.engine_fields(str(root))
+    assert hl.can_use_one_spot(str(root))
+    assert not hl.template_uses_one_spot(str(root))
+    assert hl.enable_one_spot(str(root)) == (True, '')
+    new = path.read_bytes()
+    tag = b'{% else if heal_location.map == heal_location.respawn_map %}'
+    import re
+    assert new.count(tag) in (1, 2)
+    assert re.sub(re.escape(tag) + rb'(?:(?!\{%).)*', b'', new) == raw
+    # What an entry must hold did not change, and a second run does nothing.
+    assert hl.engine_fields(str(root)) == fields
+    assert hl.enable_one_spot(str(root)) == (True, '')
+    assert path.read_bytes() == new
+
+
+def test_one_spot_refuses_a_template_it_does_not_know(tmp_path):
+    odd = PAIR_TMPL + '{{ heal_location.respawn_x }}\n'
+    root = _project(tmp_path, template=odd, entries=[])
+    assert not hl.can_use_one_spot(str(root))
+    assert not hl.enable_one_spot(str(root))[0]
+    assert _template(root) == odd.replace('\n', os.linesep).encode()
+
+
+def test_dialog_one_spot_follows_the_tile_above(qapp, tmp_path, quiet_boxes):
+    from eventide.ui.heal_locations_dialog import HealLocationsDialog
+    root = _project(tmp_path, template=PAIR_TMPL, entries=[
+        _same_map(respawn_x=6, respawn_y=7, zz=1),
+        _entry(id='HEAL_LOCATION_VIRIDIAN_CITY')])
+    js = root / 'src' / 'data' / 'heal_locations.json'
+    before = js.read_bytes(), _template(root)
+    dlg = HealLocationsDialog(str(root))
+    for row in (0, 1, 0):                                # looking
+        dlg._list.setCurrentRow(row)
+        assert dlg._same.isEnabled() == (row == 0)
+        assert not dlg._same.isChecked()
+    dlg._on_save()
+    assert (js.read_bytes(), _template(root)) == before
+
+    dlg = HealLocationsDialog(str(root))
+    dlg._list.setCurrentRow(0)
+    dlg._same.click()
+    assert dlg._same.isChecked() and not dlg._rx.isEnabled()
+    dlg._on_save()
+    assert hl.load(str(root)) == [
+        _same_map(zz=1), _entry(id='HEAL_LOCATION_VIRIDIAN_CITY')]
+    assert hl.template_uses_one_spot(str(root))
+
+    # Reopened: still ticked; unticking names the tile in use.
+    dlg = HealLocationsDialog(str(root))
+    dlg._list.setCurrentRow(0)
+    assert dlg._same.isChecked()
+    dlg._same.click()
+    assert not dlg._same.isChecked() and dlg._rx.isEnabled()
+    dlg._on_save()
+    assert hl.load(str(root))[0] == _same_map(zz=1, respawn_x=6, respawn_y=8)
+
+
+def test_dialog_asks_before_one_spot_moves_other_places(qapp, tmp_path,
+                                                        quiet_boxes,
+                                                        monkeypatch):
+    from PyQt6.QtWidgets import QMessageBox
+    from eventide.ui.heal_locations_dialog import HealLocationsDialog
+    root = _project(tmp_path, template=PAIR_TMPL, entries=[
+        _same_map(respawn_x=6, respawn_y=7),
+        _same_map(id='HEAL_LOCATION_VIRIDIAN_CITY')])
+    asked = []
+    monkeypatch.setattr(QMessageBox, 'question', lambda *a, **k: (
+        asked.append(a[2]), QMessageBox.StandardButton.No)[1])
+    dlg = HealLocationsDialog(str(root))
+    dlg._list.setCurrentRow(0)
+    dlg._same.click()
+    assert 'HEAL_LOCATION_VIRIDIAN_CITY' in asked[0]
+    assert not dlg._same.isChecked() and not dlg.isWindowModified()
+    assert dlg._rx.value() == 6

@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
 Color = Tuple[int, int, int]
 
@@ -56,28 +56,77 @@ def _to_upper(slug: str) -> str:
     return slug.upper()
 
 
-def _existing_palette_tags(root: str) -> dict[str, int]:
-    """Scan `event_object_movement.c` for every `OBJ_EVENT_PAL_TAG_*` and
-    return `{tag_name: tag_value}`.  Used both to find the next free tag
-    value AND to detect name collisions when auto-naming the new tag.
-    """
-    path = os.path.join(root, "src", "event_object_movement.c")
-    if not os.path.isfile(path):
-        return {}
-    text = _read(path)
-    out: dict[str, int] = {}
-    for m in re.finditer(
-        r"#define\s+(OBJ_EVENT_PAL_TAG_\w+)\s+(0x[0-9a-fA-F]+|\d+)", text
-    ):
-        try:
-            out[m.group(1)] = int(m.group(2), 0)
-        except ValueError:
-            pass
+_DEFINE_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)[ \t]+([^\r\n]*)", re.M)
+_PALETTE_ENTRY_RE = re.compile(r"\{\s*gObjectEventPal_\w+\s*,\s*([^{}]+?)\s*\}")
+_VALUE_TOKEN_RE = re.compile(r"0[xX][0-9a-fA-F]+|\d+|[A-Za-z_]\w*|\S")
+
+
+def _project_defines(root: str) -> Dict[str, List[str]]:
+    """Every ``#define NAME value`` in ``src/`` and ``include/``. A name can
+    be defined more than once (``#if`` branches, file-local names)."""
+    out: Dict[str, List[str]] = {}
+    for top in ("include", "src"):
+        for folder, _dirs, files in os.walk(os.path.join(root, top)):
+            for name in files:
+                if not name.endswith((".h", ".c")):
+                    continue
+                try:
+                    text = _read(os.path.join(folder, name))
+                except OSError:
+                    continue
+                for m in _DEFINE_RE.finditer(text):
+                    value = re.split(r"//|/\*", m.group(2))[0].strip()
+                    out.setdefault(m.group(1), []).append(value)
     return out
 
 
+def _tag_numbers(
+    expr: str, defines: Dict[str, List[str]], seen: frozenset = frozenset(),
+) -> Set[int]:
+    """Every number ``expr`` can stand for: a number, another name, or a sum
+    or difference of those. Empty when it is anything else."""
+    totals, sign = {0}, 1
+    tokens = [t for t in _VALUE_TOKEN_RE.findall(expr) if t not in "()"]
+    if not tokens or len(tokens) % 2 == 0:
+        return set()
+    for i, token in enumerate(tokens):
+        if i % 2:
+            if token not in "+-":
+                return set()
+            sign = 1 if token == "+" else -1
+            continue
+        if token[0].isdigit():
+            try:
+                values = {int(token, 0)}
+            except ValueError:
+                return set()
+        elif token in seen:
+            return set()
+        else:
+            values = set()
+            for value in defines.get(token, ()):
+                values |= _tag_numbers(value, defines, seen | {token})
+        totals = {t + sign * v for t in totals for v in values}
+    return totals
+
+
+def _existing_palette_tags(root: str) -> Dict[str, Set[int]]:
+    """``{OBJ_EVENT_PAL_TAG_* name: the numbers it stands for}`` for every one
+    defined in `event_object_movement.c`, including a tag defined through
+    another name whose number lives in some header."""
+    path = os.path.join(root, "src", "event_object_movement.c")
+    if not os.path.isfile(path):
+        return {}
+    defines = _project_defines(root)
+    return {
+        m.group(1): _tag_numbers(m.group(1), defines)
+        for m in _DEFINE_RE.finditer(_read(path))
+        if m.group(1).startswith("OBJ_EVENT_PAL_TAG_")
+    }
+
+
 def _pick_unique_tag_name(
-    existing: dict[str, int], info_name: str
+    existing: Dict[str, Set[int]], info_name: str
 ) -> Tuple[str, str]:
     """Return (new_tag, suffix_slug) for the fork.
 
@@ -138,30 +187,37 @@ _FORK_BASE_TAG = 0x1400
 _OBJ_EVENT_PAL_TAG_NONE = 0x11FF  # not a "real" tag; never count toward "next"
 
 
-def _next_palette_tag_value(existing: dict[str, int]) -> int:
-    """Pick the next free OBJ-palette tag value for a new fork.
+def next_palette_tag_value(root: str) -> int:
+    """The next free OBJ-palette tag number for a new sprite palette.
 
-    Skips reserved system tag values (TAG_WEATHER_START at 0x1200, the
-    field-effect refactor tags at 0x1300/0x1301, etc.) so forked NPC
-    palettes can't collide with another subsystem at runtime.  Always
-    returns >= `_FORK_BASE_TAG` (0x1400) so we stay above every reserved
-    range vanilla pokefirered defines.
+    The ONE allocator: forking a palette and adding a sprite both use it.
+    The game draws a sprite with the FIRST palette registered under its
+    number, so a number anything else in the project uses must never be
+    handed out. Counts every name containing TAG anywhere in the source
+    (other systems share the namespace) and every registered object palette,
+    through however many names its number is spelled.
+
+    Starts above the highest object palette tag, and never below
+    `_FORK_BASE_TAG`. OBJ_EVENT_PAL_TAG_NONE (0x11FF) is a terminator, not a
+    tag: counting it would hand out 0x1200, the weather palette's number.
     """
-    # Filter out the NONE sentinel from "existing" — its value (0x11FF)
-    # is a terminator, not a real tag.  `max(existing.values()) + 1` of
-    # that would land on 0x1200 (TAG_WEATHER_START) which is exactly the
-    # collision that produced the original bug.
-    real_values = [
-        v for tag, v in existing.items()
-        if tag != "OBJ_EVENT_PAL_TAG_NONE"
-    ]
-    if real_values:
-        candidate = max(max(real_values) + 1, _FORK_BASE_TAG)
-    else:
-        candidate = _FORK_BASE_TAG
-    # Skip over reserved values + any value already in use.
-    used = set(real_values)
-    while candidate in _RESERVED_TAG_VALUES or candidate in used:
+    defines = _project_defines(root)
+    used = set(_RESERVED_TAG_VALUES)
+    for name in defines:
+        if "TAG" in name:
+            used |= _tag_numbers(name, defines)
+    own: Set[int] = set()
+    for name, values in _existing_palette_tags(root).items():
+        if name != "OBJ_EVENT_PAL_TAG_NONE":
+            own |= values
+    path = os.path.join(root, "src", "event_object_movement.c")
+    if os.path.isfile(path):
+        for m in _PALETTE_ENTRY_RE.finditer(_read(path)):
+            own |= _tag_numbers(m.group(1), defines)
+    own.discard(_OBJ_EVENT_PAL_TAG_NONE)
+    used |= own
+    candidate = max(max(own, default=0) + 1, _FORK_BASE_TAG)
+    while candidate in used:
         candidate += 1
     return candidate
 
@@ -264,7 +320,7 @@ def fork_palette_for_sprite(
         new_tag, slug = _pick_unique_tag_name(existing, info_name)
 
     pascal = _to_pascal(slug)
-    tag_value = _next_palette_tag_value(existing)
+    tag_value = next_palette_tag_value(root)
 
     # ── Step 1: write BOTH the .gbapal (binary, what the build reads via
     # INCBIN) AND the .pal sibling (JASC text, what PorySuite's overworld

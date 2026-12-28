@@ -2,6 +2,21 @@
 
 This guide covers common setup issues and how to reset the application if something goes wrong. Written in plain English.
 
+### A cry sounds fine on the computer but noisy or silent in the game
+
+The game normally stores cries compressed, which adds noise to hissy or sharp sounds. Open **Pokemon > Cry**, play the listed versions (they play the way the game will) and choose the smallest one that sounds right. If the game stays silent for a cry set up by hand without compression, choose any version there and save: the cry's table entry is corrected with it.
+
+## Text
+
+### The build stops with "no mapping exists for double quote"
+The stock game font has only curly quotes (“ ”), no straight one ("). Quotes typed in Pokedex descriptions, move
+descriptions and dialogue are saved as curly ones. If an older version already saved a straight quote, edit that text and
+save again, or type curly quotes in it.
+
+### The build stops with "Missing value for required parameter `text' of macro `msgbox'"
+A Show Message was added and left blank in an older version. The error names the map. Open that map in EVENTide, find the message shown
+as "(empty)", type its text or delete it, and save. Blank messages now build, and the Problems button lists them.
+
 ## Pokemon graphics
 
 ### A Pokemon shows a "?" in battle, the PC or the party, but its art shows in PorySuite
@@ -10,6 +25,8 @@ The game picks each species' pictures from its picture tables, not from its fold
 
 ### "Import Normal + Shiny Set" gives a smeared/wrong palette
 This happens when one sprite in the set was exported as **RGBA** (with an alpha channel) while its siblings are RGB — the two convert to indexed colours differently and the shared palette comes out wrong. The importer now flattens any alpha channel to plain RGB first, so it's handled automatically. If you still see it, re-export the odd sprite as RGB (or indexed) so the whole set matches.
+
+The palette always comes from the **Normal Front** picture. The back is matched to those colours, so a colour that only the back uses is replaced by the front's nearest one.
 
 ### Unown / Deoxys / Castform can't be edited as one mon
 They ship as multi-form bundles (letter/weather/version forms). Select the species on the **Info tab** and use the **Normalize this species…** button to collapse it to a single normal, editable sprite. Rebuild afterward (Make) to see it in-game. Once done, the button shows "✓ Already a single sprite".
@@ -271,6 +288,8 @@ This happens when a trainer has no dialogue in disk `.inc` files, no pending in-
 - **Battles moved to another map, or whose text is kept in another file,** are found by the text labels on the `trainerbattle` command, whichever file defines them. Edits are saved back to that file.
 - **Trainers placed on a map and saved** read from the map's `text.inc` using labels that contain the trainer's camel-case name (e.g. `PalletTown_Text_HikerFatManIntro`) or match the labels listed on the `trainerbattle` command in scripts.inc.
 
+- **Trainers that no map battles yet** get an **Add battle dialogue…** button. Pick a map and a person on it who has no script, type the words, and press OK: the person gets the same battle script as EVENTide's Trainer template, and the text boxes appear straight away. It is written when you Save. Only maps with their own text file and at least one scriptless person are listed; add a person in Porymap first if you need one.
+
 If you still see "No battle dialogue found," check that the trainer's constant is actually referenced somewhere — use the search (Ctrl+Shift+F) from the Event Editor tab to find `trainerbattle TRAINER_YOUR_CONSTANT`.
 
 ### My trainer class name/money/sprite edit disappeared
@@ -359,6 +378,9 @@ Fixed (2026-04-05). Pressing Ctrl+E (or clicking an event in Porymap) now raises
 ### PorySuite-Z complains about Porymap command files or log errors every half-second
 This means the Porymap install is missing the patches PorySuite-Z expects. The installer normally drops a `.psinstalled` marker file next to `porymap.exe`. If that marker is missing, PorySuite-Z treats Porymap as "stock" and avoids commands it can't handle. To fix, re-run Tools → Install Porymap to rebuild with patches.
 
+### I renamed a trainer's constant and the old one is still shown
+A constant rename is written when you use File > Save. Until then the Trainers tab shows the old constant and a blue bar listing the files Save will update, map scripts and `data/scripts/trainers.inc` included. You do not need to edit them. Older versions showed a red "need manual updates" message here; it was wrong. The bar is red only when a file outside the folders PorySuite updates also names the trainer, and it lists that file. If Save cannot write one of the files, it says which one, changes none of them, and keeps the rename for your next Save.
+
 ### An item (or flag/var/trainer) I renamed in PorySuite doesn't show up in the Event Editor dropdowns
 Switch to an EVENTide page (EVENTide / Maps / Region Map) from any PorySuite page — the constants cache refreshes on that switch. If the rename hasn't been saved to the header files yet, you still need to Save-All first. In-memory-only renames that haven't touched disk require a dedicated bridge that isn't implemented yet.
 
@@ -376,6 +398,16 @@ Save first (Ctrl+S). The shared data layer sends a signal to refresh EVENTide's 
 
 ### New overworld sprite doesn't appear in the Event Editor's graphic dropdown
 New sprites added via the Overworld Graphics tab push their `OBJ_EVENT_GFX_*` constant directly into the Event Editor's dropdown through cross-tab sync — no save or refresh needed. If the sprite still doesn't appear, switch to any EVENTide page and back to trigger a constants refresh, or use File > Refresh (F5).
+
+### The build says an overworld graphic is undeclared after I renamed it
+If Porymap was open during the rename, it still has the old name and writes it back when it saves a map. Reload the project in Porymap, then pick the new graphic again on the map named in the error.
+
+### An overworld sprite has scrambled colours after I replaced its picture
+
+The picture and its palette file no longer match. In **Overworld GFX**, click the sprite, choose **Import Palette from PNG**, pick the sprite's own picture, then save.
+
+### My overworld rename says it is waiting until everything else has saved
+A rename runs after every other editor has saved. Fix the problem listed in the same message and save again; the rename is still there.
 
 ### Deleting a song still causes build failures
 Fixed (2026-04-08). Two rounds of fixes:

@@ -195,7 +195,12 @@ def _script_dialog(monkeypatch, *, name=None, suffix=None, accept=True,
             dlg.suffix_edit.setText(suffix)
         return (QDialog.DialogCode.Accepted if accept
                 else QDialog.DialogCode.Rejected)
-    monkeypatch.setattr(RenameDialog, "exec", _exec)
+    # Patch the class the app will import when it opens the dialog, not the
+    # one this module imported at collection time: an earlier test in a full
+    # run can reload the module, and patching the stale class left the app
+    # opening a real modal that waited forever on the offscreen platform.
+    from ui.custom_widgets.rename_dialog import RenameDialog as _current
+    monkeypatch.setattr(_current, "exec", _exec)
 
 
 def _window(**attrs):
@@ -827,7 +832,7 @@ def test_save_reports_a_table_shift_to_the_user(project, tmp_path):
     win = _window(
         source_data=_Source(model=model),
         items_editor=tab,
-        log_message=lambda m: logged.append(m),
+        logSignal=types.SimpleNamespace(emit=logged.append),
     )
     win.save_items_table = lambda: MainWindow.save_items_table(win)
 

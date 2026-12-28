@@ -66,6 +66,8 @@ _ENC_ERRORS = "surrogateescape"
 
 def _read_text(path: str) -> str:
     """The file's text, byte-exact (no newline translation). "" if unreadable."""
+    global _last_write_error
+    _last_write_error = ""  # every writer reads first: no stale reason
     try:
         with open(path, "rb") as f:
             return f.read().decode(_ENC, _ENC_ERRORS)
@@ -77,21 +79,54 @@ def _line_ending(text: str) -> str:
     return "\r\n" if "\r\n" in text else "\n"
 
 
+# Why the last write failed, in the operating system's words, so a refused
+# save can say WHY instead of only naming the file.
+_last_write_error = ""
+
+
+def _replace_retrying(tmp: str, path: str, attempts: int = 20,
+                      wait: float = 0.1) -> None:
+    """os.replace, retried while Windows refuses it for a moment.
+
+    A replace fails with "Access is denied" / "in use" while another program
+    (an editor, a file watcher, an antivirus scan, a build reading the file)
+    holds the target open. The hold lasts milliseconds; about two seconds of
+    retries rides it out, and anything longer is raised as before.
+    """
+    import time
+    for n in range(attempts):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if n == attempts - 1:
+                raise
+            time.sleep(wait)
+
+
 def _write_text(path: str, text: str) -> bool:
     """Write text back exactly as encoded, atomically. True on success."""
+    global _last_write_error
+    _last_write_error = ""
     tmp = path + ".porysuite-tmp"
     try:
         data = text.encode(_ENC, _ENC_ERRORS)
         with open(tmp, "wb") as f:
             f.write(data)
-        os.replace(tmp, path)
+        _replace_retrying(tmp, path)
         return True
-    except (OSError, UnicodeError):
+    except (OSError, UnicodeError) as exc:
+        _last_write_error = getattr(exc, "strerror", None) or str(exc)
         try:
             os.remove(tmp)
         except OSError:
             pass
         return False
+
+
+def _failure(label: str) -> str:
+    """The Save-report line for a refused write, with the reason if known."""
+    return f"{label} ({_last_write_error})" if _last_write_error else label
 
 
 def parse_pic_coords(path: str) -> Dict[str, dict]:
@@ -322,7 +357,7 @@ class GraphicsDataCache:
                 ok += 1
                 self._dirty_front.discard(sp)
             else:
-                errors.append(f"front:{sp}")
+                errors.append(_failure(f"front:{sp}"))
         # Back coords
         path = os.path.join(self.root, BACK_COORDS_REL)
         for sp in list(self._dirty_back):
@@ -330,7 +365,7 @@ class GraphicsDataCache:
                 ok += 1
                 self._dirty_back.discard(sp)
             else:
-                errors.append(f"back:{sp}")
+                errors.append(_failure(f"back:{sp}"))
         # Elevation
         path = os.path.join(self.root, ELEVATION_REL)
         for sp in list(self._dirty_elev):
@@ -338,7 +373,7 @@ class GraphicsDataCache:
                 ok += 1
                 self._dirty_elev.discard(sp)
             else:
-                errors.append(f"elev:{sp}")
+                errors.append(_failure(f"elev:{sp}"))
         # Icon palette index
         path = os.path.join(self.root, ICON_PAL_IDX_REL)
         for sp in list(self._dirty_icon):
@@ -346,7 +381,7 @@ class GraphicsDataCache:
                 ok += 1
                 self._dirty_icon.discard(sp)
             else:
-                errors.append(f"icon:{sp}")
+                errors.append(_failure(f"icon:{sp}"))
         # Item animation positions: refused species stay pending and are
         # reported, so nothing is silently dropped.
         sa_ok, sa_errors = self.special_anim.save()

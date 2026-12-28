@@ -28,7 +28,7 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QListWidget,
     QListWidgetItem, QLineEdit, QSpinBox, QPushButton, QLabel, QMessageBox,
-    QSplitter, QWidget, QAbstractItemView, QComboBox, QGroupBox, QScrollArea,
+    QCheckBox, QSplitter, QWidget, QAbstractItemView, QComboBox, QGroupBox, QScrollArea,
 )
 
 from eventide.backend import heal_locations as hl
@@ -106,6 +106,9 @@ class HealLocationsDialog(QDialog):
         self._loading = False
         self._shown: dict = {}          # field -> value as displayed on select
         self._map_index: dict | None = None   # MAP_ const -> map.json (lazy)
+        # Does an entry with no respawn tile reappear on its own x / y (when
+        # both maps are the same)? Ticking the box turns it on at Save.
+        self._one_spot = hl.template_uses_one_spot(root)
 
         # What this project's engine reads per entry. Empty template (or none)
         # = stock behaviour: only the stock fields, all required.
@@ -242,6 +245,17 @@ class HealLocationsDialog(QDialog):
                 rxy.addWidget(QLabel("Y")); rxy.addWidget(self._ry)
             rxy.addStretch()
             rf.addRow("Tile:", rxy)
+        self._same = None
+        if (self._rx is not None and self._ry is not None
+                and hl.can_use_one_spot(root)):
+            self._same = QCheckBox("Same tile as above")
+            self._same.setToolTip(
+                "Reappear on the tile set at the top, so there is only one "
+                "spot to keep right.\nMoving this place's heal marker on the "
+                "map then moves where you reappear too.\nOnly possible when "
+                "both maps above are the same.")
+            self._same.clicked.connect(self._on_same_clicked)
+            rf.addRow("", self._same)
         if self._has(hl.EXTENDED_DIR_FIELD):
             self._rdir = _ChoiceBox()
             self._rdir.setEditable(False)
@@ -322,10 +336,45 @@ class HealLocationsDialog(QDialog):
 
     def _set_form_enabled(self, on: bool):
         for w in (self._id_edit, self._map, self._x, self._y, self._respawn,
-                  self._npc, self._rx, self._ry, self._rdir,
+                  self._npc, self._rx, self._ry, self._rdir, self._same,
                   *self._extra.values()):
             if w is not None:
                 w.setEnabled(on)
+
+    def _on_same_clicked(self, on: bool):
+        """Ticked: name no respawn tile. Unticked: name the one in use now."""
+        if on and not self._one_spot:
+            others = [str(loc.get("id", "?")) for n, loc in
+                      enumerate(self._locs)
+                      if n != self._cur_index() and hl.uses_one_spot(loc)]
+            if others and QMessageBox.question(
+                    self, "Heal Locations",
+                    "These places also respawn on their own map and name no "
+                    "tile. They will use their own tile above too:\n\n"
+                    + "\n".join(others) + "\n\nContinue?",
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No) \
+                    != QMessageBox.StandardButton.Yes:
+                self._same.setChecked(False)
+                return
+            self._one_spot = True
+            self.setWindowModified(True)
+        for box, spot in ((self._rx, self._x), (self._ry, self._y)):
+            box.setValue(-1 if on else spot.value())
+        self._sync_same(self._locs[self._cur_index()])
+
+    def _sync_same(self, loc: dict):
+        if self._same is None:
+            return
+        same_map = loc.get("map") and loc.get("map") == loc.get("respawn_map")
+        follows = self._one_spot and hl.uses_one_spot(loc)
+        self._same.setEnabled(bool(same_map))
+        self._same.setChecked(follows)
+        for box in (self._rx, self._ry):
+            box.setEnabled(not follows)
+            box.setSpecialValueText(
+                "Same as above" if follows else _DEFAULT_TEXT)
 
     def _npc_choices(self, map_const: str):
         choices = []
@@ -436,6 +485,7 @@ class HealLocationsDialog(QDialog):
             self._shown = self._read_form()
         finally:
             self._loading = False
+        self._sync_same(loc)
         self._update_warning(loc)
 
     def _on_respawn_map_changed(self, *_):
@@ -496,6 +546,7 @@ class HealLocationsDialog(QDialog):
         self._shown = now
         if changed:
             self.setWindowModified(True)
+            self._sync_same(loc)
             self._update_warning(loc)
             self._rebuild_list()
 
@@ -532,7 +583,13 @@ class HealLocationsDialog(QDialog):
 
     def _on_save(self):
         self._commit()
-        ok, msg = hl.save(self._root, self._locs)
+        # The rule first: without it, an entry that names no respawn tile
+        # would go to the engine's default spot.
+        ok, msg = True, ""
+        if self._one_spot and any(map(hl.uses_one_spot, self._locs)):
+            ok, msg = hl.enable_one_spot(self._root)
+        if ok:
+            ok, msg = hl.save(self._root, self._locs)
         if ok:
             self.setWindowModified(False)
             # Offer the saved ids in the Set Respawn picker right away, not

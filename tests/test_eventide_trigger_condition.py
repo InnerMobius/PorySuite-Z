@@ -208,6 +208,34 @@ def test_a_script_that_never_sets_the_variable_is_warned(tab):
     assert 'Fires every time' in tab.trigger_warn_lbl.text()
 
 
+def test_a_guard_blocking_until_a_trainer_is_beaten_is_not_warned(tab):
+    """A trigger page with its OWN condition is a deliberate blocker.
+
+    "Push the player back until the boss is beaten" never sets the counter:
+    the page's Trainer condition switches it off once the battle is won.
+    Telling the user to set the variable at the end of the scene is wrong
+    advice there - doing it lets the player through after one push-back.
+    """
+    idx = _select_trigger(tab)
+    tab._objects[idx]['_pages'] = [{
+        'commands': [('msgbox', 'Text_1, MSGBOX_DEFAULT')],
+        '_conditions': [('goto_if_not_defeated', 'TRAINER_BROCK')]}]
+    tab._cmd_tuples = [('msgbox', 'Text_1, MSGBOX_DEFAULT')]
+    for var in ('VAR_0x402A', 'VAR_TEMP_0'):
+        tab.trigger_var_picker.set_constant(var)
+        tab.trigger_val_combo.set_value('0')
+        tab._update_trigger_warning()
+        assert tab.trigger_warn_lbl.text() == '', var
+    found = [p for p in tab.scan_problems()
+             if p['event_idx'] == idx and 'every' in p['text']]
+    assert found == []
+    # A value nothing ever sets still never fires, condition or not.
+    tab.trigger_var_picker.set_constant('VAR_0x402A')
+    tab.trigger_val_combo.set_value('4')
+    tab._update_trigger_warning()
+    assert 'will not fire' in tab.trigger_warn_lbl.text()
+
+
 def test_an_unreachable_value_with_no_setter_is_warned(tab):
     idx = _select_trigger(tab)
     _set_script(tab, idx, [('msgbox', 'Text_1, MSGBOX_DEFAULT')])

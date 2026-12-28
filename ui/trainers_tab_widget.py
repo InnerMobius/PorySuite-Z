@@ -194,6 +194,11 @@ _WARN_SS = (
     "color: #ff8a80; background: #2a1515; padding: 5px 10px; "
     "font-size: 10px; border-top: 1px solid #4a2020;"
 )
+# Same bar, for something that needs no action.
+_INFO_SS = (
+    "color: #90caf9; background: #14202c; padding: 5px 10px; "
+    "font-size: 10px; border-top: 1px solid #20394f;"
+)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -428,27 +433,6 @@ def _replace_party_declaration(text: str, symbol: str, new_code: str) -> str:
     if semi == -1:
         semi = brace_end
     return text[:m.start()] + new_code + text[semi + 1:]
-
-
-def _find_script_refs(root: str, constant: str) -> list[str]:
-    """Return list of 'relpath:lineno' for every .inc/.s/.asm referencing constant."""
-    refs: list[str] = []
-    exts = {'.inc', '.s', '.asm'}
-    try:
-        for dirpath, _, fnames in os.walk(root):
-            for fname in fnames:
-                if any(fname.endswith(e) for e in exts):
-                    fpath = os.path.join(dirpath, fname)
-                    try:
-                        with open(fpath, encoding="utf-8", errors="replace") as f:
-                            for lno, line in enumerate(f, 1):
-                                if constant in line:
-                                    refs.append(f"{os.path.relpath(fpath, root)}:{lno}")
-                    except Exception:
-                        pass
-    except Exception as exc:
-        log.warning("_find_script_refs: %s", exc)
-    return refs
 
 
 def _extract_party_symbol(party_macro: str) -> Optional[str]:
@@ -1199,6 +1183,56 @@ class _RematchSettingsDialog(QDialog):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+# Which trainers a map actually battles
+# ══════════════════════════════════════════════════════════════════════════════
+
+_BATTLE_LINE_RE = re.compile(r'^\s*trainerbattle\w*\s+(.*)$', re.MULTILINE)
+_TRAINER_TOKEN_RE = re.compile(r'\bTRAINER_\w+')
+
+
+def _battled_in(text: str) -> set[str]:
+    """Trainer constants named on the ``trainerbattle*`` lines of *text*."""
+    out = set()
+    for m in _BATTLE_LINE_RE.finditer(text or ""):
+        for tok in _TRAINER_TOKEN_RE.findall(m.group(1)):
+            if not tok.startswith(("TRAINER_BATTLE_", "TRAINER_TYPE_")) \
+                    and tok != "TRAINER_NONE":
+                out.add(tok)
+    return out
+
+
+def _battled_trainers(root: str, live_scripts: str = "") -> set[str]:
+    """Every trainer some script starts a battle with: each map's
+    scripts.inc, the shared data/scripts/*.inc (vanilla keeps most trainer
+    battles in data/scripts/trainers.inc), plus *live_scripts* — EVENTide's
+    unsaved scripts for the map it has open. A trainer outside this set can
+    be edited but never fought, and has no battle to move. Reads only."""
+    found = _battled_in(live_scripts)
+    paths = []
+    maps_dir = os.path.join(root, "data", "maps")
+    try:
+        paths += [os.path.join(maps_dir, n, "scripts.inc")
+                  for n in os.listdir(maps_dir)]
+    except OSError:
+        pass
+    shared = os.path.join(root, "data", "scripts")
+    try:
+        paths += [os.path.join(shared, n) for n in os.listdir(shared)
+                  if n.endswith(".inc")]
+    except OSError:
+        pass
+    for path in paths:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        if "trainerbattle" in text:
+            found |= _battled_in(text)
+    return found
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 # Trainer list delegate
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -1213,6 +1247,9 @@ class _TrainerListDelegate(QStyledItemDelegate):
     # Instead this delegate bakes in the same amber-tint logic so dirty
     # rows visually match other tabs (Moves, Items, Abilities).
     _DIRTY_ROLE = Qt.ItemDataRole.UserRole + 500
+    # True for a trainer no script battles: drawn as a red "NOT ON A MAP" tag.
+    _NO_MAP_ROLE = Qt.ItemDataRole.UserRole + 501
+    NO_MAP_TAG = "NOT ON A MAP"
 
     def paint(self, painter: QPainter, option: QStyleOptionViewItem, index):
         painter.save()
@@ -1261,6 +1298,20 @@ class _TrainerListDelegate(QStyledItemDelegate):
         line2 = index.data(Qt.ItemDataRole.UserRole) or ""
         painter.drawText(QRect(tx, r.top() + 30, tw, 14),
                          Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop, line2)
+
+        # Line 3 — red tag for a trainer no map battles
+        if index.data(self._NO_MAP_ROLE):
+            f3 = QFont()
+            f3.setPointSize(7)
+            f3.setBold(True)
+            painter.setFont(f3)
+            tag_w = painter.fontMetrics().horizontalAdvance(self.NO_MAP_TAG) + 10
+            tag = QRect(tx, r.top() + 45, min(tag_w, tw), 12)
+            painter.setPen(QColor("#e57373"))
+            painter.setBrush(QColor("#4a1f1f"))
+            painter.drawRoundedRect(tag, 3, 3)
+            painter.setPen(QColor("#ffcdd2"))
+            painter.drawText(tag, Qt.AlignmentFlag.AlignCenter, self.NO_MAP_TAG)
 
         painter.restore()
 
@@ -1603,6 +1654,12 @@ class _TrainerDetailPanel(QWidget):
     rename_requested = pyqtSignal(str)   # emits current const
     setup_battle_requested = pyqtSignal()  # emitted when "Set up battle" button clicked
     move_battle_requested = pyqtSignal()  # emitted when "Move battle to another map" clicked
+    add_battle_requested = pyqtSignal()  # "Add battle dialogue…" (trainer on no map)
+    _MOVE_TIP = (
+        "Relocate this trainer's whole battle — the script, its dialogue,\n"
+        "and the NPC — to a different map, renaming every map-scoped label\n"
+        "so the two maps never clash on a duplicate symbol. The NPC lands at\n"
+        "tile (1, 1); reposition it in Porymap afterward.")
     edit_tier_gates_requested = pyqtSignal()  # open rematch settings dialog
     add_to_rematch_requested = pyqtSignal(str)  # emits trainer const to add
     # Emitted when the user is about to switch away from a rematch-tier party
@@ -1666,6 +1723,9 @@ class _TrainerDetailPanel(QWidget):
         # {trainer_const: {type: (label, text)}} — held in RAM until the
         # trainer gets placed on a map via Event Editor.
         self._pending_dialogue: dict = {}
+        # Whether some script battles the trainer shown (set by
+        # _populate_dialogue_tab; drives the red NOT ON A MAP tag).
+        self.on_a_map = True
         self._rematch_map_data   = rematch_map or {}
         self._all_trainers_data  = all_trainers or {}
         self._all_parties_data   = all_parties or {}
@@ -1702,6 +1762,19 @@ class _TrainerDetailPanel(QWidget):
             "font-family: 'Courier New'; font-size: 10px; color: #777;"
         )
         info_col.addWidget(self._const_lbl)
+        self._no_map_tag = QLabel(
+            "NOT ON A MAP — no script battles this trainer yet")
+        self._no_map_tag.setStyleSheet(
+            "background: #4a1f1f; color: #ffcdd2; border: 1px solid #e57373; "
+            "border-radius: 3px; padding: 1px 6px; font-size: 10px; "
+            "font-weight: bold;")
+        self._no_map_tag.setToolTip(
+            "No map's script starts a battle with this trainer, so it can be\n"
+            "edited but never fought, and there is no battle to move.\n"
+            "Use 'Add battle dialogue…' on the Dialogue tab to give a person\n"
+            "on a map this battle.")
+        self._no_map_tag.setVisible(False)
+        info_col.addWidget(self._no_map_tag)
         rename_btn = QPushButton("Rename…")
         rename_btn.setFixedWidth(140)
         rename_btn.setFixedHeight(22)
@@ -2007,6 +2080,23 @@ class _TrainerDetailPanel(QWidget):
         self._dialogue_scroll.setWidget(self._dialogue_container)
         layout.addWidget(self._dialogue_scroll, 1)
 
+        # "Add battle dialogue…" — only for a trainer no map battles yet.
+        self._add_battle_btn = QPushButton("Add battle dialogue…")
+        self._add_battle_btn.setToolTip(
+            "Give this trainer a battle and write its dialogue here.\n"
+            "Pick a map and a person on it who has no script yet, then type\n"
+            "what the trainer says before and after the battle. The person\n"
+            "gets the same battle script as EVENTide's Trainer template.\n"
+            "Nothing is written until you Save.")
+        self._add_battle_btn.setStyleSheet(
+            "QPushButton { background: #1a2a1a; color: #aaffaa; "
+            "border: 1px solid #2a3a2a; border-radius: 4px; "
+            "padding: 4px 12px; font-weight: bold; }"
+            "QPushButton:hover { background: #2a3a2a; }")
+        self._add_battle_btn.clicked.connect(self.add_battle_requested.emit)
+        self._add_battle_btn.setVisible(False)
+        layout.addWidget(self._add_battle_btn)
+
         # "Set up battle script" button
         self._setup_battle_btn = QPushButton("Set up battle script in EVENTide")
         self._setup_battle_btn.setToolTip(
@@ -2021,12 +2111,7 @@ class _TrainerDetailPanel(QWidget):
         # "Move battle to another map" button — relocates the whole battle
         # (script + dialogue + NPC) to a different map, cleanly.
         self._move_battle_btn = QPushButton("Move battle to another map…")
-        self._move_battle_btn.setToolTip(
-            "Relocate this trainer's whole battle — the script, its dialogue,\n"
-            "and the NPC — to a different map, renaming every map-scoped label\n"
-            "so the two maps never clash on a duplicate symbol. The NPC lands at\n"
-            "tile (1, 1); reposition it in Porymap afterward."
-        )
+        self._move_battle_btn.setToolTip(self._MOVE_TIP)
         self._move_battle_btn.clicked.connect(self.move_battle_requested.emit)
         layout.addWidget(self._move_battle_btn)
 
@@ -2051,6 +2136,10 @@ class _TrainerDetailPanel(QWidget):
                 item.widget().deleteLater()
 
         self._dialogue_labels = {}
+        self._add_battle_btn.setVisible(False)
+        self._no_map_tag.setVisible(False)
+        self._move_battle_btn.setEnabled(True)
+        self.on_a_map = True
 
         if not self._project_root or not trainer_const:
             self._no_dialogue_label = QLabel("No project loaded.")
@@ -2173,6 +2262,24 @@ class _TrainerDetailPanel(QWidget):
             self._add_dialogue_group(
                 '(Pending — not yet placed on a map)', pending, '')
 
+        # Does any script battle this trainer at all? Only a trainer none
+        # does is offered "Add battle dialogue…" — a second battle beside
+        # one whose text could not be read would be wrong — and only one
+        # that a script does battle has a battle to move.
+        # The mover works on the files, so a battle that is only in
+        # EVENTide's unsaved changes cannot be moved until it is saved.
+        on_disk = trainer_const in _battled_trainers(self._project_root)
+        on_a_map = on_disk or trainer_const in _battled_in(live_scripts_src)
+        self.on_a_map = on_a_map
+        self._add_battle_btn.setVisible(not on_a_map)
+        self._no_map_tag.setVisible(not on_a_map)
+        self._move_battle_btn.setEnabled(on_disk)
+        self._move_battle_btn.setToolTip(
+            self._MOVE_TIP if on_disk else
+            "This battle is not saved yet. Press Save, then move it."
+            if on_a_map else
+            "No map battles this trainer yet, so there is nothing to move.\n"
+            "Use 'Add battle dialogue…' to give it a battle first.")
         if not found_any:
             self._no_dialogue_label = QLabel(
                 "No battle dialogue found for this trainer.\n\n"
@@ -2180,6 +2287,11 @@ class _TrainerDetailPanel(QWidget):
                 "or the text labels don't follow the standard naming pattern.\n"
                 "Dialogue will appear here once the trainer has a\n"
                 "trainerbattle command on a map."
+                if on_a_map else
+                "No battle dialogue found for this trainer.\n\n"
+                "No map battles this trainer yet. Use 'Add battle dialogue…'\n"
+                "below to pick a person on a map to battle as this trainer\n"
+                "and write what they say."
             )
             self._no_dialogue_label.setStyleSheet("color: #666; padding: 20px;")
             self._no_dialogue_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -3026,6 +3138,146 @@ class _TrainerDetailPanel(QWidget):
 # Add Trainer dialog
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _trainer_dialogue_defaults() -> tuple[str, str, str]:
+    """(intro, defeat, post-battle) starting words for a new battle, from
+    the Settings "trainer defaults"."""
+    try:
+        from PyQt6.QtCore import QSettings as _QS
+        from app_info import get_settings_path as _gsp
+        _s = _QS(_gsp(), _QS.Format.IniFormat)
+        return (
+            _s.value('trainer_defaults/intro_text', "Let's battle!$", type=str),
+            _s.value('trainer_defaults/defeat_text', "I lost...$", type=str),
+            _s.value('trainer_defaults/post_battle_text', "Good fight.$",
+                     type=str))
+    except Exception:
+        return "Let's battle!$", "I lost...$", "Good fight.$"
+
+
+_NO_SCRIPT_VALUES = {"", "null", "0", "0x0"}
+# Field objects that are not people (pickups and obstacles), by their
+# vanilla graphics constants. A scriptless one is a tree or rock someone
+# placed, never a candidate to battle as a trainer.
+_NOT_PEOPLE_GFX = {
+    "OBJ_EVENT_GFX_ITEM_BALL", "OBJ_EVENT_GFX_CUT_TREE",
+    "OBJ_EVENT_GFX_PUSHABLE_BOULDER", "OBJ_EVENT_GFX_ROCK_SMASH_ROCK",
+}
+
+
+def _people_without_script(root: str, folder: str) -> list[tuple[int, str]]:
+    """``[(index in object_events, label)]`` for every person on the map who
+    runs no script — the ones a new battle can be given to without replacing
+    anything. Item balls, trees, boulders, rocks and clones are left out.
+    Reads map.json only.
+    """
+    import json
+    path = os.path.join(root, "data", "maps", folder, "map.json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for i, ev in enumerate(data.get("object_events") or []):
+        # A "clone" only mirrors a person on the next map; it has no script.
+        if not isinstance(ev, dict) or ev.get("type", "object") != "object":
+            continue
+        if str(ev.get("script") or "").strip().lower() not in _NO_SCRIPT_VALUES:
+            continue
+        gfx = str(ev.get("graphics_id") or "")
+        if gfx in _NOT_PEOPLE_GFX:
+            continue
+        who = str(ev.get("local_id") or "") or f"Person {i + 1}"
+        look = gfx.replace("OBJ_EVENT_GFX_", "").replace("_", " ").title()
+        out.append((i, f"{who}  —  {look or '?'} at ({ev.get('x')}, {ev.get('y')})"))
+    return out
+
+
+def _maps_open_for_battles(root: str) -> list[str]:
+    """Map folders a new battle can go on: the map has its own text.inc
+    (the build already includes it, so new words are found) and at least
+    one person with no script."""
+    maps_dir = os.path.join(root, "data", "maps")
+    try:
+        names = sorted(os.listdir(maps_dir))
+    except OSError:
+        return []
+    return [n for n in names
+            if os.path.isfile(os.path.join(maps_dir, n, "text.inc"))
+            and os.path.isfile(os.path.join(maps_dir, n, "scripts.inc"))
+            and _people_without_script(root, n)]
+
+
+class _AddBattleDialogueDialog(QDialog):
+    """Pick a map and a person on it, and write the battle's words."""
+
+    def __init__(self, root: str, trainer_const: str, texts: dict,
+                 maps: list[str], start_map: str = "", parent=None):
+        super().__init__(parent)
+        self._root = root
+        self.setWindowTitle(f"Add battle dialogue — {trainer_const}")
+        self.resize(520, 560)
+        v = QVBoxLayout(self)
+        intro = QLabel(
+            "Choose who battles as this trainer. Only people with no script "
+            "yet are listed, so nothing already on the map is replaced. "
+            "Maps without their own text file, or with no such person, are "
+            "not listed — add a person in Porymap first if you need one.")
+        intro.setWordWrap(True)
+        intro.setStyleSheet("color: #888; font-size: 10px;")
+        v.addWidget(intro)
+
+        form = QFormLayout()
+        self.map_combo = _SearchableConstCombo()
+        for m in maps:
+            self.map_combo.addItem(_friendly_map_name(m), m)
+        form.addRow("Map:", self.map_combo)
+        self.person_combo = _NoScrollCombo()
+        form.addRow("Person:", self.person_combo)
+        v.addLayout(form)
+
+        self.edits: dict[str, GameTextEdit] = {}
+        for key, caption in (("intro", "Intro (before battle):"),
+                             ("defeat", "Defeat (trainer loses):"),
+                             ("post", "Post-battle (talk after winning):")):
+            v.addWidget(QLabel(caption))
+            edit = GameTextEdit(max_chars_per_line=36, max_lines=20)
+            edit.set_inc_text(texts.get(key, ""))
+            edit.setMaximumHeight(100)
+            v.addWidget(edit)
+            self.edits[key] = edit
+
+        note = QLabel("The battle is added in EVENTide and written when you Save.")
+        note.setStyleSheet("color: #888; font-size: 10px;")
+        v.addWidget(note)
+        self._bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
+                                    QDialogButtonBox.StandardButton.Cancel)
+        self._bb.accepted.connect(self.accept)
+        self._bb.rejected.connect(self.reject)
+        v.addWidget(self._bb)
+
+        self.map_combo.currentIndexChanged.connect(self._refill_people)
+        if start_map in maps:
+            self.map_combo.setCurrentIndex(maps.index(start_map))
+        self._refill_people()
+
+    def _refill_people(self):
+        self.person_combo.clear()
+        folder = self.map_combo.currentData()
+        for idx, label in (_people_without_script(self._root, folder)
+                           if folder else []):
+            self.person_combo.addItem(label, idx)
+        self._bb.button(QDialogButtonBox.StandardButton.Ok).setEnabled(
+            self.person_combo.count() > 0)
+
+    def choice(self) -> tuple[str, int, dict]:
+        """(map folder, person index, {'intro', 'defeat', 'post'})."""
+        return (self.map_combo.currentData() or "",
+                self.person_combo.currentData()
+                if self.person_combo.currentData() is not None else -1,
+                {k: e.get_inc_text() for k, e in self.edits.items()})
+
+
 class _AddTrainerDialog(QDialog):
     """Dialog for creating a new trainer — pick a class, enter a name.
 
@@ -3160,6 +3412,10 @@ class TrainersTabWidget(QWidget):
     rename_requested = pyqtSignal(str)   # old_const → mainwindow drives RefactorService
     # Phase 3: jump to Event Editor with this trainer pre-selected
     setup_battle_requested = pyqtSignal(str)  # trainer constant
+    # (trainer constant, map folder, person index, {'intro','defeat','post'})
+    # — EVENTide gives that person the battle; the receiver reports back
+    # through battle_dialogue_added().
+    add_battle_dialogue_requested = pyqtSignal(str, str, int, dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -3232,6 +3488,8 @@ class TrainersTabWidget(QWidget):
         self._warn_lbl.setStyleSheet(_WARN_SS)
         self._warn_lbl.setWordWrap(True)
         self._warn_lbl.hide()
+        # {constant: (text, needs action)} for renames waiting for Save
+        self._rename_notices: dict[str, tuple[str, bool]] = {}
         outer.addWidget(self._warn_lbl)
 
         # Splitter: left list | right detail
@@ -3328,6 +3586,8 @@ class TrainersTabWidget(QWidget):
         # baseline, so any previous "edited but unsaved" markers no longer
         # apply to the freshly-loaded rows.
         self._dirty_consts.clear()
+        self._rename_notices.clear()
+        self._warn_lbl.hide()
 
         # Build a fresh detail panel with the new lists
         self._detail_panel = _TrainerDetailPanel(
@@ -3350,6 +3610,7 @@ class TrainersTabWidget(QWidget):
         self._detail_panel.rename_requested.connect(self.rename_requested.emit)
         self._detail_panel.setup_battle_requested.connect(self._on_setup_battle)
         self._detail_panel.move_battle_requested.connect(self._on_move_battle)
+        self._detail_panel.add_battle_requested.connect(self._on_add_battle)
         self._detail_panel.edit_tier_gates_requested.connect(self._on_edit_tier_gates)
         self._detail_panel.add_to_rematch_requested.connect(self._on_add_to_rematch)
         # Tier-switch flushes need a pending .c write queued on the parent so
@@ -3359,6 +3620,7 @@ class TrainersTabWidget(QWidget):
         self._detail_panel.tier_party_modified.connect(self._on_tier_party_modified)
         self._detail_scroll.setWidget(self._detail_panel)
 
+        self._battled_disk = None   # re-read the scripts for this load / F5
         self._rebuild_list()
         if self._list.count() > 0:
             self._list.setCurrentRow(0)
@@ -3486,15 +3748,56 @@ class TrainersTabWidget(QWidget):
             self._detail_panel.dialogue_saved(label)
         return modified, problems
 
-    def show_script_warnings(self, const: str):
-        """Scan script files for references to const and display warning."""
-        refs = _find_script_refs(self._project_root, const)
-        if refs:
-            self._show_warn(
-                f"⚠ The following script files still reference {const} and need manual updates:\n"
-                + "\n".join(f"  • {r}" for r in refs[:25])
-                + ("\n  …and more." if len(refs) > 25 else "")
-            )
+    # ── constant renames waiting for Save ─────────────────────────────────────
+    def show_rename_staged(self, const: str, new_const: str, previews: list,
+                           out_of_reach: list) -> None:
+        """Say that *const* becomes *new_const* on Save and which files that
+        updates. Shown whenever the trainer is open, until Save, a reload, or
+        clear_rename_notice(). *previews* are the lines Save rewrites;
+        *out_of_reach* the (file, line) pairs it does not."""
+        def _by_file(refs):
+            files: dict[str, list[int]] = {}
+            for ref in refs:
+                lines = files.setdefault(ref[0].replace("\\", "/"), [])
+                if ref[1] not in lines:
+                    lines.append(ref[1])
+            return files
+
+        def _listed(files):
+            rows = [f"  • {path}, line{'s' if len(nums) > 1 else ''} "
+                    + ", ".join(str(n) for n in sorted(nums)[:8])
+                    + (" …" if len(nums) > 8 else "")
+                    for path, nums in files.items()]
+            more = len(rows) - 12
+            return "\n".join(rows[:12]) + (
+                f"\n  …and {more} more file(s)." if more > 0 else "")
+
+        updated = _by_file(previews)
+        # Scripts first: they are what people worry about.
+        updated = dict(sorted(updated.items(),
+                              key=lambda kv: (not kv[0].startswith("data/"), kv[0])))
+        text = (f"Rename waiting for Save: {const} → {new_const}\n"
+                "Nothing has been written yet, so this page still shows the old "
+                "constant. File → Save updates all of these for you:\n"
+                + _listed(updated))
+        missed = _by_file(out_of_reach)
+        if missed:
+            text += (f"\n⚠ These files also name {const}, but Save does not "
+                     "change files in those folders. Edit them yourself:\n"
+                     + _listed(missed))
+        self._rename_notices[const] = (text, bool(missed))
+        if const == self._current_const:
+            self._show_rename_notice(const)
+
+    def clear_rename_notice(self, const: str) -> None:
+        """The staged rename of *const* was cancelled."""
+        if self._rename_notices.pop(const, None) and const == self._current_const:
+            self._warn_lbl.hide()
+
+    def _show_rename_notice(self, const: str) -> None:
+        notice = self._rename_notices.get(const)
+        if notice:
+            self._show_warn(notice[0], style=_WARN_SS if notice[1] else _INFO_SS)
 
     def apply_class_name(self, const: str, new_name: str) -> None:
         """Live-apply a trainer-class display name rename from the sibling
@@ -3574,6 +3877,7 @@ class TrainersTabWidget(QWidget):
 
         self._list.blockSignals(True)
         self._list.clear()
+        battled = self._battled_now()
 
         groups: dict[str, list[str]] = defaultdict(list)
         rematch_variants = getattr(self, '_rematch_variants', set())
@@ -3621,9 +3925,38 @@ class TrainersTabWidget(QWidget):
                 # doesn't persist across rebuilds.
                 if const in self._dirty_consts:
                     item.setData(_TrainerListDelegate._DIRTY_ROLE, True)
+                if const not in battled:
+                    item.setData(_TrainerListDelegate._NO_MAP_ROLE, True)
+                    item.setToolTip(f"{const}\nNot on a map: no script battles "
+                                    f"this trainer yet.")
                 self._list.addItem(item)
 
         self._list.blockSignals(False)
+
+    def _battled_now(self) -> set[str]:
+        """Trainers some script battles, unsaved EVENTide scripts included."""
+        if not self._project_root:
+            return set()
+        # The files are read once per load (typing in the search box rebuilds
+        # the list on every key); EVENTide's unsaved scripts every time.
+        if getattr(self, "_battled_disk", None) is None:
+            self._battled_disk = _battled_trainers(self._project_root)
+        live = ""
+        if self._detail_panel:
+            _m, live, _t = self._detail_panel._get_live_event_editor_state()
+        return self._battled_disk | _battled_in(live)
+
+    def _refresh_map_tags(self):
+        """Re-check every row's "not on a map" tag without rebuilding the
+        list (a rebuild would lose the selection). Re-reads the files."""
+        self._battled_disk = None
+        battled = self._battled_now()
+        for i in range(self._list.count()):
+            item = self._list.item(i)
+            const = item.data(Qt.ItemDataRole.UserRole)
+            item.setData(_TrainerListDelegate._NO_MAP_ROLE,
+                         True if const not in battled else None)
+        self._list.viewport().update()
 
     def _on_selection_changed(self, current, _previous):
         self._flush_current()
@@ -3638,7 +3971,10 @@ class TrainersTabWidget(QWidget):
         party       = self._parties.get(party_sym) if party_sym else None
         if self._detail_panel:
             self._detail_panel.load(const, trainer, party)
+            current.setData(_TrainerListDelegate._NO_MAP_ROLE,
+                            None if self._detail_panel.on_a_map else True)
         self._warn_lbl.hide()
+        self._show_rename_notice(const)
 
     def _flush_current(self):
         if not self._detail_panel or not self._current_const:
@@ -3754,20 +4090,7 @@ class TrainersTabWidget(QWidget):
         # _populate_dialogue_tab before the pending entry exists, leaving
         # the Dialogue tab showing "No battle dialogue found" until the user
         # switches trainers and comes back.
-        try:
-            from PyQt6.QtCore import QSettings as _QS
-            from app_info import get_settings_path as _gsp
-            _s = _QS(_gsp(), _QS.Format.IniFormat)
-            intro_text = _s.value(
-                'trainer_defaults/intro_text', "Let's battle!$", type=str)
-            defeat_text = _s.value(
-                'trainer_defaults/defeat_text', "I lost...$", type=str)
-            post_text = _s.value(
-                'trainer_defaults/post_battle_text', "Good fight.$", type=str)
-        except Exception:
-            intro_text = "Let's battle!$"
-            defeat_text = "I lost...$"
-            post_text = "Good fight.$"
+        intro_text, defeat_text, post_text = _trainer_dialogue_defaults()
         if self._detail_panel:
             self._detail_panel.set_pending_dialogue(
                 const, intro_text, defeat_text, post_text)
@@ -3878,6 +4201,51 @@ class TrainersTabWidget(QWidget):
         if self._current_const:
             self.setup_battle_requested.emit(self._current_const)
 
+    def _on_add_battle(self):
+        """'Add battle dialogue…': pick a map and a person, write the words,
+        and have EVENTide give that person its Trainer template."""
+        const = self._current_const
+        if not const or not self._project_root or not self._detail_panel:
+            return
+        if not self.receivers(self.add_battle_dialogue_requested):
+            QMessageBox.information(
+                self, "Add battle dialogue",
+                "EVENTide is not available in this window, so the battle "
+                "cannot be added from here.")
+            return
+        maps = _maps_open_for_battles(self._project_root)
+        if not maps:
+            QMessageBox.information(
+                self, "Add battle dialogue",
+                "No map has a person without a script to battle as this "
+                "trainer. Add a person to a map in Porymap first.")
+            return
+        # Words already typed for a newly added trainer are the starting text.
+        pending = self._detail_panel._pending_dialogue.get(const) or {}
+        defaults = dict(zip(("intro", "defeat", "post"),
+                            _trainer_dialogue_defaults()))
+        texts = {k: (pending.get(k) or ("", ""))[1] or defaults[k]
+                 for k in defaults}
+        live_map, _s, _t = self._detail_panel._get_live_event_editor_state()
+        dlg = _AddBattleDialogueDialog(self._project_root, const, texts, maps,
+                                       start_map=live_map, parent=self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        folder, person, words = dlg.choice()
+        if not folder or person < 0:
+            return
+        self.add_battle_dialogue_requested.emit(const, folder, person, words)
+
+    def battle_dialogue_added(self, const: str, ok: bool, message: str):
+        """EVENTide's answer to add_battle_dialogue_requested."""
+        if not ok:
+            QMessageBox.warning(self, "Battle not added", message)
+            return
+        if self._detail_panel and self._current_const == const:
+            self._detail_panel._populate_dialogue_tab(const)
+        self._refresh_map_tags()
+        self._show_warn(f"✚ {message} Save to write it to the map's files.")
+
     def _on_edit_tier_gates(self):
         """Open the rematch tier settings dialog."""
         all_flags = _parse_all_flags(self._project_root)
@@ -3908,12 +4276,18 @@ class TrainersTabWidget(QWidget):
 
         mover = TrainerMover(self._project_root)
         placements = mover.find_placements(const)
+        if not placements and self._detail_panel.on_a_map:
+            QMessageBox.information(
+                self, "Save first",
+                f"{const}'s battle is only in EVENTide's unsaved changes.\n"
+                f"Press Save, then move it.")
+            return
         if not placements:
             QMessageBox.warning(
                 self, "Not on a map yet",
                 f"{const} isn't wired to a trainerbattle on any map yet, so there's\n"
                 f"no battle to move.\n\n"
-                f"Place it on an NPC first (use 'Set up battle script' or Porymap).")
+                f"Give it a battle first with 'Add battle dialogue…' on this tab.")
             return
 
         src_folders = sorted({p["map_folder"] for p in placements})
@@ -4024,6 +4398,7 @@ class TrainersTabWidget(QWidget):
             self._detail_panel._populate_dialogue_tab(const)
         except Exception:
             pass
+        self._refresh_map_tags()
         self.changed.emit()
 
     def _find_trainer_map(self, trainer_const: str) -> str:
@@ -4124,6 +4499,7 @@ class TrainersTabWidget(QWidget):
         # Rebuild the trainer list to reflect any changes in variant filtering
         self._rebuild_list()
 
-    def _show_warn(self, msg: str):
+    def _show_warn(self, msg: str, style: str = _WARN_SS):
+        self._warn_lbl.setStyleSheet(style)
         self._warn_lbl.setText(msg)
         self._warn_lbl.show()

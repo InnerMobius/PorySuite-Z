@@ -38,7 +38,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 import pytest  # noqa: E402
 from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
-    QApplication, QComboBox, QDoubleSpinBox, QLineEdit, QListWidget,
+    QApplication, QComboBox, QHBoxLayout, QDoubleSpinBox, QLineEdit, QListWidget,
     QListWidgetItem, QSlider, QSpinBox, QTableWidget, QTextEdit, QTreeWidget, QTreeWidgetItem,
 )
 
@@ -305,6 +305,64 @@ def test_learnset_edit_touches_only_the_edited_species(learn_project):
 
 
 @needs_vanilla
+def test_reordering_same_level_moves_is_written(learn_project):
+    """Swapping two level-1 moves (Move Up / Move Down, 2026-12-24) changes
+    the order the game teaches them in, so it must reach the header. The
+    write-back used to compare learnsets order-blind and skipped it."""
+    before = _learn_texts(learn_project)
+    w = _window(learn_project,
+                pokemon_moves={"species_moves": _species_moves(learn_project, _SPECIES)})
+    sm = w.source_data.data["pokemon_moves"].data["species_moves"]
+    ents = sm["SPECIES_CHARMANDER"]
+    i, j = [k for k, e in enumerate(ents)
+            if e["method"] == "LEVEL" and e["value"] == 1][:2]
+    first, second = ents[i]["move"], ents[j]["move"]
+    ents[i], ents[j] = ents[j], ents[i]
+
+    assert MW._write_moves_headers(w) == 1
+    after = _learn_texts(learn_project)
+    lvl = after["level_up_learnsets.h"]
+    body = lvl[lvl.index("sCharmanderLevelUpLearnset"):]
+    assert (body.index(f"LEVEL_UP_MOVE(1, {second})")
+            < body.index(f"LEVEL_UP_MOVE(1, {first})"))
+    changed = _changed_lines(before["level_up_learnsets.h"], lvl)
+    assert len(changed) == 2
+    for f in _LEARN_FILES:
+        if f != "level_up_learnsets.h":
+            assert after[f] == before[f], f
+
+
+@needs_vanilla
+def test_a_cleared_level_up_list_is_written(learn_project):
+    """An emptied level-up list used to be skipped by the write-back without
+    a word, so the game kept the old moves. It is written with TWO end
+    markers: MonTryLearningNewMove steps past entry 0 before it looks for the
+    end, and would walk on into the next species' list."""
+    before = _learn_texts(learn_project)
+    w = _window(learn_project,
+                pokemon_moves={"species_moves": _species_moves(learn_project, _SPECIES)})
+    sm = w.source_data.data["pokemon_moves"].data["species_moves"]
+    sm["SPECIES_CHARMANDER"] = [e for e in sm["SPECIES_CHARMANDER"]
+                                if e["method"] != "LEVEL"]
+    sm["SPECIES_NEWCOMER"] = []         # never had a list: nothing to clear
+    assert MW._write_moves_headers(w) == 1
+    assert w._write_failures == []
+    after = _learn_texts(learn_project)
+    name = "level_up_learnsets.h"
+    start = before[name].index("static const u16 sCharmanderLevelUpLearnset[]")
+    end = before[name].index("};", start)
+    eol = "\r\n" if "\r\n" in before[name] else "\n"
+    empty = eol.join(("static const u16 sCharmanderLevelUpLearnset[] = {",
+                      "    LEVEL_UP_END", "    LEVEL_UP_END", ""))
+    assert after[name].replace(",", "") == (
+        before[name][:start] + empty + before[name][end:]).replace(",", "")
+    assert "LEVEL_UP_END," + eol + "    LEVEL_UP_END" in after[name]
+    for f in _LEARN_FILES:
+        if f != name:
+            assert after[f] == before[f], f
+
+
+@needs_vanilla
 def test_learnset_edit_inside_version_block_is_refused(learn_project):
     before = _learn_texts(learn_project)
     w = _window(learn_project,
@@ -383,6 +441,9 @@ _LEARNSET_METHODS = (
     "_attach_move_text_commit", "_select_learnset_move", "_note_unresolved_move",
     "_move_display_name", "_guard_wheel", "_tmhm_apply_filter",
     "_tutor_apply_filter", "_UNRESOLVED_MOVE_PREFIX",
+    "_add_learnset_reorder", "_learnset_row_values", "_learnset_put_row_values",
+    "_learnset_move_row", "_learnset_step_row", "_learnset_header_dragged",
+    "_focused_row", "_attach_move_labels", "_refresh_move_notes",
 )
 
 
@@ -442,6 +503,50 @@ def test_editing_one_tab_keeps_the_others_and_extra_keys(tmp_path):
     want = _learnset_data()
     want[0]["value"] = 105
     assert sorted(map(json.dumps, got)) == sorted(map(json.dumps, want))
+
+
+def _level_rows(w):
+    return [w._learnset_row_values(w._level_up_table, r)
+            for r in range(w._level_up_table.rowCount())]
+
+
+def test_moving_level_up_rows_reorders_same_level_moves_on_save(tmp_path):
+    """Move Up / Move Down and dragging a row number (2026-12-24).
+
+    Save sorts level-up moves by level, but keeps the order of moves that
+    share a level, which is the order the game teaches them. A constant this
+    project does not define rides along unchanged."""
+    moves = [
+        {"move": "MOVE_POUND", "method": "LEVEL", "value": 1},
+        {"move": "MOVE_EMBER", "method": "LEVEL", "value": 1},
+        {"move": "MOVE_NOT_IN_PROJECT", "method": "LEVEL", "value": 1},
+        {"move": "MOVE_CURSE", "method": "LEVEL", "value": 9},
+    ]
+    w, store = _learnset_window(tmp_path, [dict(m) for m in moves])
+    w.load_species_learnset_table("SPECIES_TEST")
+    t = w._level_up_table
+    # Move Up on the third row (chosen by selecting it).
+    t.selectRow(2)
+    w._learnset_step_row(t, -1)
+    assert [r[1] for r in _level_rows(w)] == [
+        "MOVE_POUND", "MOVE_NOT_IN_PROJECT", "MOVE_EMBER", "MOVE_CURSE"]
+    assert {idx.row() for idx in t.selectedIndexes()} == {1}
+    # Drag the last row's number to the top: the header move is undone and
+    # the row's contents move instead, so the save reads screen order.
+    hb = QHBoxLayout()
+    w._add_learnset_reorder(t, hb, "")
+    t.verticalHeader().moveSection(3, 0)
+    assert t.verticalHeader().logicalIndex(0) == 0
+    assert _level_rows(w) == [
+        [9, "MOVE_CURSE"], [1, "MOVE_POUND"], [1, "MOVE_NOT_IN_PROJECT"],
+        [1, "MOVE_EMBER"]]
+    assert w.save_species_learnset_table("SPECIES_TEST") is True
+    got = [e["move"] for e in store["species_moves"]["SPECIES_TEST"]]
+    assert got == ["MOVE_POUND", "MOVE_NOT_IN_PROJECT", "MOVE_EMBER",
+                   "MOVE_CURSE"]
+    # Moving past either end does nothing.
+    assert not w._learnset_move_row(t, 0, -1)
+    assert not w._learnset_move_row(t, 3, 4)
 
 
 # ── M4: species page ──────────────────────────────────────────────────────────
@@ -792,7 +897,9 @@ def test_a_failed_header_write_blocks_the_destructive_step(monkeypatch):
     warned = []
     monkeypatch.setattr(mw.QMessageBox, "warning",
                         staticmethod(lambda *a, **k: warned.append(a[1])))
-    w = types.SimpleNamespace(log_message=lambda *_: None)
+    w = types.SimpleNamespace(
+        logSignal=types.SimpleNamespace(emit=lambda *_: None))
+    w._save_failures = lambda: MW._save_failures(w)
 
     def _save():
         w._write_failures = ["species_info.h: the file could not be written."]

@@ -36,6 +36,9 @@ END_MARK_TEXT = (
     'This message has a "$" in it. In game text "$" means "end of '
     'message", so the game shows nothing from there on. For a price, use '
     'the money sign "¥" or write the word out.')
+EMPTY_MESSAGE_TEXT = (
+    'This message has no text, so the game shows an empty box. Type its '
+    'text, or delete the message.')
 AFTER_WARP_TEXT = (
     'This comes after a Warp, so it never finishes: the game loads the map '
     'and stops the script there, even when the warp leads to the same map. '
@@ -53,6 +56,18 @@ def has_stray_end_mark(text) -> bool:
     if body.endswith('$'):
         body = body[:-1]
     return '$' in body
+
+
+def is_empty_message(c) -> bool:
+    """True for a message with nothing to say.
+
+    A labelled message whose words are not known here (a text kept in another
+    file) is not called empty.
+    """
+    text = str(c[2] or '') if len(c) > 2 else ''
+    if text:
+        return not text.rstrip('$').strip()
+    return not (len(c) > 1 and c[1])
 
 
 def _head(c) -> str:
@@ -149,6 +164,9 @@ def scene_problems(commands) -> list:
         if h == 'message' and len(c) > 2 and has_stray_end_mark(c[2]):
             out.append({'kind': 'end_mark', 'severity': 'warning',
                         'cmd_idx': i, 'text': END_MARK_TEXT})
+        if h == 'message' and is_empty_message(c):
+            out.append({'kind': 'empty_message', 'severity': 'warning',
+                        'cmd_idx': i, 'text': EMPTY_MESSAGE_TEXT})
         if h in WARP_COMMANDS:
             for j in range(i + 1, len(cmds)):
                 nxt = _head(cmds[j])

@@ -55,6 +55,7 @@ try:
         QTableWidgetItem,
         QMessageBox,
         QPushButton,
+        QCheckBox,
         QSpinBox,
         QLineEdit,
         QInputDialog,
@@ -762,6 +763,18 @@ QTabBar::tab:hover:!selected {
             logging.exception("Failed to build GraphicsTabWidget: %s", _e)
             self.graphics_tab_widget = None
 
+        # ── Cry tab: next to Graphics ─────────────────────────────────────────
+        self.cry_tab = None
+        try:
+            from ui.cry_tab import CryTab
+            self.cry_tab = CryTab()
+            self.cry_tab.modified.connect(self._on_species_field_edited)
+            _tabs = self.ui.tab_pokemon_data
+            _tabs.insertTab(_tabs.indexOf(self.ui.tab_pokemon_graphics) + 1,
+                            self.cry_tab, "Cry")
+        except Exception as _e:
+            logging.exception("Failed to build the Cry tab: %s", _e)
+
         # "Normalize this species…" button on the Info (main) tab. Hidden unless
         # the selected species is a multi-form mon that can be collapsed.
         self._normalize_btn = None
@@ -780,6 +793,29 @@ QTabBar::tab:hover:!selected {
         except Exception:
             logging.exception("Failed to add Normalize button")
             self._normalize_btn = None
+
+        # A setting of the app, not of the species: it never marks anything
+        # as changed.
+        self._cry_on_select = QCheckBox("Play the cry when I select a Pokémon")
+        self._cry_on_select.setToolTip(
+            "Clicking a Pokémon in the list, or moving to it with the arrow "
+            "keys, plays its cry.")
+        self._cry_on_select.setChecked(self._app_settings().value(
+            "pokemon/play_cry_on_select", True, type=bool))
+        self._cry_on_select.toggled.connect(
+            lambda on: self._app_settings().setValue(
+                "pokemon/play_cry_on_select", on))
+        _ig = self.ui.tab_pokemon_info_grid
+        _ig.addWidget(self._cry_on_select, _ig.rowCount(), 0,
+                      1, max(1, _ig.columnCount()))
+        # A short wait, so holding an arrow key plays only where it stops.
+        self._cry_select_timer = QTimer(self)
+        self._cry_select_timer.setSingleShot(True)
+        self._cry_select_timer.setInterval(120)
+        self._cry_select_timer.timeout.connect(
+            lambda: self._play_cry_of_current_species())
+        self.ui.tree_pokemon.itemSelectionChanged.connect(
+            self._on_species_picked)
 
         # ── Stat Balance Assistant (advisory, read-only) ─────────────────
         # Sits under the six Base Stats inputs. Its widgets belong to the
@@ -1128,6 +1164,8 @@ QTabBar::tab:hover:!selected {
         self.ui.evo_method.currentIndexChanged.connect(self.refresh_evo_param_choices)
         self.ui.evo_method.currentTextChanged.connect(self.edit_evolution)
         self.ui.evo_param.currentTextChanged.connect(self.edit_evolution)
+        self.ui.evo_species.lineEdit().editingFinished.connect(
+            self._settle_evo_species)
 
         # ── Evolution method reference panel ──────────────────────────────────
         self._setup_evo_reference_panel()
@@ -1223,6 +1261,14 @@ QTabBar::tab:hover:!selected {
                 self.graphics_tab_widget.set_project_root(self.project_info["dir"])
         except Exception:
             pass
+        # This also runs after a save. A cry that save could not write stays
+        # waiting; F5 and opening another project drop it.
+        if getattr(self, "cry_tab", None) is not None:
+            _cry_dir = str(self.project_info.get("dir") or "")
+            _same = _cry_dir == getattr(self, "_cry_tab_root", None)
+            self._cry_tab_root = _cry_dir
+            self.cry_tab.load(_cry_dir, keep_edits=_same and not getattr(
+                self, "_refresh_discarding", False))
         # Which multi-form species can be normalized in this project (drives the
         # "Normalize this species…" button on the Info tab).
         self._normalizable_species = set()
@@ -4425,6 +4471,17 @@ QTabBar::tab:hover:!selected {
         except Exception:
             logging.exception("graphics_tab_widget.flush_to_disk failed")
 
+        if getattr(self, "cry_tab", None) is not None:
+            try:
+                _cry_errs = self.cry_tab.flush_to_disk()[1]
+            except Exception as e:
+                logging.exception("cry_tab.flush_to_disk failed")
+                _cry_errs = [f"Cries were not saved: {e}"]
+            if _cry_errs:
+                if getattr(self, "_write_failures", None) is None:
+                    self._write_failures = []
+                self._write_failures.extend(_cry_errs)
+
         # Flush Wild Encounters tab edits (wild_encounters.json + the
         # time-of-day engine scaffolding). Held in RAM until this Save, like
         # every other tab.
@@ -4728,6 +4785,13 @@ QTabBar::tab:hover:!selected {
         # Add Pokemon species — clear everything that add_species() populates so
         # re-loading a project doesn't accumulate duplicate entries.
         self.ui.tree_pokemon.clear()
+        # This also runs after a save, which keeps an evolution still being
+        # filled in. F5 and opening another project drop it.
+        _evo_dir = str(self.project_info.get("dir") or "")
+        if (_evo_dir != getattr(self, "_evo_drafts_root", None)
+                or getattr(self, "_refresh_discarding", False)):
+            self._evo_drafts = {}
+        self._evo_drafts_root = _evo_dir
         self.ui.evo_species.clear()
         self.ui.starter1_species.clear()
         self.ui.starter2_species.clear()
@@ -4754,6 +4818,7 @@ QTabBar::tab:hover:!selected {
                 skipped.append(sp)
         for sp, _ in sorted(valid_species, key=lambda t: t[1]):
             self.add_species(sp, self.source_data.get_species_data(sp, "forms").keys())
+        self._relabel_evo_species()
         if skipped:
             print(f"Skipped species with invalid dex numbers: {', '.join(skipped)}")
 
@@ -5292,7 +5357,7 @@ QTabBar::tab:hover:!selected {
         species_item = QTreeWidgetItem([species_name, species])
         species_item.setIcon(0, self._species_list_icon(species))
         self.ui.tree_pokemon.addTopLevelItem(species_item)
-        self.ui.evo_species.addItem(species, species)
+        self.ui.evo_species.addItem(species_name, species)
         self.ui.starter1_species.addItem(species_name, species)
         self.ui.starter2_species.addItem(species_name, species)
         self.ui.starter3_species.addItem(species_name, species)
@@ -5307,7 +5372,7 @@ QTabBar::tab:hover:!selected {
                 # QComboBox.addItem takes (text, userData) — one data value.
                 # userData = the form const (uniquely identifies it, like the
                 # base rows above use the species const).
-                self.ui.evo_species.addItem("    " + form, form)
+                self.ui.evo_species.addItem("    " + form_name, form)
                 self.ui.starter1_species.addItem("    " + form_name, form)
                 self.ui.starter2_species.addItem("    " + form_name, form)
                 self.ui.starter3_species.addItem("    " + form_name, form)
@@ -5622,7 +5687,7 @@ QTabBar::tab:hover:!selected {
             base_item.addChild(child)
             base_item.setExpanded(True)
             self.ui.tree_pokemon.setCurrentItem(child)
-        for combo, txt in ((getattr(self.ui, "evo_species", None), form_const),
+        for combo, txt in ((getattr(self.ui, "evo_species", None), label),
                            (getattr(self.ui, "starter1_species", None), label),
                            (getattr(self.ui, "starter2_species", None), label),
                            (getattr(self.ui, "starter3_species", None), label)):
@@ -6275,7 +6340,7 @@ in the game.</p>
             failures = self._write_failures = []
         failures.append(f"{title}: {message}")
         try:
-            self.log_message(f"{title}: {message}")
+            self.logSignal.emit(f"{title}: {message}")
         except Exception:
             pass
 
@@ -7364,11 +7429,15 @@ in the game.</p>
                 )
         except Exception:
             logging.exception("graphics_tab_widget.load_species failed")
+        if getattr(self, "cry_tab", None) is not None:
+            self.cry_tab.load_species(form or species)
         if hasattr(self, "_icon_timer"):
             self._set_icon_animation(icon_pic, species=species)
 
         # Update evolutions
         self.ui.evolutions.clear()
+        self._evo_species_shown = species
+        self._relabel_evo_species()
         evo_types = {}
         getter = getattr(self.source_data, "get_constant", None)
         if callable(getter):
@@ -7397,7 +7466,8 @@ in the game.</p>
                 try:
                     item = QTreeWidgetItem(
                         [
-                            evo.get("targetSpecies", ""),
+                            self._evo_species_label(
+                                evo.get("targetSpecies", "")),
                             method_name,
                             str(evo.get("param", "")),
                         ]
@@ -7416,11 +7486,9 @@ in the game.</p>
                         try:
                             # Carry the target CONSTANT in column 0's user data
                             # as well, so the save no longer has to read the
-                            # displayed TEXT. The form rows of the evo_species
-                            # dropdown are indented for readability ("    "
-                            # prefix), and reading the text stored that indent
-                            # into targetSpecies — which then stopped matching
-                            # on rename and left a dangling reference.
+                            # displayed TEXT, which is the species' NAME and
+                            # may be indented (form rows). Reading the text
+                            # would store that name in targetSpecies.
                             item.setData(0, Qt.ItemDataRole.UserRole,
                                          str(evo.get("targetSpecies", "")).strip())
                         except Exception:
@@ -8821,64 +8889,38 @@ in the game.</p>
     def update_evolutions(self):
         """
         Sync the evolution widgets with the currently selected tree item.
+
+        With "Add New Evolution..." selected, or nothing selected, the boxes
+        hold the evolution being added. Clicking away therefore keeps what was
+        picked, and Add stays available.
         """
         selected = self.ui.evolutions.selectedItems()
-        self.ui.pushButton_7.setEnabled(False)
-        if len(selected) != 1:
-            self.ui.evo_species.setEnabled(False)
-            self.ui.evo_method.setEnabled(False)
-            self.ui.evo_param.setEnabled(False)
-            with QSignalBlocker(self.ui.evo_species), QSignalBlocker(
-                self.ui.evo_method
-            ), QSignalBlocker(self.ui.evo_param):
-                self.ui.evo_species.setCurrentIndex(0)
-                self.ui.evo_method.setCurrentIndex(0)
-                self.ui.evo_param.setCurrentIndex(0)
-            self.ui.evoDeleteButton.setEnabled(False)
-            return
-
-        item = selected[0]
-        is_add = item.text(0) == "Add New Evolution..."
+        item = selected[0] if len(selected) == 1 else None
         self.ui.evo_species.setEnabled(True)
         self.ui.evo_method.setEnabled(True)
-        self.ui.evo_param.setEnabled(not is_add)
-        self.ui.evoDeleteButton.setEnabled(not is_add)
-        self.ui.pushButton_7.setEnabled(is_add)
+        if item is None or item.text(0) == "Add New Evolution...":
+            self.ui.evoDeleteButton.setEnabled(False)
+            self.ui.pushButton_7.setEnabled(True)
+            self._show_evo_draft()
+            return
+        self.ui.evoDeleteButton.setEnabled(True)
+        self.ui.pushButton_7.setEnabled(False)
 
         with QSignalBlocker(self.ui.evo_species), QSignalBlocker(
             self.ui.evo_method
         ):
-            if is_add:
-                self.ui.evo_species.setCurrentIndex(0)
-                self.ui.evo_method.setCurrentIndex(0)
-            else:
-                # Restore by the stored CONSTANT (findData), not by the
-                # displayed text. Form rows are indented for readability, so
-                # findText only ever matched because the indent happened to be
-                # in both places — which is the same coupling that let the
-                # indent reach targetSpecies. Fall back to findText for a row
-                # built before column 0 carried its constant.
-                _tgt = (item.data(0, Qt.ItemDataRole.UserRole)
-                        if hasattr(item, "data") else None)
-                _idx = -1
-                if isinstance(_tgt, str) and _tgt:
-                    _idx = self.ui.evo_species.findData(_tgt)
-                if _idx == -1:
-                    _idx = self.ui.evo_species.findText(item.text(0))
-                self.ui.evo_species.setCurrentIndex(_idx)
-                const_val = (
-                    item.data(1, Qt.ItemDataRole.UserRole)
-                    if hasattr(item, "data")
-                    else None
-                )
-                self.ui.evo_method.setCurrentIndex(
-                    self.ui.evo_method.findData(const_val)
-                )
+            self._show_evo_row_species(item)
+            const_val = (
+                item.data(1, Qt.ItemDataRole.UserRole)
+                if hasattr(item, "data")
+                else None
+            )
+            self.ui.evo_method.setCurrentIndex(
+                self.ui.evo_method.findData(const_val)
+            )
         self.refresh_evo_param_choices()
         with QSignalBlocker(self.ui.evo_param):
-            if is_add:
-                self.ui.evo_param.setCurrentIndex(0)
-            elif not self.ui.evo_param.isEnabled():
+            if not self.ui.evo_param.isEnabled():
                 # No-param method (friendship/trade) — leave as-is
                 pass
             elif self.ui.evo_param.isEditable():
@@ -8893,6 +8935,108 @@ in the game.</p>
                     idx = self.ui.evo_param.findText(param_const)
                 if idx != -1:
                     self.ui.evo_param.setCurrentIndex(idx)
+
+    def _show_evo_row_species(self, item) -> None:
+        """Show a stored evolution's target in the species box. Found by its
+        CONSTANT, never by name; a target this project's list does not have
+        shows as the constant."""
+        target = (item.data(0, Qt.ItemDataRole.UserRole)
+                  if hasattr(item, "data") else None) or item.text(0)
+        idx = self.ui.evo_species.findData(target)
+        self.ui.evo_species.setCurrentIndex(idx)
+        if idx == -1:
+            self.ui.evo_species.setEditText(target)
+
+    def _settle_evo_species(self) -> None:
+        """Leaving the species box with text that is no species: a stored
+        evolution kept its target, so show that again. A new evolution keeps
+        the text, to be finished later."""
+        selected = self.ui.evolutions.selectedItems()
+        if (len(selected) != 1 or selected[0].text(0) == "Add New Evolution..."
+                or self._selected_evo_target()):
+            return
+        with QSignalBlocker(self.ui.evo_species):
+            self._show_evo_row_species(selected[0])
+
+    # ── The evolution being added ────────────────────────────────────────────
+    # One per species, in memory only, until Add is pressed.
+
+    def _keep_evo_draft(self) -> None:
+        """Remember what the boxes hold for the evolution being added."""
+        if self._loading_depth > 0:
+            return      # the app is filling the boxes, not the user
+        self.__dict__.setdefault("_evo_drafts", {})[
+                getattr(self, "_evo_species_shown", None)] = {
+            "target": self._selected_evo_target(),
+            "species_text": self.ui.evo_species.currentText(),
+            "method": self.ui.evo_method.currentData(),
+            "param": self._read_evo_param(),
+        }
+
+    def _show_evo_draft(self) -> None:
+        """Put the evolution being added back in the boxes; blank if none."""
+        draft = getattr(self, "_evo_drafts", {}).get(
+            getattr(self, "_evo_species_shown", None)) or {}
+        with QSignalBlocker(self.ui.evo_species), QSignalBlocker(
+            self.ui.evo_method
+        ):
+            target = draft.get("target")
+            idx = self.ui.evo_species.findData(target) if target else -1
+            self.ui.evo_species.setCurrentIndex(idx)
+            if idx == -1:
+                self.ui.evo_species.setEditText(draft.get("species_text", ""))
+            method = draft.get("method")
+            self.ui.evo_method.setCurrentIndex(
+                max(0, self.ui.evo_method.findData(method)) if method else 0)
+        self.refresh_evo_param_choices()
+        with QSignalBlocker(self.ui.evo_param):
+            param = draft.get("param", "")
+            if self.ui.evo_param.isEditable():
+                self.ui.evo_param.setEditText(str(param))
+            elif param:
+                idx = self.ui.evo_param.findData(param)
+                if idx != -1:
+                    self.ui.evo_param.setCurrentIndex(idx)
+
+    # ── Species names in the evolution boxes ─────────────────────────────────
+
+    def _evo_species_label(self, const: str) -> str:
+        """The name shown for a species constant; the constant if unknown."""
+        return getattr(self, "_evo_labels", {}).get(const) or const
+
+    def _relabel_evo_species(self) -> None:
+        """Show species by NAME in the evolution dropdown.
+
+        The constant stays each row's data. A name several species share gets
+        its constant behind it, so the rows can be told apart.
+        """
+        getter = getattr(self.source_data, "get_pokemon_data", None)
+        data = (getter() if callable(getter) else None) or {}
+        names: dict[str, str] = {}
+        for const, entry in data.items():
+            info = entry.get("species_info") or {}
+            names[const] = str(
+                info.get("speciesName") or entry.get("name") or const)
+        for entry in data.values():
+            for form, info in (entry.get("forms") or {}).items():
+                names.setdefault(form, str(info.get("name") or form))
+        seen: dict[str, int] = {}
+        for name in names.values():
+            seen[name.strip().lower()] = seen.get(name.strip().lower(), 0) + 1
+        self._evo_labels = {
+            const: (name if seen[name.strip().lower()] == 1
+                    else f"{name} ({const})")
+            for const, name in names.items()}
+        combo = getattr(self.ui, "evo_species", None)
+        if combo is None or not names:
+            return
+        with QSignalBlocker(combo):
+            for i in range(combo.count()):
+                old = combo.itemText(i)
+                new = (old[:len(old) - len(old.lstrip())]
+                       + self._evo_species_label(combo.itemData(i)))
+                if new != old:
+                    combo.setItemText(i, new)
 
     # ── Evolution method reference panel ────────────────────────────────────
 
@@ -9280,34 +9424,40 @@ in the game.</p>
     def edit_evolution(self, *_):
         """Update the selected tree item when any evolution field changes."""
         selected = self.ui.evolutions.selectedItems()
-        if len(selected) != 1:
+        if len(selected) != 1 or selected[0].text(0) == "Add New Evolution...":
+            self._keep_evo_draft()
             return
         item = selected[0]
-        if item.text(0) == "Add New Evolution...":
-            return
-        item.setText(0, self.ui.evo_species.currentText())
         item.setText(1, self.ui.evo_method.currentText())
         if hasattr(item, "setData"):
             item.setData(1, Qt.ItemDataRole.UserRole, self.ui.evo_method.currentData())
-            item.setData(0, Qt.ItemDataRole.UserRole,
-                         self._selected_evo_target())
+        # Half-typed text is no species yet: the row keeps the one it has.
+        target = self._selected_evo_target()
+        if target:
+            item.setText(0, self._evo_species_label(target))
+            if hasattr(item, "setData"):
+                item.setData(0, Qt.ItemDataRole.UserRole, target)
         param = self._read_evo_param()
         item.setText(2, str(param))
         self._on_species_field_edited()
 
     def _selected_evo_target(self) -> str:
-        """The evolution-target CONSTANT currently picked in `evo_species`.
+        """The species CONSTANT the `evo_species` box stands for, or "".
 
-        Base-species rows are added as `addItem(species, species)` so their text
-        and data are identical, but FORM rows are added as
-        `addItem("    " + form, form)` — the indent is display-only. Always take
-        `currentData()`, falling back to stripped text for a row that somehow
-        carries no data, so an indent can never reach `targetSpecies`.
+        The rows show names (form rows indented), so only a row's data may
+        become `targetSpecies`, never the text. While the user types, the
+        current row is still the old one, so it counts only when its text is
+        what the box says; otherwise the text is looked up among the rows.
         """
-        data = self.ui.evo_species.currentData()
-        if isinstance(data, str) and data.strip():
-            return data.strip()
-        return (self.ui.evo_species.currentText() or "").strip()
+        combo = self.ui.evo_species
+        text = (combo.currentText() or "").strip().lower()
+        if not text:
+            return ""
+        rows = [combo.currentIndex(), *range(combo.count())]
+        for i in rows:
+            if i >= 0 and combo.itemText(i).strip().lower() == text:
+                return str(combo.itemData(i) or "").strip()
+        return ""
 
     def _read_evo_param(self):
         """Return the current evo_param value for saving to the tree/data."""
@@ -9323,10 +9473,17 @@ in the game.</p>
 
     def add_evolution(self):
         """Insert a new evolution row above the placeholder entry."""
+        target = self._selected_evo_target()
+        if not target or not self.ui.evo_method.currentData():
+            QMessageBox.information(
+                self, "Add Evolution",
+                "Pick how it evolves first." if target
+                else "Pick the Pokémon it evolves into from the list first.")
+            return
         param = self._read_evo_param()
         new_item = QTreeWidgetItem(
             [
-                self.ui.evo_species.currentText(),
+                self._evo_species_label(target),
                 self.ui.evo_method.currentText(),
                 str(param),
             ]
@@ -9335,16 +9492,17 @@ in the game.</p>
             new_item.setData(
                 1, Qt.ItemDataRole.UserRole, self.ui.evo_method.currentData()
             )
-            # The target CONSTANT, not the indented display text — see the note
-            # in update_data where rows are built from stored data.
-            new_item.setData(
-                0, Qt.ItemDataRole.UserRole, self._selected_evo_target()
-            )
+            # The target CONSTANT, not the name shown — see the note in
+            # update_data where rows are built from stored data.
+            new_item.setData(0, Qt.ItemDataRole.UserRole, target)
         count = self.ui.evolutions.topLevelItemCount()
         if count:
             self.ui.evolutions.insertTopLevelItem(count - 1, new_item)
         else:
             self.ui.evolutions.addTopLevelItem(new_item)
+        # Added, so the next one starts blank.
+        getattr(self, "_evo_drafts", {}).pop(
+            getattr(self, "_evo_species_shown", None), None)
         self.ui.evolutions.setCurrentItem(new_item)
         self._on_species_field_edited()
 
@@ -9555,8 +9713,7 @@ in the game.</p>
             # Play Cry button — sits directly under the sprites on the Info tab
             self.play_cry_button = QPushButton("\u25B6 Play Cry")
             self.play_cry_button.setToolTip(
-                "Play this species' cry sample\n"
-                "(sound/direct_sound_samples/cries/*.wav)"
+                "Play this species' saved cry the way the game plays it."
             )
             self.play_cry_button.setFixedWidth(80)
             self.play_cry_button.clicked.connect(self._on_play_current_cry)
@@ -10093,13 +10250,13 @@ in the game.</p>
                     pm = load_sprite_pixmap(front_pic, pal)
                     if pm is not None:
                         pm = mon_sheet_frame(pm, getattr(self, "_current_form_frame", 0))
-                    self._info_front_lbl.setPixmap(pm or QPixmap())
+                    self._show_front_sprite(pm)
                     # Remember what we're displaying so a palette edit on
                     # another tab can refresh it without a full reload.
                     self._info_front_species = species or ""
                     self._info_front_path = front_pic or ""
                 else:
-                    self._info_front_lbl.setPixmap(QPixmap())
+                    self._show_front_sprite(None)
                     self._info_front_species = ""
                     self._info_front_path = ""
 
@@ -10108,12 +10265,18 @@ in the game.</p>
         except Exception:
             pass
 
+    def _show_front_sprite(self, pm: QPixmap | None) -> None:
+        """The selected species' front sprite, on the Info and Cry tabs."""
+        self._info_front_lbl.setPixmap(pm or QPixmap())
+        if getattr(self, "cry_tab", None) is not None:
+            self.cry_tab.show_sprite(pm)
+
     def _on_sprite_palette_changed(self, category: str, key: str) -> None:
         """React to a live palette edit broadcast by the SpritePaletteBus.
 
         Currently wired sinks:
 
-        * Info tab front pic — reskin on ``"pokemon"`` edits to the
+        * Info and Cry tab front pic — reskin on ``"pokemon"`` edits to the
           currently-displayed species (normal variant only; the Info
           tab does not show shiny).
         * Starter sprites (up to three) — reskin the matching slot
@@ -10161,7 +10324,7 @@ in the game.</p>
                     if pal and hasattr(self, "_info_front_lbl"):
                         pm = load_sprite_pixmap(path, pal)
                         if pm is not None:
-                            self._info_front_lbl.setPixmap(
+                            self._show_front_sprite(
                                 mon_sheet_frame(pm, getattr(self, "_current_form_frame", 0)))
 
             # Starter sprites ---------------------------------------------
@@ -11866,6 +12029,8 @@ QTabBar::tab:hover:!selected {
         svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
         if svc is not None:
             svc.unstage_rename(kind, old_const)
+        if kind == "trainer":
+            self.trainers_editor.clear_rename_notice(old_const)
         maybe_exec(
             key="rename_unstaged",
             parent=self,
@@ -11906,23 +12071,10 @@ QTabBar::tab:hover:!selected {
                 base = old_const[len("ABILITY_"):] if old_const.startswith("ABILITY_") else old_const
                 ab_name = base.replace("_", " ")
             dlg.set_display_name(ab_name)
-            # Live preview
-            def _preview():
-                _, new_const, display_name = dlg.get_values()
-                if new_const and new_const != old_const:
-                    try:
-                        svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
-                        if svc:
-                            previews = svc.rename_ability(old_const, new_const, display_name=display_name or "", preview=True)
-                            dlg.set_preview(previews or [])
-                    except Exception:
-                        pass
-            dlg.suffix_edit.textChanged.connect(_preview)
-            try:
-                dlg.display_edit.textChanged.connect(_preview)
-            except Exception:
-                pass
-            result = dlg.exec()
+            result = dlg.exec_with_preview(
+                self.source_data.refactor_service,
+                lambda new, name: self.source_data.refactor_service.rename_ability(
+                    old_const, new, display_name=name, preview=True))
             if result == RenameDialog.CANCEL_STAGED:
                 self._cancel_staged_rename("ability", old_const, staged)
                 return
@@ -12192,14 +12344,15 @@ QTabBar::tab:hover:!selected {
         # ── Tab 1: Level-Up ──────────────────────────────────────────
         tab_level = QWidget()
         vbox = QVBoxLayout(tab_level)
-        self._level_up_table = QTableWidget(0, 2)
-        self._level_up_table.setHorizontalHeaderLabels(["Level", "Move"])
+        self._level_up_table = QTableWidget(0, 3)
+        self._level_up_table.setHorizontalHeaderLabels(["Level", "Move", "Notes"])
         self._level_up_table.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.ResizeMode.Interactive)
         self._level_up_table.horizontalHeader().setSectionResizeMode(
             1, QHeaderView.ResizeMode.Stretch)
         self._level_up_table.horizontalHeader().setDefaultSectionSize(80)
         self._level_up_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._setup_move_labels(self._level_up_table, vbox)
         vbox.addWidget(self._level_up_table)
         hbox = QHBoxLayout()
         btn_add = QPushButton("+ Add Move")
@@ -12208,7 +12361,13 @@ QTabBar::tab:hover:!selected {
         btn_rem.clicked.connect(self._level_up_remove_row)
         hbox.addWidget(btn_add)
         hbox.addWidget(btn_rem)
+        self._add_learnset_reorder(self._level_up_table, hbox, (
+            "Moves are saved in level order. Moves at the SAME level keep "
+            "the order you give them here, which is the order the game "
+            "teaches them in (a newly caught monster keeps the last four "
+            "it has reached)."))
         hbox.addStretch()
+        hbox.addWidget(self._learnset_clear_button(self._level_up_table, "level-up"))
         vbox.addLayout(hbox)
         self._learnset_tabs.addTab(tab_level, "Level-Up")
 
@@ -12229,8 +12388,8 @@ QTabBar::tab:hover:!selected {
         tmhm_ctrl.addWidget(btn_tmhm_check_all)
         tmhm_ctrl.addWidget(btn_tmhm_uncheck_all)
         vbox2.addLayout(tmhm_ctrl)
-        self._tmhm_table = QTableWidget(0, 3)
-        self._tmhm_table.setHorizontalHeaderLabels(["", "TM/HM", "Move"])
+        self._tmhm_table = QTableWidget(0, 4)
+        self._tmhm_table.setHorizontalHeaderLabels(["", "TM/HM", "Move", "Notes"])
         # Use Interactive so resizes don't scan all rows on every insertRow()
         self._tmhm_table.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.ResizeMode.Interactive)
@@ -12242,6 +12401,7 @@ QTabBar::tab:hover:!selected {
         self._tmhm_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._tmhm_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._tmhm_table.itemChanged.connect(self._tmhm_item_changed)
+        self._setup_move_labels(self._tmhm_table, vbox2)
         vbox2.addWidget(self._tmhm_table)
         self._learnset_tabs.addTab(tab_tmhm, "TM / HM")
 
@@ -12264,8 +12424,8 @@ QTabBar::tab:hover:!selected {
         tutor_ctrl.addWidget(btn_tutor_check_all)
         tutor_ctrl.addWidget(btn_tutor_uncheck_all)
         vbox3.addLayout(tutor_ctrl)
-        self._tutor_table = QTableWidget(0, 2)
-        self._tutor_table.setHorizontalHeaderLabels(["", "Move"])
+        self._tutor_table = QTableWidget(0, 3)
+        self._tutor_table.setHorizontalHeaderLabels(["", "Move", "Notes"])
         self._tutor_table.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.ResizeMode.Interactive)
         self._tutor_table.horizontalHeader().setSectionResizeMode(
@@ -12274,17 +12434,19 @@ QTabBar::tab:hover:!selected {
         self._tutor_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self._tutor_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self._tutor_table.itemChanged.connect(self._tutor_item_changed)
+        self._setup_move_labels(self._tutor_table, vbox3)
         vbox3.addWidget(self._tutor_table)
         self._learnset_tabs.addTab(tab_tutor, "Tutor")
 
         # ── Tab 4: Egg Moves ─────────────────────────────────────────
         tab_egg = QWidget()
         vbox4 = QVBoxLayout(tab_egg)
-        self._egg_table = QTableWidget(0, 1)
-        self._egg_table.setHorizontalHeaderLabels(["Move"])
+        self._egg_table = QTableWidget(0, 2)
+        self._egg_table.setHorizontalHeaderLabels(["Move", "Notes"])
         self._egg_table.horizontalHeader().setSectionResizeMode(
             0, QHeaderView.ResizeMode.Stretch)
         self._egg_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        self._setup_move_labels(self._egg_table, vbox4)
         vbox4.addWidget(self._egg_table)
         hbox4 = QHBoxLayout()
         btn_egg_add = QPushButton("+ Add Move")
@@ -12294,8 +12456,234 @@ QTabBar::tab:hover:!selected {
         hbox4.addWidget(btn_egg_add)
         hbox4.addWidget(btn_egg_rem)
         hbox4.addStretch()
+        hbox4.addWidget(self._learnset_clear_button(self._egg_table, "egg"))
         vbox4.addLayout(hbox4)
         self._learnset_tabs.addTab(tab_egg, "Egg Moves")
+
+    # ── Move labels (Mid Lv 20–30, Strong, Rare, TM only ...) ─────────────
+    # Display only, and judged by vanilla FireRed, never by the open project's
+    # own move lists (only the type and PP are the project's). They are painted
+    # beside the moves: no dropdown entry, stored move or saved value is
+    # touched. Rules: core/move_labels.py.
+
+    def _setup_move_labels(self, table, layout) -> None:
+        """Give *table* its Notes column, dropdown notes and the bar above it."""
+        from core.move_labels import vanilla_labels
+        from ui.delegates.move_label_delegate import MoveLabelDelegate, MoveNotesPanel
+        notes_col = table.columnCount() - 1
+        try:
+            labels = vanilla_labels()
+        except (OSError, ValueError):
+            # Without its data file the app still edits moves, just unlabelled.
+            logging.getLogger(__name__).exception("move labels unavailable")
+            table.setColumnHidden(notes_col, True)
+            return
+        table._move_label_popup = MoveLabelDelegate(table, labels, self._move_stat_tags)
+        table.setItemDelegateForColumn(notes_col, MoveLabelDelegate(
+            table, labels, self._move_stat_tags, column_only=True))
+        table.horizontalHeaderItem(notes_col).setTextAlignment(
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        panel = MoveNotesPanel(
+            table, labels.LEGEND_INTRO, labels.legend(), self._describe_move)
+        table._move_notes_panel = panel
+        panel.shown.connect(lambda: self._refresh_move_notes(table))
+        panel.notes_toggled.connect(lambda _on: self._show_move_notes(table))
+        self._show_move_notes(table)
+        layout.addWidget(panel)
+
+    def _show_move_notes(self, table) -> None:
+        """Show or hide the notes of *table*, as its bar says."""
+        on = table._move_notes_panel.notes_on()
+        notes_col = table.columnCount() - 1
+        table._move_label_popup.enabled = on
+        table.setColumnHidden(notes_col, not on)
+        header = table.horizontalHeader()
+        header.setSectionResizeMode(notes_col, QHeaderView.ResizeMode.ResizeToContents)
+        # With notes the move names keep to a column of their own, so the
+        # notes start right beside them; without, they fill the table.
+        header.setSectionResizeMode(notes_col - 1, QHeaderView.ResizeMode.Interactive
+                                    if on else QHeaderView.ResizeMode.Stretch)
+        if on:
+            header.resizeSection(notes_col - 1, 240)
+        for row in range(table.rowCount()):
+            self._fit_move_popup(table, table.cellWidget(row, notes_col - 1))
+
+    @staticmethod
+    def _fit_move_popup(table, combo) -> None:
+        if isinstance(combo, QComboBox):
+            combo.view().setMinimumWidth(table._move_label_popup.popup_width(combo.font()))
+
+    def _project_move(self, move: str) -> dict:
+        """The open project's own entry for a move, edits included."""
+        pm = (getattr(self.source_data, "data", None) or {}).get("pokemon_moves")
+        info = ((getattr(pm, "data", None) or {}).get("moves") or {}).get(move)
+        return info if isinstance(info, dict) else {}
+
+    def _move_stat_tags(self, move: str) -> tuple:
+        from core.move_labels import stat_tags
+        return stat_tags(self._project_move(move))
+
+    def _describe_move(self, move: str) -> tuple:
+        """A move's name and its details: what it does here, when vanilla's
+        species learn it and how vanilla hands it out."""
+        from core.move_labels import vanilla_labels
+        from ui.moves_tab_widget import _gen3_category
+        info = self._project_move(move)
+        category = description = ""
+        if info:
+            category = str(info.get("category") or "")
+            if category:
+                category = category.replace("DAMAGE_CATEGORY_", "").title()
+            else:
+                category = _gen3_category(str(info.get("type")), info.get("power"))
+            description = (self.source_data.get_move_description(move)
+                           or info.get("description") or "")
+        return (self._move_display_name(move),
+                *vanilla_labels().detail(move, info, category, str(description)))
+
+    def _attach_move_labels(self, table, combo) -> None:
+        """Label the dropdown entries of a row, and its Notes cell."""
+        popup = getattr(table, "_move_label_popup", None)
+        if popup is None:
+            return
+        if table.rowCount() <= 1:       # once per list; every row has the same names
+            popup.set_moves((self._move_display_name(m), m)
+                            for m in self.learnset_move_options)
+        combo.setItemDelegate(popup)
+        self._fit_move_popup(table, combo)
+        table._move_notes_panel.watch(combo)
+        combo.currentIndexChanged.connect(
+            lambda *_: self._refresh_move_notes(table, combo))
+        self._refresh_move_notes(table, combo)
+
+    def _refresh_move_notes(self, table, only=None) -> None:
+        """Point the Notes cell of each row (or of the row holding the
+        dropdown *only*) at the move it holds, and the open details too."""
+        if getattr(table, "_move_notes_panel", None) is None:
+            return
+        notes_col = table.columnCount() - 1
+        for row in range(table.rowCount()):
+            if only is not None and table.cellWidget(row, notes_col - 1) is not only:
+                continue
+            move = table._move_notes_panel.move_in_row(row)
+            tags = table._move_label_popup.tags_for(move)
+            item = QTableWidgetItem(" \u00b7 ".join(t.text for t in tags))
+            item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+            item.setData(Qt.ItemDataRole.UserRole, move)
+            table.setItem(row, notes_col, item)
+        table._move_notes_panel.refresh()
+
+    def _learnset_clear_button(self, table, kind: str) -> QPushButton:
+        button = QPushButton("Clear All")
+        button.clicked.connect(lambda: self._learnset_clear(table, kind))
+        return button
+
+    def _learnset_clear(self, table, kind: str) -> None:
+        """Empty one move list of the open species, once the user agrees."""
+        count = table.rowCount()
+        if not count:
+            return
+        answer = QMessageBox.question(
+            self, f"Clear {kind} moves",
+            f"Remove all {count} {kind} moves of this species, so you can add "
+            "your own?\n\nIts other move lists and every other species stay as "
+            "they are. Nothing is written to your project until you save.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        table.setRowCount(0)
+        self._refresh_move_notes(table)
+        self.setWindowModified(True)
+
+    def _add_learnset_reorder(self, table, hbox, note: str) -> None:
+        """Move Up / Move Down buttons, and dragging a row by its number.
+
+        Every cell is a number box or a move dropdown, so Qt's own row drag
+        cannot carry them. A move swaps what the rows HOLD instead (the same
+        values the save reads), which keeps the widgets and their wiring.
+        """
+        up = QPushButton("\u25b2 Move Up")
+        down = QPushButton("\u25bc Move Down")
+        for b in (up, down):
+            b.setToolTip(note + " You can also drag a row by its number.")
+        up.clicked.connect(lambda: self._learnset_step_row(table, -1))
+        down.clicked.connect(lambda: self._learnset_step_row(table, 1))
+        hbox.addWidget(up)
+        hbox.addWidget(down)
+        header = table.verticalHeader()
+        header.setSectionsMovable(True)
+        header.setToolTip("Drag a row number up or down to move that move.")
+        header.sectionMoved.connect(
+            lambda _logical, old, new, t=table:
+            self._learnset_header_dragged(t, old, new))
+
+    @staticmethod
+    def _learnset_row_values(table, row: int) -> list:
+        """What one learnset row holds, read exactly as the save reads it."""
+        out = []
+        for col in range(table.columnCount()):
+            w = table.cellWidget(row, col)
+            if isinstance(w, QSpinBox):
+                out.append(w.value())
+            elif isinstance(w, QComboBox):
+                out.append((w.currentData() or w.currentText() or "").strip())
+            else:
+                out.append(None)
+        return out
+
+    def _learnset_put_row_values(self, table, row: int, values: list) -> None:
+        for col, val in enumerate(values):
+            w = table.cellWidget(row, col)
+            if isinstance(w, QSpinBox) and val is not None:
+                w.setRange(w.minimum(), max(w.maximum(), int(val)))
+                w.setValue(int(val))
+            elif isinstance(w, QComboBox) and val is not None:
+                # The same chooser the load uses, so a constant this project
+                # does not define is carried along, never turned into another
+                # move.
+                self._select_learnset_move(w, val)
+
+    def _learnset_move_row(self, table, src: int, dst: int) -> bool:
+        """Move row *src* to position *dst*; the rows between shift by one."""
+        n = table.rowCount()
+        if not (0 <= src < n and 0 <= dst < n) or src == dst:
+            return False
+        rows = [self._learnset_row_values(table, r) for r in range(n)]
+        rows.insert(dst, rows.pop(src))
+        for r in range(min(src, dst), max(src, dst) + 1):
+            self._learnset_put_row_values(table, r, rows[r])
+        self.setWindowModified(True)
+        return True
+
+    def _learnset_step_row(self, table, delta: int) -> None:
+        """Move Up / Move Down: the chosen row by one place."""
+        if table is None:
+            return
+        had_selection = bool(table.selectedIndexes())
+        row = self._focused_row(table)
+        if row < 0 or not self._learnset_move_row(table, row, row + delta):
+            return
+        dst = row + delta
+        if had_selection:
+            table.selectRow(dst)
+        else:
+            w = table.cellWidget(dst, 1)     # the move dropdown
+            if w is not None:
+                w.setFocus()
+        table.scrollTo(table.model().index(dst, 0))
+
+    def _learnset_header_dragged(self, table, old: int, new: int) -> None:
+        """A row number was dragged from *old* to *new* (visual places).
+
+        The header's own move is put back first, so the rows the save reads
+        stay in screen order, then the row's contents move instead.
+        """
+        header = table.verticalHeader()
+        with QSignalBlocker(header):
+            header.moveSection(new, old)
+        if self._learnset_move_row(table, old, new):
+            table.selectRow(new)
 
     def _learnset_set_cell_widget(self, table, row: int, col: int, widget) -> None:
         """setCellWidget wrapper — sets _table_row property for focus-based removal."""
@@ -12340,6 +12728,7 @@ QTabBar::tab:hover:!selected {
         self._select_learnset_move(combo, "MOVE_NONE")
         combo.currentTextChanged.connect(lambda *_: self.setWindowModified(True))
         self._learnset_set_cell_widget(table, row, 1, combo)
+        self._attach_move_labels(table, combo)
         self._guard_wheel(spin, combo)
         table.scrollToBottom()
         self.setWindowModified(True)
@@ -12389,6 +12778,7 @@ QTabBar::tab:hover:!selected {
         self._select_learnset_move(combo, "MOVE_NONE")
         combo.currentTextChanged.connect(lambda *_: self.setWindowModified(True))
         self._learnset_set_cell_widget(table, row, 0, combo)
+        self._attach_move_labels(table, combo)
         self._guard_wheel(combo)
         table.scrollToBottom()
         self.setWindowModified(True)
@@ -13058,6 +13448,7 @@ QTabBar::tab:hover:!selected {
                     self._note_unresolved_move(species, unresolved)
                 combo.currentTextChanged.connect(lambda *_: self.setWindowModified(True))
                 self._learnset_set_cell_widget(table, row, 1, combo)
+                self._attach_move_labels(table, combo)
                 self._guard_wheel(spin, combo)
         table.resizeColumnToContents(0)
 
@@ -13083,6 +13474,7 @@ QTabBar::tab:hover:!selected {
                 move_item.setData(Qt.ItemDataRole.UserRole, move_const)
                 move_item.setFlags(move_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 tm_table.setItem(row, 2, move_item)
+        self._refresh_move_notes(tm_table)
         tm_table.resizeColumnToContents(0)
         tm_table.resizeColumnToContents(1)
         # Re-apply any active search filter to the freshly rebuilt rows.
@@ -13107,6 +13499,7 @@ QTabBar::tab:hover:!selected {
                 name_item.setData(Qt.ItemDataRole.UserRole, move_const)
                 name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 tutor_table.setItem(row, 1, name_item)
+        self._refresh_move_notes(tutor_table)
         tutor_table.resizeColumnToContents(0)
         # Re-apply any active search filter to the freshly rebuilt rows.
         self._tutor_apply_filter()
@@ -13132,6 +13525,7 @@ QTabBar::tab:hover:!selected {
                     self._note_unresolved_move(species, unresolved)
                 combo.currentTextChanged.connect(lambda *_: self.setWindowModified(True))
                 self._learnset_set_cell_widget(egg_table, row, 0, combo)
+                self._attach_move_labels(egg_table, combo)
                 self._guard_wheel(combo)
 
         # What the four tabs show right now, read the way the save reads
@@ -13225,9 +13619,13 @@ QTabBar::tab:hover:!selected {
         def _m(e):
             return str(e.get("method") or "").upper()
 
-        def _canon_tab(lst):
-            return sorted((_m(e), str(e.get("move", "")), str(e.get("value", "")))
-                          for e in lst)
+        def _canon_tab(lst, tab=None):
+            rows = [(_m(e), str(e.get("move", "")), str(e.get("value", "")))
+                    for e in lst]
+            # Level-up moves sharing a level are taught in list order, so
+            # moving one (Move Up / Move Down) is an edit. Both sides come
+            # from the tab in level order, so viewing still compares equal.
+            return rows if tab == "LEVEL" else sorted(rows)
 
         read = self._read_learnset_tabs()
         snap = getattr(self, "_learnset_snapshot", None)
@@ -13236,7 +13634,8 @@ QTabBar::tab:hover:!selected {
         moves: list = []
         for tab, methods in self._LEARNSET_TAB_METHODS.items():
             stored_tab = [e for e in current if _m(e) in methods]
-            if shown is not None and _canon_tab(shown.get(tab, [])) == _canon_tab(read[tab]):
+            if shown is not None and (_canon_tab(shown.get(tab, []), tab)
+                                      == _canon_tab(read[tab], tab)):
                 # Tab not edited: keep the stored entries exactly.
                 moves.extend(stored_tab)
                 continue
@@ -13278,7 +13677,13 @@ QTabBar::tab:hover:!selected {
                  str(e.get("value", "")))
                 for e in (lst or []) if isinstance(e, dict)
             )
-        if _canon_moves(current) != _canon_moves(moves):
+        def _level_order(lst):
+            # The order the game sees: level order, ties kept as listed.
+            rows = [(str(e.get("move", "")), str(e.get("value", "")))
+                    for e in (lst or []) if isinstance(e, dict) and _m(e) == "LEVEL"]
+            return sorted(rows, key=lambda r: int(r[1]) if r[1].lstrip("-").isdigit() else 0)
+        if (_canon_moves(current) != _canon_moves(moves)
+                or _level_order(current) != _level_order(moves)):
             try:
                 self.source_data.set_species_moves(species, moves)
             except Exception:
@@ -13324,18 +13729,39 @@ QTabBar::tab:hover:!selected {
             except Exception:
                 pass
 
+    @staticmethod
+    def _app_settings():
+        from PyQt6.QtCore import QSettings
+        from app_info import get_settings_path
+        return QSettings(get_settings_path(), QSettings.Format.IniFormat)
+
+    def _on_species_picked(self) -> None:
+        """Play the cry of a species the user picked in the list. The app
+        also selects rows itself (loading, renaming); those stay silent."""
+        tree = self.ui.tree_pokemon
+        if (self._cry_on_select.isChecked() and tree.hasFocus()
+                and len(tree.selectedItems()) == 1):
+            self._cry_select_timer.start()
+        else:
+            self._cry_select_timer.stop()
+
+    def _play_cry_of_current_species(self) -> bool:
+        """False when the species shown has no cry file to play."""
+        species = getattr(self, "previous_selected_species", None)
+        if not species:
+            return True
+        from ui.audio_player import get_audio_player
+        player = get_audio_player()
+        root = (self.project_info or {}).get("dir")
+        if root:
+            player.set_project_root(root)
+        return player.play_cry(species)
+
     def _on_play_current_cry(self) -> None:
         """Play the cry for the species currently shown in the Pokemon tab."""
         species = getattr(self, "previous_selected_species", None)
-        if not species:
-            return
         try:
-            from ui.audio_player import get_audio_player
-            player = get_audio_player()
-            root = (self.project_info or {}).get("dir")
-            if root:
-                player.set_project_root(root)
-            if not player.play_cry(species):
+            if not self._play_cry_of_current_species():
                 QMessageBox.information(
                     self, "Play Cry",
                     f"No cry sample found for {species}.\n"
@@ -13882,18 +14308,10 @@ QTabBar::tab:hover:!selected {
             dlg.set_old_constant(old_const)
             staged = self._staged_rename_for(dlg, "trainer", old_const)
             dlg.set_display_name(old_display)
-            def _preview_trainer_panel():
-                _, new_const, _ = dlg.get_values()
-                if new_const and new_const != old_const:
-                    try:
-                        svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
-                        if svc:
-                            previews = svc.rename_trainer(old_const, new_const, preview=True)
-                            dlg.set_preview(previews or [])
-                    except Exception:
-                        pass
-            dlg.suffix_edit.textChanged.connect(_preview_trainer_panel)
-            result = dlg.exec()
+            result = dlg.exec_with_preview(
+                self.source_data.refactor_service,
+                lambda new, _name: self.source_data.refactor_service.rename_trainer(
+                    old_const, new, preview=True))
             if result == RenameDialog.CANCEL_STAGED:
                 self._cancel_staged_rename("trainer", old_const, staged)
                 return
@@ -13955,8 +14373,10 @@ QTabBar::tab:hover:!selected {
                 return
             self.setWindowModified(True)
             if const_changed:
-                # Script files that name this trainer
-                self.trainers_editor.show_script_warnings(old_const)
+                # Say what Save will update, scripts included
+                self.trainers_editor.show_rename_staged(
+                    old_const, new_const, previews,
+                    svc.rename_out_of_reach(old_const, previews))
                 # The list cannot show the new constant yet, so mark the row
                 # as carrying an unsaved change.
                 self.trainers_editor.mark_dirty(old_const)
@@ -14015,23 +14435,10 @@ QTabBar::tab:hover:!selected {
                 base = old_const[len("MOVE_"):] if old_const.startswith("MOVE_") else old_const
                 move_name = base.replace("_", " ")
             dlg.set_display_name(move_name)
-            # Live preview
-            def _preview():
-                _, new_const, display_name = dlg.get_values()
-                if new_const and new_const != old_const:
-                    try:
-                        svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
-                        if svc:
-                            previews = svc.rename_move(old_const, new_const, display_name=display_name or "", preview=True)
-                            dlg.set_preview(previews or [])
-                    except Exception:
-                        pass
-            dlg.suffix_edit.textChanged.connect(_preview)
-            try:
-                dlg.display_edit.textChanged.connect(_preview)
-            except Exception:
-                pass
-            result = dlg.exec()
+            result = dlg.exec_with_preview(
+                self.source_data.refactor_service,
+                lambda new, name: self.source_data.refactor_service.rename_move(
+                    old_const, new, display_name=name, preview=True))
             if result == RenameDialog.CANCEL_STAGED:
                 self._cancel_staged_rename("move", old_const, staged)
                 return
@@ -14151,35 +14558,10 @@ QTabBar::tab:hover:!selected {
             dlg.set_old_constant(old_const)
             staged = self._staged_rename_for(dlg, "item", old_const)
             dlg.set_display_name(old_display)
-            def _preview():
-                _, new_const, _ = dlg.get_values()
-                if new_const and new_const != old_const:
-                    try:
-                        svc = getattr(getattr(self, "source_data", None), "refactor_service", None)
-                        if svc:
-                            # `preview=` — NOT `preview_only=`. The wrong keyword
-                            # raised TypeError into the handler below, so the
-                            # preview pane was always empty. preview=True also
-                            # keeps this keystroke out of the pending queue.
-                            previews = svc.rename_item(
-                                old_const, new_const, display_name="",
-                                preview=True)
-                            dlg.set_preview(previews or [])
-                    except Exception as exc:
-                        # Visible, not discarded: show it where the preview
-                        # would have been, and log the traceback for the file
-                        # log. A dialog here would fire on every keystroke.
-                        import logging as _lg
-                        _lg.getLogger(__name__).exception(
-                            "item rename preview failed")
-                        try:
-                            dlg.set_preview([(
-                                "preview unavailable", 0,
-                                type(exc).__name__, str(exc))])
-                        except Exception:
-                            pass
-            dlg.suffix_edit.textChanged.connect(_preview)
-            result = dlg.exec()
+            result = dlg.exec_with_preview(
+                self.source_data.refactor_service,
+                lambda new, _name: self.source_data.refactor_service.rename_item(
+                    old_const, new, display_name="", preview=True))
             if result == RenameDialog.CANCEL_STAGED:
                 self._cancel_staged_rename("item", old_const, staged)
                 return
@@ -14397,6 +14779,7 @@ QTabBar::tab:hover:!selected {
         except Exception:
             logging.getLogger(__name__).exception(
                 "could not relabel %s in the species list", species)
+        self._relabel_evo_species()
         on_screen = (getattr(self, "previous_selected_species", None) == species
                      and not getattr(self, "previous_selected_form", None))
         if on_screen:
@@ -14691,13 +15074,17 @@ QTabBar::tab:hover:!selected {
             lst.scrollToBottom()
             _pump()
 
-        def _finish_ok() -> None:
+        def _finish(failed: bool = False) -> None:
             if _state["active_idx"] >= 0:
                 _mark_done(_state["active_idx"])
-            title_lbl.setText("Saved successfully")
-            title_lbl.setStyleSheet("font-size: 13px; font-weight: bold; color: #a6e3a1;")
-            done_item = QListWidgetItem("All changes written.")
-            done_item.setForeground(QColor("#a6e3a1"))
+            colour = "#f38ba8" if failed else "#a6e3a1"
+            title_lbl.setText("Some changes were NOT saved" if failed
+                              else "Saved successfully")
+            title_lbl.setStyleSheet(
+                f"font-size: 13px; font-weight: bold; color: {colour};")
+            done_item = QListWidgetItem("Finished, with problems." if failed
+                                        else "All changes written.")
+            done_item.setForeground(QColor(colour))
             lst.addItem(done_item)
             lst.scrollToBottom()
             _pump()
@@ -14708,7 +15095,7 @@ QTabBar::tab:hover:!selected {
 
         dlg.step     = _step
         dlg.log_line = _log_line
-        dlg.finish   = _finish_ok
+        dlg.finish   = _finish
         return dlg
 
     def _flush_items_for_save(self) -> bool:
@@ -14746,7 +15133,7 @@ QTabBar::tab:hover:!selected {
         except Exception as e:
             msg = f"item data could not be saved: {e}"
             self._item_save_errors.append(msg)
-            self.log_message(f"Error saving items: {e}")
+            self.logSignal.emit(f"Error saving items: {e}")
             import logging as _lg
             _lg.getLogger(__name__).exception("save_items_table failed")
 
@@ -14765,7 +15152,7 @@ QTabBar::tab:hover:!selected {
                    f"PorySuite fault, not something you did — your edits are "
                    f"still in the editor")
             self._item_save_errors.append(msg)
-            self.log_message(f"Error saving items: {msg}")
+            self.logSignal.emit(f"Error saving items: {msg}")
 
         # 2. icons — attempted regardless, and its RESULT is checked
         try:
@@ -14773,20 +15160,24 @@ QTabBar::tab:hover:!selected {
                 msg = ("item icons could not be written to "
                        "item_icon_table.h")
                 self._item_save_errors.append(msg)
-                self.log_message(f"Error saving item icons: {msg}")
+                self.logSignal.emit(f"Error saving item icons: {msg}")
         except Exception as e:
             msg = f"item icons could not be saved: {e}"
             self._item_save_errors.append(msg)
-            self.log_message(f"Error saving item icons: {e}")
+            self.logSignal.emit(f"Error saving item icons: {e}")
             import logging as _lg
             _lg.getLogger(__name__).exception("save_icon_changes failed")
 
         return not self._item_save_errors
 
-    def update_save(self):
+    def update_save(self, defer_renames: bool = False):
         """
         Updates the save data for the previously selected species, saves general data,
         parses data to C code, and removes "*" from the names of modified Pokémon.
+
+        With *defer_renames* the staged renames stay staged: the caller runs
+        ``apply_deferred_renames`` once every other editor has written its
+        files under the old names.
         """
         # Guard against re-entrant saves (e.g. from processEvents during the dialog)
         if getattr(self, "_save_in_progress", False):
@@ -15156,59 +15547,10 @@ QTabBar::tab:hover:!selected {
                     pass
 
                 # Apply any queued refactor/rename operations now that headers are up to date
-                dlg.step("Applying renames")
-                try:
-                    applied_ops = self.source_data.refactor_service.apply_pending(logger=self.log) or []
-                    for op in applied_ops:
-                        dlg.log_line(f"Renamed: {op.get('old')} -> {op.get('new')}")
-                except Exception:
-                    applied_ops = []
+                if not defer_renames:
+                    self._rename_and_reload(dlg)
 
-                # Only reload from disk when rename operations actually changed source files.
-                # Skipping this for a plain save avoids re-running all extractors unnecessarily.
-                if applied_ops:
-                    dlg.step("Reloading project")
-                    # The SAVE itself is already complete on disk at this point —
-                    # this reload is a best-effort refresh of the in-memory UI.
-                    # It MUST NOT be able to strand the modal progress dialog: if
-                    # any part of it throws, catch it, tell the user, and let
-                    # dlg.finish() close the dialog so the app never locks up on
-                    # "Reloading project…".
-                    try:
-                        self.load_data(self.project_info)
-                        self._restore_species_edits()
-                        try:
-                            self._load_trainers_editor()
-                        except Exception:
-                            pass
-                        try:
-                            self.load_moves_defs_table()
-                        except Exception:
-                            pass
-                        # Reselect renamed species if applicable
-                        try:
-                            for op in applied_ops:
-                                if op.get("op") == "rename_species":
-                                    new_const = op.get("new")
-                                    for i in range(self.ui.tree_pokemon.topLevelItemCount()):
-                                        item = self.ui.tree_pokemon.topLevelItem(i)
-                                        if item.text(1) == new_const:
-                                            self.ui.tree_pokemon.setCurrentItem(item)
-                                            break
-                                    break
-                        except Exception:
-                            pass
-                    except Exception:
-                        logging.exception("Post-rename project reload failed")
-                        try:
-                            dlg.log_line(
-                                "Reload after rename hit a problem — your changes "
-                                "were saved to disk. Close and reopen the project "
-                                "to refresh the editor.")
-                        except Exception:
-                            pass
-
-            dlg.finish()
+            dlg.finish(failed=bool(self._save_failures()))
 
         except Exception as _exc:
             # Re-enable updates even if something went wrong
@@ -15252,6 +15594,117 @@ QTabBar::tab:hover:!selected {
         # which is a no-op when the file already matches.
         self._finish_save_bookkeeping()
 
+    def _rename_and_reload(self, dlg) -> list:
+        """Write the staged renames, then reload the project if any were
+        applied. Returns those."""
+        dlg.step("Applying renames")
+        _rename_svc = self.source_data.refactor_service
+        applied_ops = self._apply_staged_renames(dlg)
+
+        # Only reload from disk when rename operations actually changed source files.
+        # Skipping this for a plain save avoids re-running all extractors unnecessarily.
+        if applied_ops:
+            dlg.step("Reloading project")
+            # The SAVE itself is already complete on disk at this point —
+            # this reload is a best-effort refresh of the in-memory UI.
+            # It MUST NOT be able to strand the modal progress dialog: if
+            # any part of it throws, catch it, tell the user, and let
+            # dlg.finish() close the dialog so the app never locks up on
+            # "Reloading project…".
+            try:
+                self.load_data(self.project_info)
+                # The reload made a new rename service. A rename that
+                # could not be applied is still waiting for Save.
+                if _rename_svc.pending:
+                    self.source_data.refactor_service.pending = list(
+                        _rename_svc.pending)
+                self._restore_species_edits()
+                try:
+                    self._load_trainers_editor()
+                except Exception:
+                    pass
+                try:
+                    self.load_moves_defs_table()
+                except Exception:
+                    pass
+                # Reselect renamed species if applicable
+                try:
+                    for op in applied_ops:
+                        if op.get("op") == "rename_species":
+                            new_const = op.get("new")
+                            for i in range(self.ui.tree_pokemon.topLevelItemCount()):
+                                item = self.ui.tree_pokemon.topLevelItem(i)
+                                if item.text(1) == new_const:
+                                    self.ui.tree_pokemon.setCurrentItem(item)
+                                    break
+                            break
+                except Exception:
+                    pass
+            except Exception:
+                logging.exception("Post-rename project reload failed")
+                try:
+                    dlg.log_line(
+                        "Reload after rename hit a problem — your changes "
+                        "were saved to disk. Close and reopen the project "
+                        "to refresh the editor.")
+                except Exception:
+                    pass
+        return applied_ops
+
+    def apply_deferred_renames(self) -> list:
+        """The rename step of a save that ran with ``defer_renames``.
+
+        Returns the renames that were applied. Any that were not are on
+        ``_write_failures`` and stay staged.
+        """
+        self._write_failures = []
+        dlg = self._make_save_dialog()
+        dlg.show()
+        dlg.raise_()
+        central = self.centralWidget()
+        if central:
+            central.setUpdatesEnabled(False)
+        self._save_in_progress = True
+        try:
+            applied = self._rename_and_reload(dlg)
+            dlg.finish(failed=bool(self._save_failures()))
+        except Exception:
+            # An open progress window would lock the whole app.
+            dlg.close()
+            raise
+        finally:
+            if central:
+                central.setUpdatesEnabled(True)
+            self.update()
+            self._save_in_progress = False
+        # Save All reports the failures; a clean run closes the save out.
+        if not self._write_failures:
+            self._finish_save_bookkeeping()
+        return applied
+
+    def _apply_staged_renames(self, dlg) -> list:
+        """Save's rename step. Returns the renames that were applied; every
+        one that was not goes on ``_write_failures``, so Save reports it."""
+        svc = self.source_data.refactor_service
+        try:
+            applied = svc.apply_pending(logger=self.log) or []
+            for op in applied:
+                dlg.log_line(f"Renamed: {op.get('old')} -> {op.get('new')}")
+        except Exception as exc:
+            logging.exception("Applying the staged renames failed")
+            self._write_failures.append(
+                f"Renames: the rename step stopped with an error ({exc}).")
+            applied = []
+        self._write_failures.extend(getattr(svc, "rename_problems", []))
+        return applied
+
+    def _save_failures(self) -> list[str]:
+        """Everything this save could not write: the Items flush's
+        ``_item_save_errors`` plus the header writers' ``_write_failures``.
+        They stay two lists because Save All reads and joins both."""
+        return (list(getattr(self, "_item_save_errors", None) or [])
+                + list(getattr(self, "_write_failures", None) or []))
+
     def _finish_save_bookkeeping(self) -> bool:
         """Close out a save: either declare it clean, or report the failures.
 
@@ -15259,9 +15712,9 @@ QTabBar::tab:hover:!selected {
         rather than inferred from reading the source. Returns True when the
         save finished clean.
         """
-        write_failures = getattr(self, "_write_failures", None) or []
-        if write_failures:
-            self._report_write_failures(write_failures)
+        failures = self._save_failures()
+        if failures:
+            self._report_write_failures(failures)
             return False
         self._clear_all_dirty_markers()
         try:
@@ -16091,6 +16544,7 @@ QTabBar::tab:hover:!selected {
         """
         if not new_moves:
             return 0
+        from core.gba_quotes import game_quotes
         try:
             root = self.project_info.get("dir", "")
             path = os.path.join(root, "src", "move_descriptions.c")
@@ -16117,7 +16571,8 @@ QTabBar::tab:hover:!selected {
 
                 desc_text = descriptions.get(const, "")
                 # Convert real newlines to C \n escapes
-                c_desc = desc_text.replace("\n", "\\n") if desc_text else ""
+                c_desc = (game_quotes(desc_text or "", path)
+                          .replace("\n", "\\n").replace('"', '\\"'))
                 desc_consts.append(f'const u8 {c_var}[] = _("{c_desc}");')
                 ptr_entries.append(f"    [{const} - 1] = {c_var},")
 
@@ -16258,10 +16713,16 @@ QTabBar::tab:hover:!selected {
             return str(entry.get("method") or "").upper()
 
         def _section(entries, methods):
-            return sorted(
-                (_method(e), str(e.get("move") or ""), str(e.get("value") or ""))
-                for e in (entries or [])
-                if isinstance(e, dict) and _method(e) in methods)
+            rows = [(_method(e), str(e.get("move") or ""), str(e.get("value") or ""))
+                    for e in (entries or [])
+                    if isinstance(e, dict) and _method(e) in methods]
+            if methods == {"LEVEL"}:
+                # Written in level order with ties kept as listed, and that
+                # tie order is the order the game teaches them in: a moved
+                # row is a change.
+                return sorted(rows, key=lambda r: int(r[2])
+                              if r[2].lstrip("-").isdigit() else 0)
+            return sorted(rows)
 
         def _changed_species(methods):
             """Species whose entries of these methods changed since the
@@ -16305,9 +16766,12 @@ QTabBar::tab:hover:!selected {
 
                 for sp in _changed_species({"LEVEL"}):
                     lvl_entries = [e for e in species_moves[sp] if _method(e) == "LEVEL"]
-                    if not lvl_entries:
-                        continue
+                    if not lvl_entries and not (base_sm and _section(
+                            base_sm.get(sp), {"LEVEL"})):
+                        continue        # never had any: nothing was cleared
                     sym = sp_to_sym.get(sp)
+                    if not lvl_entries and not sym:
+                        continue        # no list of its own in the file
                     if not sym:
                         base = _species_base(sp)
                         sym = f"s{_camel(base)}LevelUpLearnset"
@@ -16323,6 +16787,11 @@ QTabBar::tab:hover:!selected {
                         mv = ent.get("move") or "MOVE_NONE"
                         body_lines.append(f"    LEVEL_UP_MOVE({lv}, {mv}),")
                     body_lines.append("    LEVEL_UP_END")
+                    if not lvl_entries:
+                        # The engine's level-up check steps past the first
+                        # entry before it looks for the end, so a lone end
+                        # marker would send it into the next species' moves.
+                        body_lines.insert(0, "    LEVEL_UP_END,")
                     new_block = (
                         f"static const u16 {sym}[] = {{{eol}"
                         + eol.join(body_lines) + f"{eol}}};"
@@ -16995,15 +17464,15 @@ QTabBar::tab:hover:!selected {
                 ):
                     # Find closest match to the text in the combo box
                     text = watched.currentText()
+                    if watched == self.ui.evo_species and (
+                            not text.strip() or self._selected_evo_target()):
+                        return True     # blank, or already an exact name
                     for i in range(watched.count()):
                         if text.lower() in watched.itemText(i).strip().lower():
                             watched.setCurrentIndex(i)
                             watched.setEditText(watched.itemText(i))
                             break
                     return True
-            elif event.type() == QEvent.Type.FocusIn:
-                if watched == self.ui.evo_species and watched.currentIndex() == 0:
-                    self.ui.evo_species.clearEditText()
         return super().eventFilter(watched, event)
 
     def log(self, message):
@@ -17045,20 +17514,19 @@ QTabBar::tab:hover:!selected {
             import logging
             logging.getLogger(__name__).exception(
                 "save failed, so PorySuite did not %s", what)
-            self.log_message(f"Save failed, so PorySuite did not {what}: {e}")
+            self.logSignal.emit(f"Save failed, so PorySuite did not {what}: {e}")
             QMessageBox.warning(
                 self, "Your changes were NOT saved",
                 f"PorySuite could not save your changes, so it did not "
                 f"{what}.\n\n{e}\n\nYour unsaved work is still here — fix "
                 f"the problem and try again.")
             return False
-        errs = list(getattr(self, "_item_save_errors", []) or [])
-        # A header write that failed or was refused is recorded here by
+        # A header write that failed or was refused is recorded by
         # `_note_write` and the writers; the save is not complete either.
-        errs += list(getattr(self, "_write_failures", []) or [])
+        errs = self._save_failures()
         if errs:
             detail = "; ".join(errs)
-            self.log_message(
+            self.logSignal.emit(
                 f"Save incomplete, so PorySuite did not {what}: {detail}")
             QMessageBox.warning(
                 self, "Some changes were NOT saved",

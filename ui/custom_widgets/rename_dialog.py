@@ -47,6 +47,7 @@ Derivation rules
 Constants have no practical length limit in GCC/C99 (63+ chars guaranteed).
 Display names are capped at POKEMON_NAME_LENGTH = 10.
 """
+import logging
 import re
 
 from PyQt6.QtWidgets import (
@@ -477,6 +478,53 @@ class RenameDialog(QDialog):
             self.preview.setPlainText("(No references found in source files yet)")
         else:
             self.preview.setPlainText("\n".join(lines))
+
+    def exec_with_preview(self, service, preview_for) -> int:
+        """Run the dialog, keeping the preview in step with what is typed.
+
+        ``preview_for(new_constant, display_name)`` returns the entries.
+        *service* is the rename service: it reads the project once for the
+        whole dialog instead of once per letter (``preview_session``).
+
+        The scan lets Qt handle events, so a letter can arrive while one is
+        running. It is not answered from inside that scan (the older, slower
+        answer would then be shown last); the preview is made again after it,
+        from what the boxes hold by then.
+        """
+        busy = again = False
+
+        def _refresh(*_):
+            nonlocal busy, again
+            again = True
+            if busy:
+                return
+            busy = True
+            try:
+                while again:
+                    again = False
+                    old, new, name = self.get_values()
+                    if new == old:
+                        self.preview.clear()
+                        continue
+                    try:
+                        entries = preview_for(new, name) or []
+                    except Exception as exc:
+                        # Shown where the preview would be: a message box
+                        # would come up on every letter.
+                        logging.getLogger(__name__).exception(
+                            "rename preview failed")
+                        entries = [("preview unavailable", 0,
+                                    type(exc).__name__, str(exc))]
+                    if not again:
+                        self.set_preview(entries)
+            finally:
+                busy = False
+
+        self.suffix_edit.textChanged.connect(_refresh)
+        if self.display_edit is not None:
+            self.display_edit.textChanged.connect(_refresh)
+        with service.preview_session():
+            return self.exec()
 
     def get_values(self):
         """

@@ -7,7 +7,8 @@ back as ``\\\\p`` (a literal backslash and a ``p`` in game), and a block
 containing ``\\"`` never compared equal to the editor's text, so it was rewritten
 (and corrupted) on every save, edited or not.
 
-Pure text: no files are read or written.
+Also: a typed straight quote is saved as the curly quote the game has, because
+the stock game has no straight one and refuses to build with it.
 """
 import os
 import sys
@@ -51,3 +52,40 @@ def test_edit_keeps_control_codes_single_escaped():
     assert '"sleeps.\\pNext page.\\lMore."' in out
     assert '"Says \\"CUSTOM\\" when it\\n"' in out
     assert "\\\\" not in out
+
+
+STOCK_CHARMAP = "'A' = BB\n'\u201c' = B1\n'\u201d' = B2\n'\\'' = B4\n"
+
+
+def _save(tmp_path, text, fr, charmap=STOCK_CHARMAP):
+    files = {"entries.h": ENTRIES, "fr.h": fr, "charmap.txt": charmap}
+    for name, body in files.items():
+        (tmp_path / name).write_bytes(body.encode("utf-8"))
+    result = D.write_descriptions(
+        _row(text), str(tmp_path / "entries.h"), str(tmp_path / "fr.h"))
+    assert result.failure is None and not result.conflicts
+    return result, (tmp_path / "fr.h").read_bytes().decode("utf-8")
+
+
+def test_typed_straight_quotes_are_saved_as_the_games_curly_ones(tmp_path):
+    typed = '"Hello there!" it says,\n"again" ("and again").'
+    result, out = _save(tmp_path, typed, FR)
+    assert result.touched == 1
+    assert D.parse_blocks(out)["gBulbasaurPokedexText"] == (
+        "\u201cHello there!\u201d it says,\n"
+        "\u201cagain\u201d (\u201cand again\u201d).")
+    # The editor still holds the straight ones: saving again writes nothing.
+    again, same = _save(tmp_path, typed, out)
+    assert again.touched == 0 and same == out
+
+
+def test_a_description_already_saved_with_straight_quotes_is_repaired(tmp_path):
+    _, out = _save(tmp_path, AS_EXTRACTED, FR)
+    assert '"Says \u201cCUSTOM\u201d when it\\n"' in out
+    assert "sleeps.\\pNext page." in out
+
+
+def test_a_game_with_its_own_straight_quote_keeps_it(tmp_path):
+    for own in ("'\"' = B7\n", "'\\\"' = B7\n"):
+        result, out = _save(tmp_path, AS_EXTRACTED, FR, STOCK_CHARMAP + own)
+        assert result.touched == 0 and out == FR

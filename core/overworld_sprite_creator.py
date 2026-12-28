@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
 from core import overworld_subsprite_gen as subsprite_gen
+from core.overworld_palette_fork import next_palette_tag_value
 from core.overworld_sprite_geometry import decompose, validate
 
 Color = Tuple[int, int, int]
@@ -227,17 +228,6 @@ def get_next_gfx_id(root: str) -> Tuple[int, str]:
     return int(m.group(1)), path
 
 
-def get_next_palette_tag(root: str) -> int:
-    """Find the highest OBJ_EVENT_PAL_TAG value and return next available."""
-    path = os.path.join(root, "src", "event_object_movement.c")
-    text = _read_file(path)
-    tags = re.findall(r"#define\s+OBJ_EVENT_PAL_TAG_\w+\s+(0x[0-9a-fA-F]+|\d+)", text)
-    if not tags:
-        return 0x1120  # Safe default above standard tags
-    max_val = max(int(t, 0) for t in tags)
-    return max_val + 1
-
-
 def create_overworld_sprite(
     root: str,
     png_source: str,
@@ -345,7 +335,7 @@ def create_overworld_sprite(
 
     if create_new_palette and palette_colors:
         # Create new palette tag and .gbapal file
-        next_tag_val = get_next_palette_tag(root)
+        next_tag_val = next_palette_tag_value(root)
         new_pal_tag = f"OBJ_EVENT_PAL_TAG_{upper}"
         new_pal_slot = "PALSLOT_NPC_1"  # DOWP ignores slot at runtime
 

@@ -32,7 +32,7 @@ from PyQt6.QtGui import QIcon, QPixmap, QColor, QKeySequence, QAction
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QSplitter, QScrollArea,
     QTreeWidget, QTreeWidgetItem, QComboBox, QPushButton,
-    QGroupBox, QLabel, QLineEdit, QSpinBox, QTabWidget,
+    QGroupBox, QLabel, QLineEdit, QSpinBox, QTabBar, QTabWidget,
     QCheckBox, QPlainTextEdit, QSlider, QCompleter,
     QDialog, QDialogButtonBox, QFormLayout, QFrame,
     QMessageBox, QInputDialog,
@@ -92,6 +92,132 @@ def _log_selection(tab, idx) -> None:
         _log.debug('EVENT SELECTED on %s: #%s %s — %s', mapname, idx, name, where)
     except Exception:
         pass
+# ── TEMP-DIAG (2026-12-21): copy / paste / delete trace ──────────────────────
+# Temporary. Writes to eventide.log every Ctrl+C / Ctrl+X / Ctrl+V / Delete /
+# Backspace key press, where the keyboard focus was, whether PorySuite was the
+# active app, and what the editor's copy / cut / paste / delete did. Remove
+# every TEMP-DIAG block once the "Delete reached Porymap" report is solved.
+_DIAG_FILTER = None
+_DIAG_TAB = None
+
+
+def _diag_alive(obj) -> bool:
+    try:
+        from PyQt6 import sip
+        return obj is not None and not sip.isdeleted(obj)
+    except Exception:
+        return False
+
+
+def _diag_tab_state(tab) -> str:
+    if not _diag_alive(tab):
+        return '(editor closed)'
+    try:
+        ev = tab.obj_combo.currentText()
+        rows = tab._selected_cmd_rows()
+        cur = tab._cmd_list.currentRow()
+        kinds = [tab._cmd_tuples[r][0] for r in rows
+                 if 0 <= r < len(tab._cmd_tuples)]
+        mapname = tab._map_dir.name if tab._map_dir else 'no map'
+        return (f'map={mapname} event={ev!r} current_row={cur} '
+                f'selected={rows} kinds={kinds} n_cmds={len(tab._cmd_tuples)}')
+    except Exception as e:
+        return f'(state unavailable: {e})'
+
+
+def _diag_install(tab) -> None:
+    global _DIAG_FILTER, _DIAG_TAB
+    _DIAG_TAB = tab
+    try:
+        from PyQt6.QtCore import QObject, QEvent
+        from PyQt6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is None:
+            return
+
+        def _w(w):
+            if not _diag_alive(w):
+                return 'None'
+            return f'{type(w).__name__}({w.objectName() or "-"})'
+
+        class _KeyDiag(QObject):
+            def eventFilter(self, obj, ev):
+                try:
+                    if ev.type() == QEvent.Type.KeyPress:
+                        k = ev.key()
+                        mods = ev.modifiers()
+                        ctrl = bool(mods & Qt.KeyboardModifier.ControlModifier)
+                        shift = bool(mods & Qt.KeyboardModifier.ShiftModifier)
+                        if k in (Qt.Key.Key_Delete, Qt.Key.Key_Backspace) or (
+                                ctrl and k in (Qt.Key.Key_C, Qt.Key.Key_V,
+                                               Qt.Key.Key_X)):
+                            if obj is QApplication.focusWidget():
+                                name = {Qt.Key.Key_Delete: 'Delete',
+                                        Qt.Key.Key_Backspace: 'Backspace',
+                                        Qt.Key.Key_C: 'C', Qt.Key.Key_V: 'V',
+                                        Qt.Key.Key_X: 'X'}.get(k, str(k))
+                                _log.debug(
+                                    'DIAG KEY %s%s%s  focus=%s  active_window=%s'
+                                    '  app_state=%s  %s',
+                                    'Ctrl+' if ctrl else '',
+                                    'Shift+' if shift else '', name,
+                                    _w(QApplication.focusWidget()),
+                                    _w(QApplication.activeWindow()),
+                                    QApplication.applicationState().name,
+                                    _diag_tab_state(_DIAG_TAB))
+                except Exception:
+                    pass
+                return False
+
+        # Only the command list is watched: an app-wide filter is called for
+        # objects that are half destroyed and crashed the test run.
+        flt = _KeyDiag(tab)
+
+        def _watch_list():
+            lst = getattr(tab, '_cmd_list', None)
+            if _diag_alive(lst):
+                lst.installEventFilter(flt)
+        from PyQt6.QtCore import QTimer
+        QTimer.singleShot(0, _watch_list)
+        if _DIAG_FILTER is None:
+            _DIAG_FILTER = True
+            app.applicationStateChanged.connect(
+                lambda st: _log.debug('DIAG APP STATE -> %s  (Active = PorySuite '
+                                      'has the keyboard; Inactive = another '
+                                      'program does)', st.name))
+            app.focusChanged.connect(
+                lambda old, new: _log.debug('DIAG FOCUS %s -> %s',
+                                            _w(old), _w(new)))
+            _log.debug('DIAG logging switched on')
+
+        def _wrap(name):
+            orig = getattr(tab, name)
+
+            def run(*a, **k):
+                _log.debug('DIAG %s START  %s', name, _diag_tab_state(tab))
+                if name == '_on_paste':
+                    try:
+                        _log.debug('DIAG   clipboard text=%r  editor clipboard=%r',
+                                   QApplication.clipboard().text()[:300],
+                                   EventEditorTab._clipboard)
+                    except Exception:
+                        pass
+                try:
+                    return orig(*a, **k)
+                finally:
+                    _log.debug('DIAG %s END    %s', name, _diag_tab_state(tab))
+                    if name in ('_on_copy', '_on_cut'):
+                        _log.debug('DIAG   editor clipboard now=%r',
+                                   EventEditorTab._clipboard)
+            setattr(tab, name, run)
+
+        for n in ('_on_copy', '_on_cut', '_on_paste', '_on_del_command',
+                  '_on_delete_event'):
+            _wrap(n)
+    except Exception as e:
+        _log.debug('DIAG install failed: %s', e)
+# ── end TEMP-DIAG ────────────────────────────────────────────────────────────
+
 from eventide.ui.widgets import (ConstantPicker, MapPicker, SpritePreview,
                                  ValuePicker)
 from ui.custom_widgets.scroll_guard import install_scroll_guard_recursive
@@ -763,6 +889,8 @@ def _primary_const_in_cmd(cmd_tuple: tuple) -> str:
     # Conditionals — flag or var in arg1
     if cmd in ('goto_if_set', 'goto_if_unset', 'call_if_set', 'call_if_unset'):
         return str(arg1)
+    if cmd in _TRAINER_CHECKS:
+        return str(arg1).split(',')[0].strip()
     if cmd in ('goto_if_eq', 'goto_if_ne', 'goto_if_lt', 'goto_if_ge',
                'goto_if_le', 'goto_if_gt', 'call_if_eq', 'call_if_ne',
                'call_if_lt', 'call_if_ge'):
@@ -912,7 +1040,7 @@ def _category_for_cmd(cmd: str) -> str:
                'goto_if_eq', 'goto_if_ne', 'goto_if_lt', 'goto_if_ge',
                'goto_if_le', 'goto_if_gt', 'goto_if_set', 'goto_if_unset',
                'call_if_eq', 'call_if_ne', 'call_if_lt', 'call_if_ge',
-               'call_if_set', 'call_if_unset'):
+               'call_if_set', 'call_if_unset') or cmd in _TRAINER_CHECKS:
         return 'flow'
     if cmd in ('warp', 'warpsilent', 'warpdoor', 'warphole', 'warpteleport',
                'warpflymap', 'setdivewarp', 'setholewarp',
@@ -1035,6 +1163,10 @@ _FRIENDLY_NAMES: dict[str, str] = {
     'switch': 'Switch', 'case': 'Case',
     'incrementgamestat': 'Increment Game Stat',
     'dotrainerbattle': 'Do Trainer Battle',
+    'goto_if_defeated': 'If Trainer Beaten → Goto',
+    'goto_if_not_defeated': 'If Trainer Not Beaten → Goto',
+    'call_if_defeated': 'If Trainer Beaten → Call',
+    'call_if_not_defeated': 'If Trainer Not Beaten → Call',
 }
 
 # ── What each command does, in plain English ────────────────────────
@@ -1118,6 +1250,10 @@ _COMMAND_HELP: dict[str, str] = {
     'goto_if_unset': 'Jumps somewhere else only when a flag is off.',
     'call_if_set': 'Runs another script only when a flag is on, then carries on.',
     'call_if_unset': 'Runs another script only when a flag is off, then carries on.',
+    'goto_if_defeated': 'Jumps somewhere else only when a trainer has been beaten.',
+    'goto_if_not_defeated': 'Jumps somewhere else only when a trainer has not been beaten yet.',
+    'call_if_defeated': 'Runs another script only when a trainer has been beaten, then carries on.',
+    'call_if_not_defeated': 'Runs another script only when a trainer has not been beaten yet, then carries on.',
 
     # Movement and warps
     'warp': 'Sends the player to another map, with the usual screen fade.',
@@ -1301,6 +1437,12 @@ _WEATHER_NAMES = {
 }
 
 
+# "Has this trainer been beaten?" — in the four forms the game has.
+_TRAINER_CHECKS = frozenset({
+    'goto_if_defeated', 'goto_if_not_defeated',
+    'call_if_defeated', 'call_if_not_defeated'})
+
+
 def _pg_cond_tuples(pg: dict) -> list:
     """A page's condition checks as target-less tuples, tolerant of both the
     new `_conditions` list and the legacy single `_condition_cmd`."""
@@ -1467,6 +1609,13 @@ def _stringize(cmd_tuple: tuple) -> str:
         label = cmd_tuple[2] if len(cmd_tuple) > 2 else ''
         state = 'SET' if cmd.endswith('_set') else 'NOT SET'
         return f'@>Conditional {action}: If {_resolve_name(flag)} is {state} → {label}'
+
+    # ── Trainer checks ──────────────────────────────────────────────────
+    if cmd in _TRAINER_CHECKS and len(cmd_tuple) > 2:
+        action = 'Call' if cmd.startswith('call_if') else 'Goto'
+        state = 'is NOT beaten' if '_not_' in cmd else 'is beaten'
+        return (f'@>Conditional {action}: If trainer '
+                f'{_resolve_name(str(cmd_tuple[1]))} {state} → {cmd_tuple[2]}')
 
     # ── Goto / Call ─────────────────────────────────────────────────────
     if cmd == 'goto':
@@ -3142,6 +3291,53 @@ class _GotoIfFlagWidget(_CommandWidget):
         return f'If Flag {state} → Goto'
 
 
+class _IfTrainerWidget(_CommandWidget):
+    """Conditional Goto/Call on whether a trainer has been beaten —
+    goto_if_defeated / goto_if_not_defeated / call_if_* TRAINER, LABEL."""
+
+    def __init__(self, cmd='goto_if_defeated', trainer='', label='',
+                 parent=None):
+        super().__init__(parent)
+        kind = 'call' if cmd.startswith('call_if') else 'goto'
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(4, 2, 4, 2)
+        outer.setSpacing(2)
+        row1 = QHBoxLayout()
+        row1.addWidget(QLabel('Trainer:'))
+        self.trainer_picker = ConstantPicker(
+            ConstantsManager.TRAINERS, prefix='TRAINER_')
+        self.trainer_picker.setToolTip(_tt('The trainer to check'))
+        if trainer:
+            self.trainer_picker.set_constant(trainer)
+        row1.addWidget(self.trainer_picker, 1)
+        self.state_combo = QComboBox()
+        self.state_combo.wheelEvent = lambda e: e.ignore()
+        self.state_combo.setToolTip(_tt(
+            'Whether the trainer must already be beaten, or not yet'))
+        self.state_combo.addItem('is beaten', f'{kind}_if_defeated')
+        self.state_combo.addItem('is NOT beaten', f'{kind}_if_not_defeated')
+        self.state_combo.setCurrentIndex(1 if '_not_' in cmd else 0)
+        row1.addWidget(self.state_combo)
+        outer.addLayout(row1)
+        row2 = QHBoxLayout()
+        row2.addWidget(QLabel(f'→ {kind.title()}:'))
+        self.label_combo = _make_label_combo(label)
+        self.label_combo.setToolTip(_tt(
+            'The script to run when the check matches\n'
+            + ('It comes back here afterwards' if kind == 'call'
+               else 'It does not come back here')))
+        row2.addWidget(self.label_combo, 1)
+        outer.addLayout(row2)
+
+    def to_tuple(self):
+        return (self.state_combo.currentData(),
+                self.trainer_picker.selected_constant(),
+                self.label_combo.currentText().strip())
+
+    def friendly_name(self):
+        return _CMD_FRIENDLY_NAMES[self.state_combo.currentData()]
+
+
 class _CallIfCompareWidget(_CommandWidget):
     """Conditional Call (compare) — call_if_eq/ne/lt/ge VAR, VALUE, LABEL.
 
@@ -4737,7 +4933,8 @@ def release_all_leaves_npc_frozen(commands) -> bool:
     return 'faceplayer' in heads and 'releaseall' in heads
 
 
-def trigger_condition_problem(var: str, value: str, commands):
+def trigger_condition_problem(var: str, value: str, commands,
+                              gated: bool = False):
     """What is wrong with a trigger's firing condition, as (severity, text).
 
     Returns None when it is arranged correctly. The ONE place this is decided,
@@ -4746,12 +4943,20 @@ def trigger_condition_problem(var: str, value: str, commands):
 
     Severity is 'error' when the trigger cannot fire at all, and 'warning'
     when it fires but never stops.
+
+    *gated*: the page carries its own Flag / Variable / Trainer condition.
+    A trigger that nothing switches off then runs every time only UNTIL that
+    condition stops matching — a guard that blocks the way until a trainer
+    is beaten. That is deliberate, so it is not reported as replaying, and a
+    temp counter is fine for it (nothing needs to remember progress).
     """
     var = (var or '').strip()
     value = str(value or '').strip()
     if not var:
         return None
     sets_to = _setvar_value_in(commands, var)
+    if gated and sets_to is None and value in ('0', ''):
+        return None
 
     if var.upper().startswith('VAR_TEMP'):
         return ('warning',
@@ -5586,7 +5791,7 @@ class _PlayMonCryWidget(_CommandWidget):
             self.picker.set_constant(species)
         layout.addWidget(self.picker, 1)
         self.preview_btn = QPushButton('\u25B6 Preview')
-        self.preview_btn.setToolTip(_tt('Play this cry from the project .wav sample'))
+        self.preview_btn.setToolTip(_tt('Play this cry the way the game plays it'))
         self.preview_btn.setMaximumWidth(90)
         self.preview_btn.clicked.connect(self._on_preview)
         layout.addWidget(self.preview_btn)
@@ -5677,6 +5882,13 @@ def _make_text_field(label_combo, texts: dict, label_text: str = 'Text:'):
     vbox.addWidget(text_edit)
 
     return group, label_combo, text_edit
+
+
+#: Stands in for the label of a new "Right after winning" part until the
+#: event editor makes one (_wire_won_part).
+NEW_WON_PART = '$NEW_WON_PART$'
+#: What a battle's "script to run after a win" slot holds when there is none.
+_NO_WON_SCRIPT = ('', 'FALSE', '0', 'NULL')
 
 
 class _TrainerBattleWidget(_CommandWidget):
@@ -5798,19 +6010,64 @@ class _TrainerBattleWidget(_CommandWidget):
                     combo_ne, self._texts, 'Not Enough Pokémon:')
                 layout.addWidget(grp_ne)
 
-        # Continue script row (single/double only, not a text label)
+        # What happens the moment the player wins (single/double only).
+        # Without it the event ENDS when the player wins; the commands after
+        # the battle only run when the player talks to them again. With it,
+        # the event carries on at a label of its own, the way a gym leader
+        # says more and hands over a prize straight after the fight.
+        self._won_check = None
         if variant in ('trainerbattle_single', 'trainerbattle_double'):
-            cont_row = QHBoxLayout()
-            cont_row.addWidget(QLabel('Continue Script:'))
             cont_val = extra1 if variant == 'trainerbattle_single' else extra2
-            self.extra2_combo = _make_label_combo(cont_val)
-            self.extra2_combo.setPlaceholderText('(optional continue script)')
+            self._won_check = QCheckBox(
+                'Keep going once the player wins (adds a "Right after '
+                'winning" part)')
+            self._won_check.setToolTip(_tt(
+                'On: as soon as the player wins, the commands in this '
+                'event\'s "Right after winning" part run (say more, give a '
+                'prize, set a flag), like a gym leader.\n'
+                'Off: the event ends when the player wins. The commands after '
+                'the battle only run when the player talks to them again.'))
+            self._cont_original = str(cont_val or '').strip()
+            self._won_check.setChecked(
+                self._cont_original.upper() not in _NO_WON_SCRIPT)
+            layout.addWidget(self._won_check)
+            cont_row = QHBoxLayout()
+            cont_row.addWidget(QLabel('Goes to:'))
+            self.extra2_combo = _make_label_combo(
+                '' if self._cont_original.upper() in _NO_WON_SCRIPT
+                else cont_val)
+            self.extra2_combo.setPlaceholderText(
+                '(a new label is made for it)')
             self.extra2_combo.setToolTip(_tt(
-                'A script to run straight after the battle. Leave it blank to carry on with the commands below.'))
+                'Where the event carries on after a win. Leave it blank and '
+                'a new part is made for it on this page.'))
+            self.extra2_combo.setEnabled(self._won_check.isChecked())
+            self._won_check.toggled.connect(self.extra2_combo.setEnabled)
             cont_row.addWidget(self.extra2_combo, 1)
             layout.addLayout(cont_row)
 
+    def _won_target(self) -> str:
+        """Where the event carries on after a win: '' for nowhere (the event
+        ends), or NEW_WON_PART when the page should get a new part for it."""
+        if self._won_check is None or not self._won_check.isChecked():
+            return ''
+        return self.extra2_combo.currentText().strip() or NEW_WON_PART
+
     def to_tuple(self):
+        cmd, args = self._to_tuple()
+        tail = list(getattr(self, '_tail', None) or ())
+        if self._won_check is not None and not self._won_check.isChecked():
+            # No place to carry on at. A "none" the script was written with
+            # (FALSE) is kept as written, with whatever follows it;
+            # NO_MUSIC and the like mean nothing without a place, so they
+            # go when the user unticks one.
+            if self._cont_original and \
+                    self._cont_original.upper() in _NO_WON_SCRIPT:
+                return (cmd, ', '.join([args, self._cont_original] + tail))
+            return (cmd, args)
+        return (cmd, ', '.join([args] + tail)) if tail else (cmd, args)
+
+    def _to_tuple(self):
         trainer = self.trainer_picker.selected_constant()
 
         if self._variant == 'trainerbattle_no_intro':
@@ -5828,7 +6085,9 @@ class _TrainerBattleWidget(_CommandWidget):
             defeat = self.defeat_combo.currentText().strip()
             not_enough = self.extra1_combo.currentText().strip()
             parts = [trainer, intro, defeat, not_enough]
-            cont = self.extra2_combo.currentText().strip() if self.extra2_combo else ''
+            cont = (self._won_target() if self._won_check is not None
+                    else self.extra2_combo.currentText().strip()
+                    if self.extra2_combo else '')
             if cont:
                 parts.append(cont)
             return (self._variant, ', '.join(parts))
@@ -5837,7 +6096,9 @@ class _TrainerBattleWidget(_CommandWidget):
             intro = self.intro_combo.currentText().strip()
             defeat = self.defeat_combo.currentText().strip()
             parts = [trainer, intro, defeat]
-            cont = self.extra2_combo.currentText().strip() if self.extra2_combo else ''
+            cont = (self._won_target() if self._won_check is not None
+                    else self.extra2_combo.currentText().strip()
+                    if self.extra2_combo else '')
             if cont:
                 parts.append(cont)
             return (self._variant, ', '.join(parts))
@@ -7354,6 +7615,33 @@ def _implicit_color_from_context() -> str:
     return "DARK_GRAY"
 
 
+def _trainer_battle_widget(cmd: str, trainer: str, parts: list):
+    """The battle box for one of the trainerbattle commands."""
+    if cmd == 'trainerbattle_no_intro':
+        return _TrainerBattleWidget(cmd, trainer,
+                                    '', parts[1] if len(parts) > 1 else '')
+    elif cmd == 'trainerbattle_earlyrival':
+        return _TrainerBattleWidget(cmd, trainer,
+                                    parts[1] if len(parts) > 1 else '',  # flags
+                                    parts[2] if len(parts) > 2 else '',  # defeat
+                                    parts[3] if len(parts) > 3 else '')  # victory
+    elif cmd == 'trainerbattle_rematch':
+        return _TrainerBattleWidget(cmd, trainer,
+                                    parts[1] if len(parts) > 1 else '',  # intro
+                                    parts[2] if len(parts) > 2 else '')  # defeat
+    elif cmd in ('trainerbattle_double', 'trainerbattle_rematch_double'):
+        return _TrainerBattleWidget(cmd, trainer,
+                                    parts[1] if len(parts) > 1 else '',  # intro
+                                    parts[2] if len(parts) > 2 else '',  # defeat
+                                    parts[3] if len(parts) > 3 else '',  # not_enough
+                                    parts[4] if len(parts) > 4 else '')  # continue
+    else:  # trainerbattle_single or plain trainerbattle
+        return _TrainerBattleWidget(cmd, trainer,
+                                    parts[1] if len(parts) > 1 else '',  # intro
+                                    parts[2] if len(parts) > 2 else '',  # defeat
+                                    parts[3] if len(parts) > 3 else '')  # continue
+
+
 def _widget_for_tuple(cmd_tuple: tuple) -> _CommandWidget:
     """Create the appropriate widget for a command tuple."""
     if not cmd_tuple:
@@ -7415,6 +7703,12 @@ def _widget_for_tuple(cmd_tuple: tuple) -> _CommandWidget:
         flag = cmd_tuple[1] if len(cmd_tuple) > 1 else ''
         lbl = cmd_tuple[2] if len(cmd_tuple) > 2 else ''
         return _GotoIfFlagWidget(cmd, flag, lbl)
+
+    # ── Trainer checks ───────────────────────────────────────────────
+    # A two-item tuple is a spelling the parser kept whole: it stays with
+    # the generic editor, which shows it as written.
+    if cmd in _TRAINER_CHECKS and len(cmd_tuple) != 2:
+        return _IfTrainerWidget(cmd, *(str(a) for a in cmd_tuple[1:3]))
 
     # ── Conditional calls (compare) ──────────────────────────────────
     if cmd in ('call_if_eq', 'call_if_ne', 'call_if_lt', 'call_if_gt',
@@ -7576,29 +7870,14 @@ def _widget_for_tuple(cmd_tuple: tuple) -> _CommandWidget:
         #   _no_intro:   TRAINER, DEFEAT
         #   _earlyrival: TRAINER, FLAGS, DEFEAT, VICTORY
         trainer = parts[0] if parts else ''
-        if cmd == 'trainerbattle_no_intro':
-            return _TrainerBattleWidget(cmd, trainer,
-                                        '', parts[1] if len(parts) > 1 else '')
-        elif cmd == 'trainerbattle_earlyrival':
-            return _TrainerBattleWidget(cmd, trainer,
-                                        parts[1] if len(parts) > 1 else '',  # flags
-                                        parts[2] if len(parts) > 2 else '',  # defeat
-                                        parts[3] if len(parts) > 3 else '')  # victory
-        elif cmd == 'trainerbattle_rematch':
-            return _TrainerBattleWidget(cmd, trainer,
-                                        parts[1] if len(parts) > 1 else '',  # intro
-                                        parts[2] if len(parts) > 2 else '')  # defeat
-        elif cmd in ('trainerbattle_double', 'trainerbattle_rematch_double'):
-            return _TrainerBattleWidget(cmd, trainer,
-                                        parts[1] if len(parts) > 1 else '',  # intro
-                                        parts[2] if len(parts) > 2 else '',  # defeat
-                                        parts[3] if len(parts) > 3 else '',  # not_enough
-                                        parts[4] if len(parts) > 4 else '')  # continue
-        else:  # trainerbattle_single or plain trainerbattle
-            return _TrainerBattleWidget(cmd, trainer,
-                                        parts[1] if len(parts) > 1 else '',  # intro
-                                        parts[2] if len(parts) > 2 else '',  # defeat
-                                        parts[3] if len(parts) > 3 else '')  # continue
+        # Arguments after the ones the box shows (FireRed's gym leaders end
+        # theirs with NO_MUSIC) ride along untouched.
+        shown = {'trainerbattle_no_intro': 2, 'trainerbattle_earlyrival': 4,
+                 'trainerbattle_rematch': 3, 'trainerbattle_double': 5,
+                 'trainerbattle_rematch_double': 4}.get(cmd, 4)
+        w = _trainer_battle_widget(cmd, trainer, parts)
+        w._tail = parts[shown:]
+        return w
 
     if cmd == 'wildbattle':
         return _WildBattleWidget(
@@ -7825,10 +8104,12 @@ _PAGE_1_COMMANDS = [
     ('Flow Control', [
         ('If Flag → Goto', 'goto_if_set'),
         ('If Flag (Off) → Goto', 'goto_if_unset'),
+        ('If Trainer Beaten → Goto', 'goto_if_defeated'),
         ('If Variable → Goto', 'goto_if_eq'),
         ('If Variable → Call', 'call_if_eq'),
         ('If Flag → Call', 'call_if_set'),
         ('If Flag (Off) → Call', 'call_if_unset'),
+        ('If Trainer Beaten → Call', 'call_if_defeated'),
         ('Call Script', 'call'),
         ('Goto', 'goto'),
         ('End Script', 'end'),
@@ -8178,6 +8459,8 @@ _CMD_TOOLTIPS: dict[str, str] = {
 
     # ── New commands ─────────────────────────────────────────────────
     'goto_if_unset': 'If a flag is OFF, jump to a label\nExecution does NOT return to this point',
+    'goto_if_defeated': 'If a trainer has been beaten (or not), jump to a label\nExecution does NOT return to this point',
+    'call_if_defeated': 'If a trainer has been beaten (or not), call a sub-script\nExecution returns here when the called script ends',
     'call_if_unset': 'If a flag is OFF, call a sub-script\nExecution returns here when the called script ends',
     'goto_if_ne': 'If a variable does NOT equal a value, jump to a label',
     'goto_if_lt': 'If a variable is LESS than a value, jump to a label',
@@ -9168,7 +9451,15 @@ class EventEditorTab(QWidget):
         can also be edited through ``self._texts`` directly, which a
         tuple sync would clobber with the stale embedded copy."""
         from eventide.backend.eventide_utils import _BRAILLE_PREFIX
-        local = getattr(self, '_local_text_labels', set()) or set()
+        if not isinstance(getattr(self, '_local_text_labels', None), set):
+            self._local_text_labels = set()
+        local = self._local_text_labels
+        external = getattr(self, '_external_text_files', None) or {}
+        # Only a label the user typed into a message's Label box is theirs
+        # to create. A label that came with a script (this map's, a
+        # borrowed one, a shared file's) and is not loaded is defined
+        # somewhere this editor does not read: no (empty) copy here.
+        typed = getattr(self, '_typed_text_labels', None) or set()
         ordered = list(self._objects)
         if 0 <= self._current_obj_idx < len(ordered):
             ordered.append(ordered.pop(self._current_obj_idx))
@@ -9176,8 +9467,22 @@ class EventEditorTab(QWidget):
             for page in obj.get('_pages', []) or []:
                 for ct in page.get('commands', []) or []:
                     if (not ct or ct[0] != 'message' or len(ct) < 3
-                            or not ct[1] or ct[2] is None
-                            or ct[1] not in local):
+                            or not ct[1] or ct[2] is None):
+                        continue
+                    if (ct[1] not in local and ct[1] not in self._texts
+                            and ct[1] not in external
+                            and str(ct[1]) in typed):
+                        # A label typed into the message's Label box that
+                        # no file defines yet. It used to be skipped here
+                        # (only labels text.inc already had were synced),
+                        # so scripts.inc named it and text.inc never got
+                        # it: "undefined reference" at link. A label that
+                        # turns out to be defined in another file is left
+                        # to that file (see _raw_text_is_this_maps).
+                        if self._raw_text_is_this_maps(
+                                ct[1], str(ct[2]), None):
+                            local.add(ct[1])
+                    if ct[1] not in local:
                         continue
                     text = str(ct[2])
                     render = ct[4] if len(ct) > 4 else 'normal'
@@ -9457,6 +9762,7 @@ class EventEditorTab(QWidget):
         btn_del = QPushButton('Delete Page')
         btn_del.setToolTip(_tt('Delete the current page and all its commands'))
         btn_del.clicked.connect(self._on_del_page)
+        _diag_install(self)  # TEMP-DIAG
         btn_del_event = QPushButton('Delete Event')
         btn_del_event.setToolTip(_tt(
             'Delete this whole event from the map AND its script.\n'
@@ -9813,6 +10119,43 @@ class EventEditorTab(QWidget):
         var_row.addWidget(self._btn_var_manage)
         cond_rows_lay.addLayout(var_row)
 
+        # Trainer condition row — "has this trainer been beaten?"
+        trainer_row = QHBoxLayout()
+        self._cond_trainer_check = QCheckBox('Trainer')
+        self._cond_trainer_check.setToolTip(_tt(
+            'This page runs depending on whether a trainer has been beaten.\n'
+            'Use + Add condition to require several trainers.'))
+        self._cond_trainer_check.toggled.connect(self._on_cond_trainer_toggled)
+        trainer_row.addWidget(self._cond_trainer_check)
+        self._cond_trainer_picker = QComboBox()
+        self._cond_trainer_picker.setEditable(True)
+        self._cond_trainer_picker.setInsertPolicy(
+            QComboBox.InsertPolicy.NoInsert)
+        self._cond_trainer_picker.setMinimumWidth(120)
+        # The names are long; the column decides the width, not the list.
+        self._cond_trainer_picker.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self._cond_trainer_picker.setToolTip(_tt(
+            'Which trainer — type any part of the name to search.\n'
+            'Trainers on this map are listed first.'))
+        self._cond_trainer_picker.wheelEvent = lambda e: e.ignore()
+        self._cond_trainer_picker.setEnabled(False)
+        self._cond_trainer_picker.currentTextChanged.connect(
+            self._on_cond_changed)
+        trainer_row.addWidget(self._cond_trainer_picker, 1)
+        self._cond_trainer_state = QComboBox()
+        self._cond_trainer_state.addItems(['is beaten', 'is NOT beaten'])
+        self._cond_trainer_state.wheelEvent = lambda e: e.ignore()
+        self._cond_trainer_state.setEnabled(False)
+        self._cond_trainer_state.currentIndexChanged.connect(
+            self._on_cond_changed)
+        trainer_row.addWidget(self._cond_trainer_state)
+        self._cond_trainer_widgets = (
+            self._cond_trainer_check, self._cond_trainer_picker,
+            self._cond_trainer_state)
+        self._cond_trainer_choices: list = []
+        cond_rows_lay.addLayout(trainer_row)
+
         # Additional ANDed conditions — the page also requires ALL of these on
         # top of the primary flag/variable above (RPG-Maker multi-condition page).
         self._extra_conditions: list = []
@@ -9824,7 +10167,8 @@ class EventEditorTab(QWidget):
         self._btn_add_cond = QPushButton('+ Add condition')
         self._btn_add_cond.setMaximumWidth(140)
         self._btn_add_cond.setToolTip(_tt(
-            'Require another flag or variable on top of the one above.\n'
+            'Require another flag, variable or trainer on top of the one '
+            'above.\n'
             'All conditions must be true for this page to run (AND).'))
         self._btn_add_cond.clicked.connect(self._on_add_extra_condition)
         extra_hdr.addWidget(self._btn_add_cond)
@@ -10049,6 +10393,11 @@ class EventEditorTab(QWidget):
         self.movement_combo.currentTextChanged.connect(
             lambda: self._mark_dirty())
         pf.addRow('Movement:', self.movement_combo)
+        self._trainer_move_note = QLabel('')
+        self._trainer_move_note.setWordWrap(True)
+        self._trainer_move_note.setStyleSheet('color: #ffb74d;')
+        self._trainer_move_note.hide()
+        pf.addRow(self._trainer_move_note)
         # ── Visibility flag ─────────────────────────────────────────────
         # map.json's own `flag` field: while it is SET the engine does not
         # spawn this event at all. It is how a collected item ball stays gone and
@@ -10237,6 +10586,12 @@ class EventEditorTab(QWidget):
                 ('Ctrl+C', self._on_copy),
                 ('Ctrl+X', self._on_cut),
                 ('Ctrl+V', self._on_paste),
+                # With Shift held too: a Shift+click selection is often
+                # followed by Ctrl+C before Shift is let go, and that used to
+                # copy nothing, so the paste after it did nothing either.
+                ('Ctrl+Shift+C', self._on_copy),
+                ('Ctrl+Shift+X', self._on_cut),
+                ('Ctrl+Shift+V', self._on_paste),
                 ('Ctrl+D', self._on_duplicate),
                 ('Ctrl+Z', self._on_undo),
                 ('Ctrl+Shift+Z', self._on_redo),
@@ -10250,7 +10605,22 @@ class EventEditorTab(QWidget):
         find_script_shortcut = QShortcut(QKeySequence('Ctrl+Shift+F'), self)
         find_script_shortcut.activated.connect(self._on_find_script)
 
+        # A trainer's one script, shown a part at a time. The rows of the
+        # other parts are hidden, never removed: the script itself stays in
+        # the order the game needs.
+        self._trainer_tabs = QTabBar()
+        self._trainer_tabs.setExpanding(False)
+        self._trainer_tabs.setToolTip(_tt(
+            'A trainer is one script with several parts. Pick the part to '
+            'see and edit.'))
+        self._trainer_tabs.hide()
+        self._trainer_part = ''
+        self._trainer_parts: dict | None = None
+        self._trainer_tabs.currentChanged.connect(self._on_trainer_tab)
+        rl.addWidget(self._trainer_tabs)
+
         self._cmd_list = ReorderableListWidget()
+        self._cmd_list.currentRowChanged.connect(self._show_part_of_row)
         self._cmd_list.setToolTip(_tt(
             'Script commands for this event page\n'
             'Double-click to edit • Right-click for context menu • Drag to reorder'))
@@ -11503,6 +11873,7 @@ class EventEditorTab(QWidget):
         'goto_if_set', 'goto_if_unset',
         'goto_if_eq', 'goto_if_ne', 'goto_if_lt',
         'goto_if_ge', 'goto_if_le', 'goto_if_gt',
+        'goto_if_defeated', 'goto_if_not_defeated',
     })
 
     def _shorten_label(self, label: str) -> str:
@@ -11539,7 +11910,52 @@ class EventEditorTab(QWidget):
             var = _resolve_name(str(cmd_tuple[1])) if len(cmd_tuple) > 1 else '?'
             val = _resolve_name(str(cmd_tuple[2])) if len(cmd_tuple) > 2 else '?'
             return f'Variable: [{var}] {op} {val}'
+        if cmd in ('goto_if_defeated', 'goto_if_not_defeated') \
+                and len(cmd_tuple) > 1:
+            state = 'is NOT beaten' if '_not_' in cmd else 'is beaten'
+            return f'Trainer: [{_resolve_name(str(cmd_tuple[1]))}] {state}'
         return ''
+
+    def _trainer_choices(self) -> list:
+        """``(shown text, constant)`` for every trainer, the ones this map's
+        events battle first — a gate is nearly always about a neighbour."""
+        from eventide.backend.trainer_sections import command_args
+        known = set(ConstantsManager.TRAINERS)
+        here: list = []
+        for obj in self._objects:
+            for page in obj.get('_pages', []) or []:
+                for ct in page.get('commands') or []:
+                    if not ct or not str(ct[0]).startswith('trainerbattle'):
+                        continue
+                    const = next((a for a in command_args(ct) if a in known),
+                                 None)
+                    if const and const not in here:
+                        here.append(const)
+        rest = sorted(known - set(here) - {'TRAINER_NONE'},
+                      key=lambda t: (_resolve_name(t).lower(), t))
+        return [(f'{_resolve_name(t)}  ({t})', t) for t in here + rest]
+
+    @staticmethod
+    def _fill_trainer_combo(combo, choices: list) -> None:
+        """Put *choices* in a searchable trainer box, with none picked."""
+        combo.clear()
+        for text, const in choices:
+            combo.addItem(text, const)
+        comp = QCompleter([t for t, _ in choices], combo)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        comp.setFilterMode(Qt.MatchFlag.MatchContains)
+        combo.setCompleter(comp)
+        combo.setCurrentIndex(-1)
+        combo.setEditText('')
+
+    @staticmethod
+    def _combo_trainer(combo) -> str:
+        """The trainer constant a searchable trainer box names. Text that is
+        none of its entries comes back as typed, so it is never quietly
+        swapped for some other trainer."""
+        text = combo.currentText().strip()
+        i = combo.findText(text) if text else -1
+        return str(combo.itemData(i)) if i >= 0 else text
 
     def _update_conditions_box(self, page: dict | None, pages: list[dict] | None = None):
         """Populate the RMXP-style Conditions GroupBox from a page dict."""
@@ -11554,6 +11970,8 @@ class EventEditorTab(QWidget):
         self._cond_var_picker.blockSignals(True)
         self._cond_var_op.blockSignals(True)
         self._cond_var_val.blockSignals(True)
+        for w in self._cond_trainer_widgets:
+            w.blockSignals(True)
 
         # Populate flag/var pickers if not already done
         if self._cond_flag_picker.count() == 0:
@@ -11586,6 +12004,16 @@ class EventEditorTab(QWidget):
         self._cond_var_op.setEnabled(False)
         self._cond_var_val.setValue(0)
         self._cond_var_val.setEnabled(False)
+        choices = self._trainer_choices()
+        if choices != self._cond_trainer_choices:
+            self._cond_trainer_choices = choices
+            self._fill_trainer_combo(self._cond_trainer_picker, choices)
+        self._cond_trainer_check.setChecked(False)
+        self._cond_trainer_picker.setCurrentIndex(-1)
+        self._cond_trainer_picker.setEditText('')
+        self._cond_trainer_picker.setEnabled(False)
+        self._cond_trainer_state.setCurrentIndex(0)
+        self._cond_trainer_state.setEnabled(False)
 
         self._extra_conditions = []
         if page:
@@ -11627,6 +12055,18 @@ class EventEditorTab(QWidget):
                     except (ValueError, TypeError):
                         self._cond_var_val.setValue(0)
                     self._cond_var_val.setEnabled(True)
+                elif cmd in ('goto_if_defeated', 'goto_if_not_defeated'):
+                    self._cond_trainer_check.setChecked(True)
+                    const = str(primary[1]) if len(primary) > 1 else ''
+                    idx = self._cond_trainer_picker.findData(const)
+                    if idx >= 0:
+                        self._cond_trainer_picker.setCurrentIndex(idx)
+                    else:
+                        self._cond_trainer_picker.setEditText(const)
+                    self._cond_trainer_picker.setEnabled(True)
+                    self._cond_trainer_state.setCurrentIndex(
+                        1 if '_not_' in cmd else 0)
+                    self._cond_trainer_state.setEnabled(True)
         self._render_extra_conditions()
 
         # Unblock signals
@@ -11637,6 +12077,8 @@ class EventEditorTab(QWidget):
         self._cond_var_picker.blockSignals(False)
         self._cond_var_op.blockSignals(False)
         self._cond_var_val.blockSignals(False)
+        for w in self._cond_trainer_widgets:
+            w.blockSignals(False)
 
     def _on_cond_flag_toggled(self, checked: bool):
         """User toggled the Flag checkbox in the Conditions box."""
@@ -11646,6 +12088,7 @@ class EventEditorTab(QWidget):
             # If Variable is also checked, uncheck it (flag/var are exclusive
             # for a single condition page — matches RMXP behavior)
             self._cond_var_check.setChecked(False)
+            self._cond_trainer_check.setChecked(False)
         self._apply_condition_edit()
 
     def _on_cond_var_toggled(self, checked: bool):
@@ -11655,6 +12098,16 @@ class EventEditorTab(QWidget):
         self._cond_var_val.setEnabled(checked)
         if checked:
             self._cond_flag_check.setChecked(False)
+            self._cond_trainer_check.setChecked(False)
+        self._apply_condition_edit()
+
+    def _on_cond_trainer_toggled(self, checked: bool):
+        """User toggled the Trainer checkbox in the Conditions box."""
+        self._cond_trainer_picker.setEnabled(checked)
+        self._cond_trainer_state.setEnabled(checked)
+        if checked:
+            self._cond_flag_check.setChecked(False)
+            self._cond_var_check.setChecked(False)
         self._apply_condition_edit()
 
     def _on_cond_changed(self, *_args):
@@ -11695,6 +12148,11 @@ class EventEditorTab(QWidget):
                 op_idx = self._cond_var_op.currentIndex()
                 cmd = op_cmds[op_idx] if 0 <= op_idx < len(op_cmds) else 'goto_if_eq'
                 primary = (cmd, var, str(self._cond_var_val.value()))
+        elif self._cond_trainer_check.isChecked():
+            trainer = self._combo_trainer(self._cond_trainer_picker)
+            if trainer:
+                primary = (('goto_if_defeated', 'goto_if_not_defeated')[
+                    self._cond_trainer_state.currentIndex()], trainer)
 
         # Combine primary + additional ANDed conditions into the page's list.
         conditions = ([primary] if primary else []) + list(self._extra_conditions)
@@ -11714,6 +12172,10 @@ class EventEditorTab(QWidget):
         # switch. The tab labels too: conditioning page 1 un-defaults it,
         # which drops its '(default)' marking and its pin.
         self._refresh_stage_header()
+        if obj.get('_event_type') == 'coord':
+            # A condition makes a never-switched-off trigger a deliberate
+            # blocker, which changes what the warning under it says.
+            self._update_trigger_warning()
         self._renumber_page_tabs()
         self._mark_dirty()
 
@@ -11764,7 +12226,8 @@ class EventEditorTab(QWidget):
         v = QVBoxLayout(dlg)
         v.addWidget(QLabel('This page also requires:'))
         kind = QComboBox()
-        kind.addItems(['Flag', 'Variable'])
+        kind.wheelEvent = lambda e: e.ignore()
+        kind.addItems(['Flag', 'Variable', 'Trainer'])
         v.addWidget(kind)
         # Flag row
         frow = QWidget(); fh = QHBoxLayout(frow); fh.setContentsMargins(0, 0, 0, 0)
@@ -11788,8 +12251,23 @@ class EventEditorTab(QWidget):
         vh.addWidget(vpick, 1); vh.addWidget(vop); vh.addWidget(vval)
         v.addWidget(vrow)
         vrow.setVisible(False)
+        # Trainer row
+        trow = QWidget(); th = QHBoxLayout(trow); th.setContentsMargins(0, 0, 0, 0)
+        tpick = QComboBox(); tpick.setEditable(True); tpick.setMinimumWidth(260)
+        tpick.wheelEvent = lambda e: e.ignore()
+        self._fill_trainer_combo(tpick, self._trainer_choices())
+        tstate = QComboBox(); tstate.addItems(['is beaten', 'is NOT beaten'])
+        tstate.wheelEvent = lambda e: e.ignore()
+        th.addWidget(tpick, 1); th.addWidget(tstate)
+        v.addWidget(trow)
+        trow.setVisible(False)
         kind.currentIndexChanged.connect(
-            lambda ix: (frow.setVisible(ix == 0), vrow.setVisible(ix == 1)))
+            lambda ix: (frow.setVisible(ix == 0), vrow.setVisible(ix == 1),
+                        trow.setVisible(ix == 2)))
+        if self._cond_trainer_check.isChecked():
+            # One trainer is usually followed by another ("beat all three").
+            kind.setCurrentIndex(2)
+            tstate.setCurrentIndex(self._cond_trainer_state.currentIndex())
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
                               | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(dlg.accept); bb.rejected.connect(dlg.reject)
@@ -11805,6 +12283,12 @@ class EventEditorTab(QWidget):
                 return None
             return ('goto_if_set' if fstate.currentIndex() == 0
                     else 'goto_if_unset', flag)
+        if kind.currentIndex() == 2:
+            trainer = self._combo_trainer(tpick)
+            if not trainer:
+                return None
+            return (('goto_if_defeated', 'goto_if_not_defeated')[
+                tstate.currentIndex()], trainer)
         var = ConstantsManager.canonical_flag_or_var(
             vpick.currentText(), 'VAR_')
         if not var:
@@ -12111,18 +12595,32 @@ class EventEditorTab(QWidget):
 
     _PREAMBLE_CMDS = frozenset({'lock', 'lockall', 'faceplayer', 'textcolor'})
 
-    def _strip_leading_preamble(self, cmds: list) -> list:
-        """Drop leading shared-preamble commands (lock/lockall/faceplayer/
-        textcolor) from a condition page's body — it inherits them from the
-        entry, and a duplicate set breaks faceplayer (see _build_script_pages)."""
+    @classmethod
+    def _leading_preamble(cls, cmds: list) -> list:
+        """The lock/lockall/faceplayer/textcolor commands a page starts with.
+        On the default page these run before the condition checks."""
         out: list = []
-        past = False
         for ct in cmds or []:
-            if not past and ct and ct[0] in self._PREAMBLE_CMDS:
-                continue
-            past = True
+            if not ct or ct[0] not in cls._PREAMBLE_CMDS:
+                break
             out.append(ct)
         return out
+
+    def _strip_leading_preamble(self, cmds: list, shared: list) -> list:
+        """Drop from the start of a condition page what the entry already ran
+        (*shared*): a duplicate set breaks faceplayer (see
+        _build_script_pages). Anything the entry does NOT run is the page's
+        own and stays, or the page would lose its lock."""
+        def key(ct):
+            # lock and lockall both stop the player, so one covers the other;
+            # a text colour only repeats when it is the same colour.
+            if ct[0] in ('lock', 'lockall'):
+                return 'lock'
+            return ct if ct[0] == 'textcolor' else ct[0]
+        have = {key(ct) for ct in shared}
+        lead = self._leading_preamble(cmds)
+        return ([ct for ct in lead if key(ct) not in have]
+                + list(cmds or [])[len(lead):])
 
     def _lower_page_conditions(self, pages: list, script: str):
         """Return ``(entry_label, condition_gotos)`` for a set of pages: the
@@ -12908,7 +13406,9 @@ class EventEditorTab(QWidget):
                     # Condition page inherits the entry's lock/faceplayer —
                     # strip any leading copy so it doesn't run twice (which
                     # breaks facing).
-                    all_cmds = self._strip_leading_preamble(all_cmds)
+                    all_cmds = self._strip_leading_preamble(
+                        all_cmds, self._leading_preamble(
+                            (first_default or {}).get('commands')))
 
                 current_label = page_label
                 current_cmds: list[tuple] = []
@@ -13138,9 +13638,10 @@ class EventEditorTab(QWidget):
             # in the entry, one here) makes the second `lock` cancel the first
             # faceplayer's turn — so the NPC ends up facing the wrong way on the
             # condition page while facing correctly on the default page. Strip
-            # any leading preamble so the page shows/saves only its own body.
-            page_cmds = self._strip_leading_preamble(self._merge_sublabels(
-                target_label, scripts, exclude=other_targets))
+            # what the entry already ran so the page shows/saves only its own.
+            page_cmds = self._strip_leading_preamble(
+                self._merge_sublabels(
+                    target_label, scripts, exclude=other_targets), preamble)
             page_sublabels = [target_label] + [
                 ct[1] for ct in page_cmds
                 if ct and ct[0] == '_label_marker' and len(ct) > 1]
@@ -14312,6 +14813,7 @@ class EventEditorTab(QWidget):
         # page's commands would be silent corruption.
         self._clear_undo()
         self._cmd_list.clear()
+        self._trainer_part = 'battle'      # a new page starts at its beginning
         self._cmd_tuples: list[tuple] = []
 
         # The page dict stores raw pokefirered primitives (msgbox YESNO +
@@ -14358,16 +14860,21 @@ class EventEditorTab(QWidget):
         return item
 
     def _refresh_item(self, idx: int):
-        """Update the display text for a single list item."""
+        """Show the command now stored at *idx*.
+
+        The text is drawn by _reindent_list, the one place that knows a row's
+        depth and which block it belongs to. Writing the bare command text
+        here dropped the indentation and the branch names of a nested block
+        until something else re-drew it."""
         if 0 <= idx < len(self._cmd_tuples):
             item = self._cmd_list.item(idx)
             if item:
                 cmd_tuple = self._cmd_tuples[idx]
-                item.setText(_stringize(cmd_tuple))
                 item.setData(Qt.ItemDataRole.UserRole, cmd_tuple)
                 # Reset to default color, then apply type-based color
                 item.setForeground(self._cmd_list.palette().text().color())
                 _apply_cmd_color(item, cmd_tuple)
+        self._reindent_list()
 
     def refresh_display_names(self):
         """Re-render all command list items with current display names.
@@ -14383,9 +14890,12 @@ class EventEditorTab(QWidget):
             cmd_tuple = item.data(Qt.ItemDataRole.UserRole)
             if cmd_tuple is None:
                 continue  # the empty @> insertion line
-            item.setText(_stringize(cmd_tuple))
             item.setForeground(self._cmd_list.palette().text().color())
             _apply_cmd_color(item, cmd_tuple)
+        # The text (indentation and branch names included) is drawn in one
+        # place; this used to write bare text and flatten every block when
+        # the names arrived after a map opened.
+        self._reindent_list()
 
     def _collect_current_page(self):
         if self._current_obj_idx < 0 or self._current_obj_idx >= len(self._objects):
@@ -14554,9 +15064,18 @@ class EventEditorTab(QWidget):
         for c in conds or []:
             if not c or len(c) < 2:
                 continue
+            name = str(c[1]).strip()
+            if c[0] in ('goto_if_defeated', 'goto_if_not_defeated'):
+                if (not re.fullmatch(r'[A-Za-z_]\w*', name)
+                        or (ConstantsManager.TRAINERS
+                            and name not in ConstantsManager.TRAINERS)):
+                    problems.append(
+                        f'“{name}” is not one of this project’s trainers. '
+                        'Pick one from the Trainer list, or the game build '
+                        'will fail.')
+                continue
             kind = ('flag' if c[0] in ('goto_if_set', 'goto_if_unset')
                     else 'variable')
-            name = str(c[1]).strip()
             if not re.fullmatch(r'[A-Za-z_]\w*', name):
                 problems.append(
                     f'“{name}” is not a usable {kind} name — the game '
@@ -14574,6 +15093,22 @@ class EventEditorTab(QWidget):
                     'will fail. Pick one from the list above or type '
                     'its hex id.')
         return '\n'.join(problems)
+
+    def _sight_trainer_text(self, obj: dict, pages: list) -> str:
+        """A warning when a trainer who should SPOT the player cannot: the
+        game reads the battle straight off the start of the script, so a
+        check in front of it breaks spotting. Talking still works."""
+        sight = str(obj.get('trainer_sight_or_berry_tree_id') or '0').strip()
+        if (str(obj.get('trainer_type') or 'TRAINER_TYPE_NONE')
+                in ('TRAINER_TYPE_NONE', '0') or sight == '0'
+                or not any(self._page_conditions(p) for p in pages)
+                or not any(ct and str(ct[0]).startswith('trainerbattle')
+                           for p in pages for ct in p.get('commands') or [])):
+            return ''
+        return ('This trainer is set to spot the player from a distance, but '
+                'the game only allows that when the battle is the very first '
+                'thing in the script, with no condition pages. Set the sight '
+                'range to 0 so the player talks to them instead.')
 
     def _page_shadow_text(self, pages: list, idx: int) -> str:
         """A warning when the condition page at *idx* can provably never
@@ -14705,13 +15240,15 @@ class EventEditorTab(QWidget):
                             'answers every remaining case — so a page '
                             'without a condition never gets a turn.')
                     shadow = ('This page can never run until you give '
-                              'it a condition. Tick Flag or Variable '
-                              'above to say when it applies.')
+                              'it a condition. Tick Flag, Variable or '
+                              'Trainer above to say when it applies.')
             else:
                 head = 'Default page — this event’s only page'
                 note = (f'It runs every time the player {verb}. Pages '
                         'added later are checked before it, in tab '
                         'order.')
+            shadow = '\n'.join(
+                t for t in (shadow, self._sight_trainer_text(obj, pages)) if t)
             self._stage_lbl.setText(head)
             self._cond_note_lbl.setText(note)
             self._cond_note_lbl.setVisible(bool(note))
@@ -15084,7 +15621,9 @@ class EventEditorTab(QWidget):
                                     f'event arms it.')})
             elif etype == 'coord':
                 found = trigger_condition_problem(
-                    obj.get('var', ''), obj.get('var_value', '0'), commands)
+                    obj.get('var', ''), obj.get('var_value', '0'), commands,
+                    gated=any(self._page_conditions(p)
+                              for p in obj.get('_pages') or []))
                 if found:
                     problems.append({'severity': found[0], 'event': name,
                                      'event_idx': idx, 'cmd_idx': None,
@@ -15141,8 +15680,8 @@ class EventEditorTab(QWidget):
             lay.addWidget(QLabel(
                 'Nothing to report — every trigger fires and stops when '
                 'it should, every command has the values the build needs, '
-                'no scene is sharing another’s steps, no message is cut '
-                'short, nothing is left waiting after a warp, and every '
+                'no scene is sharing another’s steps, no message is empty or '
+                'cut short, nothing is left waiting after a warp, and every '
                 'locked scene lets go.'))
         else:
             counts = {}
@@ -15344,10 +15883,12 @@ class EventEditorTab(QWidget):
             else:
                 self.trigger_warn_lbl.setText('')
             return
+        pages = (obj.get('_pages') or []) if obj is not None else []
         problem = trigger_condition_problem(
             self.trigger_var_picker.selected_constant(),
             self.trigger_val_combo.selected_value(),
-            self._cmd_tuples)
+            self._cmd_tuples,
+            gated=any(self._page_conditions(p) for p in pages))
         self.trigger_warn_lbl.setText(
             f'⚠ {problem[1]}' if problem else '')
 
@@ -15762,6 +16303,18 @@ class EventEditorTab(QWidget):
             result = dlg.result_tuple()
             self._push_undo()
             self._cmd_tuples[idx] = result
+            if (result and result[0] == 'message' and len(result) > 1
+                    and result[1] and (len(cmd_tuple) < 2
+                                       or cmd_tuple[1] != result[1])):
+                # a label the user typed: Save writes its words
+                # (_sync_message_texts)
+                if not isinstance(getattr(self, '_typed_text_labels', None),
+                                  set):
+                    self._typed_text_labels = set()
+                self._typed_text_labels.add(str(result[1]))
+            if self._wire_won_part(idx):
+                self._mark_dirty()
+                return
             # Check if movement steps were modified
             widget = dlg._widget
             if isinstance(widget, _ApplyMovementWidget):
@@ -15774,7 +16327,6 @@ class EventEditorTab(QWidget):
                             self._modified_movements = {}
                         self._modified_movements[label] = new_steps
             self._refresh_item(idx)
-            self._reindent_list()
             self._mark_dirty()
             self._maybe_offer_condition_page(result)
 
@@ -15786,6 +16338,38 @@ class EventEditorTab(QWidget):
                                    if self._map_dir else None)
                     self._navigate_to_script_label(
                         target, current_map)
+
+    def _wire_won_part(self, idx: int) -> bool:
+        """A battle just set to keep going once the player wins gets the
+        part it goes to: a new label at the end of the page, holding Release
+        and End, shown as the "Right after winning" tab. True when made."""
+        cmd = self._cmd_tuples[idx]
+        args = ', '.join(str(a) for a in cmd[1:])
+        if NEW_WON_PART not in args:
+            return False
+        obj = (self._objects[self._current_obj_idx]
+               if 0 <= self._current_obj_idx < len(self._objects) else {})
+        pages = obj.get('_pages', [])
+        page = (pages[self._current_page_idx]
+                if 0 <= self._current_page_idx < len(pages) else {})
+        base = page.get('_label') or obj.get('script') or 'EventScript'
+        taken = (set(self._all_scripts) | set(_ALL_SCRIPTS)
+                 | set(getattr(self, '_script_baseline', None) or ())
+                 | {str(c[1]) for c in self._cmd_tuples
+                    if c and c[0] == '_label_marker' and len(c) > 1})
+        label, n = f'{base}_Won', 2
+        while label in taken:
+            label, n = f'{base}_Won{n}', n + 1
+        cmds = list(self._cmd_tuples)
+        cmds[idx] = (cmd[0], args.replace(NEW_WON_PART, label))
+        if cmds and cmds[-1] and cmds[-1][0] not in ('end', 'return', 'goto'):
+            cmds.append(('end',))
+        cmds += [('_label_marker', label), ('release',), ('end',)]
+        self._trainer_part = 'won'
+        self._rebuild_cmd_list(cmds)
+        self._refresh_trainer_parts()
+        self._mw.log_message(f'Event Editor: added the part after winning, {label}')
+        return True
 
     def _maybe_offer_condition_page(self, cmd_tuple) -> None:
         """After a Set Flag edit, offer the obvious follow-up page.
@@ -15868,7 +16452,7 @@ class EventEditorTab(QWidget):
         cmd_tuple = self._scaffold_command(cmd)
 
         idx = self._selected_cmd_idx()
-        insert_at = idx + 1 if idx >= 0 else len(self._cmd_tuples)
+        insert_at = self._insert_at(idx)
         self._add_list_item(cmd_tuple, insert_at)
         self._cmd_list.setCurrentRow(insert_at)
         self._mark_dirty()
@@ -15896,7 +16480,7 @@ class EventEditorTab(QWidget):
 
         # Insert all commands at current position
         idx = self._selected_cmd_idx()
-        insert_at = idx + 1 if idx >= 0 else len(self._cmd_tuples)
+        insert_at = self._insert_at(idx)
         for i, cmd_tuple in enumerate(commands):
             self._add_list_item(cmd_tuple, insert_at + i)
 
@@ -15953,7 +16537,7 @@ class EventEditorTab(QWidget):
         branch per answer. A message selected when this is used becomes the
         question."""
         idx = self._selected_cmd_idx()
-        at = idx + 1 if idx >= 0 else len(self._cmd_tuples)
+        at = self._insert_at(idx)
         q_start, msg = self._question_above(at)
         dlg = _ShowChoicesDialog(self, question=msg[2] if msg else '')
         if dlg.exec() != QDialog.DialogCode.Accepted:
@@ -15985,7 +16569,7 @@ class EventEditorTab(QWidget):
         block = [('if_money', str(amount)), ('when_yes',), ('when_no',),
                  ('branch_end',)]
         idx = self._selected_cmd_idx()
-        insert_at = idx + 1 if idx >= 0 else len(self._cmd_tuples)
+        insert_at = self._insert_at(idx)
         for i, ct in enumerate(block):
             self._add_list_item(ct, insert_at + i)
         # the first branch is selected: the next command added goes there
@@ -16112,6 +16696,82 @@ class EventEditorTab(QWidget):
         self._mark_dirty()
         return True
 
+    # ── A trainer's script, one part at a time ───────────────────────────
+    def _refresh_trainer_parts(self):
+        """Re-sort the list's rows into the trainer's parts and show the
+        chosen one. Any other page shows every row and no part tabs."""
+        from eventide.backend import trainer_sections as ts
+        parts = ts.split_trainer_rows(
+            self._cmd_tuples, self._extract_goto_target)
+        self._trainer_parts = parts
+        bar = self._trainer_tabs
+        keys = [*parts, ''] if parts else []      # '' = the whole script
+        bar.blockSignals(True)
+        if [bar.tabData(i) for i in range(bar.count())] != keys:
+            while bar.count():
+                bar.removeTab(0)
+            for k in keys:
+                bar.setTabData(bar.addTab(ts.TITLES.get(k, 'Whole script')), k)
+        if keys:
+            if self._trainer_part not in keys:
+                self._trainer_part = ts.AFTER
+            bar.setCurrentIndex(keys.index(self._trainer_part))
+        bar.blockSignals(False)
+        bar.setVisible(bool(keys))
+        note = ts.MOVEMENT_NOTES.get(self._trainer_part, '') if parts else ''
+        self._trainer_move_note.setText(note)
+        self._trainer_move_note.setVisible(bool(note))
+        shown = (set(parts[self._trainer_part])
+                 if parts and self._trainer_part else None)
+        for r in range(len(self._cmd_tuples)):
+            self._cmd_list.setRowHidden(
+                r, shown is not None and r not in shown)
+
+    def _on_trainer_tab(self, idx: int):
+        if idx < 0:
+            return
+        self._trainer_part = str(self._trainer_tabs.tabData(idx) or '')
+        # Nothing may stay selected out of sight, or Delete would act on it.
+        self._cmd_list.setCurrentRow(-1)
+        self._cmd_list.clearSelection()
+        self._refresh_trainer_parts()
+
+    def _show_part_of_row(self, row: int):
+        """Go To, Find and a freshly added command all select a row; when it
+        is in another part of the trainer's script, show that part."""
+        if (row < 0 or not self._trainer_part or not self._trainer_parts
+                or not self._cmd_list.isRowHidden(row)):
+            return
+        for key, rows in self._trainer_parts.items():
+            if row in rows:
+                self._trainer_part = key
+                self._refresh_trainer_parts()
+                return
+
+    def _insert_at(self, idx: int) -> int:
+        """Where a new command goes: under the selected row, or at the end of
+        what is on screen when nothing is selected."""
+        if idx >= 0:
+            head = (self._cmd_tuples[idx][0]
+                    if idx < len(self._cmd_tuples) and self._cmd_tuples[idx]
+                    else None)
+            nxt = (self._cmd_tuples[idx + 1][0]
+                   if idx + 1 < len(self._cmd_tuples)
+                   and self._cmd_tuples[idx + 1] else None)
+            if head in _CHOICE_OPENERS and nxt in _CHOICE_ARMS:
+                # Under a Show Choices line is its first When line: a command
+                # put in between would belong to no branch. It goes into the
+                # first branch instead.
+                return idx + 2
+            return idx + 1
+        if self._trainer_parts and self._trainer_part:
+            from eventide.backend import trainer_sections as ts
+            # Nothing after the battle yet: right below it.
+            rows = (self._trainer_parts[self._trainer_part]
+                    or self._trainer_parts[ts.BATTLE])
+            return ts.insert_row(rows, self._cmd_tuples)
+        return len(self._cmd_tuples)
+
     def _reindent_list(self):
         """Re-apply RMXP-style nesting indentation to every command row based
         on choice/when/branch_end depth. Called after any structural change.
@@ -16168,6 +16828,7 @@ class EventEditorTab(QWidget):
                 if not nxt or nxt[0] in _CHOICE_ARMS or nxt[0] == 'branch_end':
                     base += _EMPTY_BRANCH_HINT
             item.setText('\n'.join(pad + ln for ln in base.split('\n')))
+        self._refresh_trainer_parts()
         self._update_release_warning()
 
     def _scaffold_command(self, cmd: str) -> tuple:
@@ -16303,7 +16964,10 @@ class EventEditorTab(QWidget):
         """
         rows = sorted(self._cmd_list.row(i)
                       for i in self._cmd_list.selectedItems())
-        return [r for r in rows if 0 <= r < len(self._cmd_tuples)]
+        # A Shift-click can sweep across rows that another part of a
+        # trainer's script is hiding; nobody chose those.
+        return [r for r in rows if 0 <= r < len(self._cmd_tuples)
+                and not self._cmd_list.isRowHidden(r)]
 
     def _on_del_command(self):
         """Delete every selected row. EVERY row can be deleted — there is no
@@ -16485,29 +17149,57 @@ class EventEditorTab(QWidget):
         self._mark_dirty()
 
     def _on_move_up(self):
-        idx = self._selected_cmd_idx()
-        if idx <= 0 or idx >= len(self._cmd_tuples):
-            return
-        # Swap in data
-        self._cmd_tuples[idx], self._cmd_tuples[idx - 1] = (
-            self._cmd_tuples[idx - 1], self._cmd_tuples[idx])
-        # Swap in list widget
-        self._refresh_item(idx)
-        self._refresh_item(idx - 1)
-        self._cmd_list.setCurrentRow(idx - 1)
-        self._reindent_list()
-        self._mark_dirty()
+        self._move_selected(-1)
 
     def _on_move_down(self):
+        self._move_selected(1)
+
+    def _move_selected(self, step: int):
+        """Move the selected command one line up or down.
+
+        The same structural rules as dragging apply: a Show Choices line
+        brings its whole block, and its When / Branch End lines cannot move
+        on their own. Stepping past a When or Branch End line moves the
+        command into the neighbouring branch, or out of the block, the way
+        RPG Maker does; a command never lands between a Show Choices line and
+        its first When line, where it would belong to no branch."""
         idx = self._selected_cmd_idx()
-        if idx < 0 or idx >= len(self._cmd_tuples) - 1:
+        if idx < 0 or idx >= len(self._cmd_tuples):
             return
-        self._cmd_tuples[idx], self._cmd_tuples[idx + 1] = (
-            self._cmd_tuples[idx + 1], self._cmd_tuples[idx])
-        self._refresh_item(idx)
-        self._refresh_item(idx + 1)
-        self._cmd_list.setCurrentRow(idx + 1)
-        self._reindent_list()
+        rows = self._draggable_rows([idx])
+        if not rows:
+            return
+        start, end = rows[0], rows[-1]
+        cmds = list(self._cmd_tuples)
+        block = cmds[start:end + 1]
+        rest = cmds[:start] + cmds[end + 1:]
+
+        def _head(i):
+            c = rest[i] if 0 <= i < len(rest) else None
+            return c[0] if c else None
+
+        if step < 0:
+            pos = start - 1
+            if pos < 0:
+                return
+            if _head(pos - 1) in _CHOICE_OPENERS:
+                pos -= 1            # over the Show Choices line, out above
+        else:
+            pos = start + 1
+            if pos > len(rest):
+                return
+            if _head(pos - 1) in _CHOICE_OPENERS and _head(pos) in _CHOICE_ARMS:
+                pos += 1            # into the first branch of the block below
+        new = rest[:pos] + block + rest[pos:]
+        if new == cmds:
+            return
+        self._push_undo()
+        self._rebuild_cmd_list(new)
+        self._cmd_list.setCurrentRow(pos)
+        for r in range(pos, pos + len(block)):
+            item = self._cmd_list.item(r)
+            if item is not None:
+                item.setSelected(True)
         self._mark_dirty()
 
     def _on_duplicate(self):
@@ -16581,7 +17273,8 @@ class EventEditorTab(QWidget):
                    'call_if_eq', 'call_if_ne', 'call_if_lt',
                    'call_if_ge', 'call_if_le', 'call_if_gt',
                    'goto_if_set', 'goto_if_unset',
-                   'call_if_set', 'call_if_unset') and len(cmd_tuple) > 1:
+                   'call_if_set', 'call_if_unset',
+                   *_TRAINER_CHECKS) and len(cmd_tuple) > 1:
             if len(cmd_tuple) == 2:
                 parts = str(cmd_tuple[1]).split(',')
                 return parts[-1].strip() if parts else None
@@ -16852,8 +17545,18 @@ class EventEditorTab(QWidget):
                 f'{"they live" if len(dropped) > 1 else "it lives"} in its own '
                 f'file, and the "call" line already runs it.')
 
+    def _whole_block_rows(self, rows: list) -> list:
+        """The selected rows, widened so no choice block is cut in half: a
+        Show Choices, When or Branch End line brings its whole block, as
+        Delete does. Half a block on the clipboard pastes as a page that no
+        longer says which commands belong to which answer."""
+        out: set = set()
+        for r in rows:
+            out.update(self._delete_span(r))
+        return sorted(out)
+
     def _on_copy(self):
-        rows = self._selected_cmd_rows()
+        rows = self._whole_block_rows(self._selected_cmd_rows())
         if not rows:
             return
         cmds, dropped = self._strip_shared_sections(
@@ -16865,7 +17568,7 @@ class EventEditorTab(QWidget):
         self._say_shared_left_out(dropped, 'copied')
 
     def _on_cut(self):
-        rows = self._selected_cmd_rows()
+        rows = self._whole_block_rows(self._selected_cmd_rows())
         if not rows:
             return
         cmds, dropped = self._strip_shared_sections(
@@ -16939,7 +17642,7 @@ class EventEditorTab(QWidget):
 
         self._push_undo()
         idx = self._selected_cmd_idx()
-        insert_at = idx + 1 if idx >= 0 else len(self._cmd_tuples)
+        insert_at = self._insert_at(idx)
         for i, cmd in enumerate(pasted):
             self._add_list_item(cmd, insert_at + i)
         self._cmd_list.setCurrentRow(insert_at + len(pasted) - 1)
@@ -17409,7 +18112,7 @@ class EventEditorTab(QWidget):
         Returns None when the event has nothing to render.
         """
         from eventide.backend.eventide_utils import (
-            _BRAILLE_PREFIX, _render_label_block)
+            _BRAILLE_PREFIX, _render_label_block, _text_for_game)
 
         self._collect_current()
         # A Raw Page's truth is the file, not a re-render — showing what
@@ -17439,7 +18142,9 @@ class EventEditorTab(QWidget):
 
         text_lines: list[str] = []
         for tlabel in render_texts:
-            content = self._texts.get(tlabel, render_texts.get(tlabel, ''))
+            content = _text_for_game(
+                self._texts.get(tlabel, render_texts.get(tlabel, '')),
+                self._map_dir)
             braille = content.startswith(_BRAILLE_PREFIX)
             if braille:
                 content = content[len(_BRAILLE_PREFIX):]
@@ -18020,7 +18725,8 @@ class EventEditorTab(QWidget):
             if len(cmd_tuple) > 3 and str(cmd_tuple[3]).strip() == old:
                 return (*cmd_tuple[:3], new)
         # conditional flag — target is [2]
-        if cmd in ('goto_if_set', 'goto_if_unset', 'call_if_set', 'call_if_unset'):
+        if cmd in ('goto_if_set', 'goto_if_unset', 'call_if_set',
+                   'call_if_unset', *_TRAINER_CHECKS):
             if len(cmd_tuple) > 2 and str(cmd_tuple[2]).strip() == old:
                 return (cmd, cmd_tuple[1], new)
         return cmd_tuple
@@ -19368,6 +20074,12 @@ class EventEditorTab(QWidget):
             self._mw.log_message(
                 f'Event Editor: "{name}" is a reserved no-script name — pick another.')
             return ''
+        self._assign_script_name(obj, name)
+        return name
+
+    def _assign_script_name(self, obj, name: str) -> None:
+        """Point the selected, scriptless event *obj* at a new script *name*,
+        with one empty page under it."""
         obj['script'] = name
         # Give it an empty page under the new name so it's immediately usable
         # (and shows the name, not NULL) even if the user skips the template
@@ -19379,7 +20091,61 @@ class EventEditorTab(QWidget):
         self.script_edit.setText(name)
         self._refresh_current_object()
         self._mark_dirty()
-        return name
+
+    def add_trainer_battle_to_person(self, map_name: str, object_index: int,
+                                     trainer_const: str,
+                                     texts: dict) -> tuple[bool, str]:
+        """Give a person on *map_name* a battle with *trainer_const*.
+
+        Used by the Trainer editor's "Add battle dialogue…" button. It is the
+        same thing as selecting the person here and choosing New Script >
+        NPC Scripts > Trainer, with the trainer and the words already chosen.
+        Nothing is written to disk: the map is saved by the normal Save.
+
+        Refuses, changing nothing, when another map has unsaved changes here
+        (loading this one would throw them away), or when the person is gone
+        or already has a script (the template would replace it).
+        Returns ``(done, message for the user)``.
+        """
+        if not self._root_dir:
+            return False, 'EVENTide has no project open.'
+        map_dir = self._root_dir / 'data' / 'maps' / map_name
+        if not (map_dir / 'map.json').is_file():
+            return False, f'The map {map_name} was not found.'
+        current = self._map_dir.name if self._map_dir else ''
+        if current != map_name:
+            if self.has_unsaved_changes():
+                return False, (
+                    f'EVENTide has unsaved changes on {current or "a map"}. '
+                    f'Save them (or undo them) first, then try again — '
+                    f'opening {map_name} now would throw them away.')
+            self._load_map(map_dir)
+            if not self._map_dir or self._map_dir.name != map_name:
+                return False, f'EVENTide could not open {map_name}.'
+            self.event_shown.emit(self._current_map or '')
+        if not (0 <= object_index < len(self._objects)):
+            return False, 'That person is no longer on the map.'
+        obj = self._objects[object_index]
+        if (obj.get('_event_type') != 'object'
+                or obj.get('type', 'object') != 'object'):
+            return False, 'That person is no longer on the map.'
+        if not _is_no_script(obj.get('script')):
+            return False, (
+                f'That person already runs {obj.get("script")}. Pick someone '
+                f'with no script, or add the battle in EVENTide yourself.')
+        if obj.get('graphics_id') in (
+                'OBJ_EVENT_GFX_ITEM_BALL', 'OBJ_EVENT_GFX_CUT_TREE',
+                'OBJ_EVENT_GFX_PUSHABLE_BOULDER',
+                'OBJ_EVENT_GFX_ROCK_SMASH_ROCK'):
+            return False, 'That is a field object, not a person.'
+        self.obj_combo.setCurrentIndex(object_index)
+        if self._current_obj_idx != object_index:
+            return False, 'EVENTide could not select that person.'
+        script = self._suggest_script_name(obj)
+        self._assign_script_name(obj, script)
+        self._create_npc_trainer(obj, script, trainer_const=trainer_const,
+                                 texts=texts)
+        return True, f'{trainer_const} now battles from {script} on {map_name}.'
 
     def _on_new_npc_script(self):
         """Show a menu of script templates organized by category."""
@@ -19798,9 +20564,26 @@ class EventEditorTab(QWidget):
         pages = obj.get('_pages', [])
         if not (0 <= self._current_page_idx < len(pages)):
             return
+        page_cmds = [c for c in pages[self._current_page_idx].get(
+            'commands', []) if c]
+        # A Label row is left out unless the template itself jumps to it.
+        # Show Choices blocks are stored as jumps to their branch labels;
+        # dropping those labels (as every Label row used to be) saved a
+        # template whose blocks could not be rebuilt and whose jumps went
+        # nowhere, so using it broke the build. The blocks get fresh
+        # branch names each time the template is used.
+        targets = set()
+        for c in page_cmds:
+            try:
+                tgt = self._extract_goto_target(c)
+            except Exception:
+                tgt = None
+            if tgt:
+                targets.add(str(tgt))
         cmds = self._own_template_texts(
-            c for c in pages[self._current_page_idx].get('commands', [])
-            if c and c[0] != '_label_marker')
+            c for c in page_cmds
+            if c[0] != '_label_marker'
+            or (len(c) > 1 and str(c[1]) in targets))
         if not cmds:
             QMessageBox.information(
                 self, 'Save Template',
@@ -20115,7 +20898,7 @@ class EventEditorTab(QWidget):
         cmds = forget_choice_labels(resugar_choices(cmds))
 
         idx = self._selected_cmd_idx()
-        insert_at = idx + 1 if idx >= 0 else len(self._cmd_tuples)
+        insert_at = self._insert_at(idx)
         dropped_end = False
         if (insert_at < len(self._cmd_tuples) and cmds
                 and cmds[-1] and cmds[-1][0] == 'end'):
@@ -20390,10 +21173,43 @@ class EventEditorTab(QWidget):
         parts = const.replace('TRAINER_', '').split('_')
         return parts[-1].title() if parts else 'Trainer'
 
-    def _create_npc_trainer(self, obj, script):
-        """Trainer NPC — pick from PorySuite's trainer list, auto-scaffold everything."""
+    def _trainer_text_labels(self, trainer_const: str, data: dict) -> tuple:
+        """``(intro, defeat, post)`` text labels for a new battle on this map,
+        none of which the map or the project's shared text already uses.
+
+        The name part is the trainer's name with anything a label cannot
+        hold removed ("Lil & Ian" -> LilIan). A taken set gets a number
+        (``..._Text_Ian2Intro``) instead of overwriting another battle's words.
+        """
+        name = re.sub(r'[^A-Za-z0-9]', '',
+                      self._trainer_display_name(trainer_const, data))
+        if not name or name[0].isdigit():
+            name = 'Trainer' + name
+        prefix = self._map_dir.name if self._map_dir else 'Map'
+        taken = self._taken_labels() | set(self._texts or {})
+        n, tail = 1, ''
+        while True:
+            labels = tuple(f'{prefix}_Text_{name}{tail}{kind}'
+                           for kind in ('Intro', 'Defeat', 'PostBattle'))
+            if not any(lbl in taken for lbl in labels):
+                return labels
+            n += 1
+            tail = str(n)
+
+    def _create_npc_trainer(self, obj, script, trainer_const: str = '',
+                            texts: dict | None = None):
+        """Trainer NPC — pick from PorySuite's trainer list, auto-scaffold everything.
+
+        *trainer_const* and *texts* (``{'intro', 'defeat', 'post'}``) come
+        from the Trainer editor's "Add battle dialogue…"; without them the
+        trainer is picked here and the words are placeholders.
+        """
         # Load PorySuite trainer data for the picker
         ps_trainers = self._load_porysuite_trainers()
+        if trainer_const:
+            self._fill_npc_trainer(obj, script, trainer_const, ps_trainers,
+                                   texts or {})
+            return
 
         # Build a picker dialog with trainer names
         from PyQt6.QtWidgets import QDialog, QDialogButtonBox
@@ -20435,33 +21251,32 @@ class EventEditorTab(QWidget):
         trainer_const = trainer_picker.selected_constant()
         if not trainer_const:
             return
+        self._fill_npc_trainer(obj, script, trainer_const, ps_trainers, {})
 
-        # Get a short name for label naming from PorySuite's data
+    def _fill_npc_trainer(self, obj, script, trainer_const: str,
+                          ps_trainers: dict, texts: dict):
+        """Write the Trainer template's page and texts for *trainer_const*."""
         trainer_data = ps_trainers.get(trainer_const, {})
-        short_name = self._trainer_display_name(trainer_const, trainer_data)
-
-        # Build map-specific text labels
-        map_name = self._map_dir.name if self._map_dir else 'Map'
-        intro_label = f'{map_name}_Text_{short_name}Intro'
-        defeat_label = f'{map_name}_Text_{short_name}Defeat'
-        post_label = f'{map_name}_Text_{short_name}PostBattle'
+        intro_label, defeat_label, post_label = self._trainer_text_labels(
+            trainer_const, trainer_data)
 
         # Get trainer class for flavor text
         cls = trainer_data.get('trainerClass', '')
         cls_display = cls.replace('TRAINER_CLASS_', '').replace('_', ' ').title()
-        name_display = short_name
+        name_display = self._trainer_display_name(trainer_const, trainer_data)
 
-        self._register_text(intro_label,
-                            f"I'm {cls_display} {name_display}!\\nReady to battle!$")
-        self._register_text(defeat_label,
-                            f"You beat me...$")
-        self._register_text(post_label,
-                            f"That was a good battle!$")
+        intro = texts.get('intro') or (
+            f"I'm {cls_display} {name_display}!\\nReady to battle!$")
+        defeat = texts.get('defeat') or 'You beat me...$'
+        post = texts.get('post') or 'That was a good battle!$'
+        self._register_text(intro_label, intro)
+        self._register_text(defeat_label, defeat)
+        self._register_text(post_label, post)
 
         cmds = [
             ('trainerbattle_single',
              f'{trainer_const}, {intro_label}, {defeat_label}'),
-            ('message', post_label, 'That was a good battle!$', 'MSGBOX_AUTOCLOSE'),
+            ('message', post_label, post, 'MSGBOX_AUTOCLOSE'),
             ('end',),
         ]
         obj['_pages'] = [{'commands': cmds, '_label': script,
@@ -21379,12 +22194,17 @@ class EventEditorTab(QWidget):
         `msgbox "hi, there", TYPE` makes gas split on the comma and die with
         "too many positional arguments". So a message must always compile to
         `msgbox <Label>, TYPE` with the text living in text.inc as a .string.
+
+        A message nobody typed into yet (Show Message adds a blank row) gets a
+        label too, holding an empty text: `msgbox ""` reaches the assembler as
+        a missing value and stops the build.
         """
         if not self._map_dir:
             return
         map_name = self._map_dir.name
         used = set(self._texts.keys())
         counter = 0
+        blank: list = []
 
         def _next_label():
             nonlocal counter
@@ -21406,16 +22226,24 @@ class EventEditorTab(QWidget):
                     render = ct[4] if len(ct) > 4 else 'normal'
                     # braille already forces a label; only plain inline text
                     # with no label needs materialising.
-                    if label or not text or render == 'braille':
+                    if label or render == 'braille':
                         continue
                     lbl = _next_label()
+                    if not text:
+                        text = '$'
+                        blank.append(obj.get('script') or 'an event')
                     self._texts[lbl] = text
                     self._local_text_labels.add(lbl)
                     new = list(ct)
                     while len(new) < 4:
                         new.append('' if len(new) != 1 else None)
                     new[1] = lbl
+                    new[2] = text
                     cmds[i] = tuple(new)
+        for script in blank:
+            self._mw.log_message(
+                f'Event Editor: {script} has a message with no text. The game '
+                f'will show an empty box there. Type its text, or delete it.')
 
     def _scene_suffix(self, local_id: str, page_idx: int) -> str:
         """A stable, valid-C-identifier suffix for an NPC-state Set script."""
@@ -21786,7 +22614,9 @@ class EventEditorTab(QWidget):
                     # faceplayer's turn, so the NPC faces wrong on that page.
                     # (A later DEFAULT page is neither: its commands are
                     # written untouched under its own label.)
-                    all_cmds = self._strip_leading_preamble(all_cmds)
+                    all_cmds = self._strip_leading_preamble(
+                        all_cmds, self._leading_preamble(
+                            (first_default or {}).get('commands')))
 
                 # Split on _label_marker boundaries
                 current_label = page_label
@@ -22039,13 +22869,23 @@ class EventEditorTab(QWidget):
             map_json = self._map_dir / 'map.json'
             # Written to a sibling file and swapped in, so a failure midway
             # (full disk, crash) can never leave a truncated map.json next
-            # to an already-updated scripts.inc.
-            map_json_tmp = self._map_dir / 'map.json.tmp'
-            with map_json_tmp.open('w', encoding='utf-8', newline='\n') as fh:
-                json.dump(self._map_data, fh, indent=2)
-                fh.write('\n')
-            os.replace(map_json_tmp, map_json)
-            self._note_own_write(map_json)
+            # to an already-updated scripts.inc. write_file_atomically also
+            # retries a replace Windows briefly refuses, and removes the
+            # .tmp when it fails for good (a failed save used to leave
+            # map.json.tmp in the map folder).
+            new_json = json.dumps(self._map_data, indent=2) + '\n'
+            try:
+                same = map_json.read_bytes() == new_json.encode('utf-8')
+            except OSError:
+                same = False
+            if not same:
+                # An unchanged map.json is not rewritten: nothing to gain,
+                # and every replace is a chance for another program holding
+                # the file to make the save fail.
+                from eventide.backend.eventide_utils import (
+                    write_file_atomically)
+                write_file_atomically(map_json, new_json)
+                self._note_own_write(map_json)
 
             # Remove the script blocks of any events the user DELETED this
             # session (write_scripts_inc preserves unmanaged blocks, so they'd

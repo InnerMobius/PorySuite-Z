@@ -228,7 +228,7 @@ def _species_window(names, on_screen=None):
             (dirty, k.get("match_value"))))
     win.sectionDirtyChanged = types.SimpleNamespace(
         emit=lambda *a: win.marked.append(a))
-    _bind(win, "_show_species_name", "_apply_species_name_only",
+    _bind(win, "_relabel_evo_species", "_show_species_name", "_apply_species_name_only",
           "_staged_rename_for", "_cancel_staged_rename")
     return win, svc, memory
 
@@ -1027,7 +1027,7 @@ def test_a_pokemon_name_only_change_end_to_end(monkeypatch, prompts,
     win.ui.species_name.setText("TEST")
     win._mark_list_item_dirty = lambda *a, **k: None
     win.sectionDirtyChanged = types.SimpleNamespace(emit=lambda *a: None)
-    _bind(win, "_show_species_name", "_apply_species_name_only",
+    _bind(win, "_relabel_evo_species", "_show_species_name", "_apply_species_name_only",
           "_staged_rename_for", "_cancel_staged_rename")
 
     _user(monkeypatch, name="Test")

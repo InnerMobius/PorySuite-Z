@@ -1526,9 +1526,9 @@ class GraphicsTabWidget(QWidget):
         self._import_set_btn.setToolTip(
             "Import an artist's normal + shiny PNGs at once. The normal sprite's "
             "pixels become the shared sprite; the shiny palette is auto-mapped "
-            "from the shiny PNG pixel-for-pixel, so BOTH display exactly as "
-            "drawn — even when the normal and shiny PNGs were indexed separately "
-            "and their palettes don't line up.")
+            "from the shiny PNG pixel-for-pixel, even when the PNGs were indexed "
+            "separately and their palettes don't line up. The palette always "
+            "comes from the front normal sprite; the back is matched to it.")
         self._import_set_btn.clicked.connect(self._import_sprite_set)
         left.addWidget(self._import_set_btn)
 
@@ -2649,7 +2649,8 @@ class GraphicsTabWidget(QWidget):
         warn = result.get("warnings") or []
         msg = ("Imported the sprite set. The normal sprite reproduces your "
                "normal PNG, and the shiny palette was auto-mapped so the SAME "
-               "sprite reproduces your shiny PNG — both display as drawn.\n\n"
+               "sprite reproduces your shiny PNG. The palette is the front "
+               "normal sprite's; the back was matched to it.\n\n"
                "Toggle Preview Shiny to check, then File → Save.")
         if warn:
             msg += "\n\nNotes:\n• " + "\n• ".join(warn)

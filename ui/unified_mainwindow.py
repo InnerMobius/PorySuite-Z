@@ -1086,6 +1086,8 @@ class UnifiedMainWindow(QMainWindow):
                 porysuite_main.update_tree_pokemon()
             finally:
                 porysuite_main._ps_suppress_dirty = False
+            # The disconnect above also drops the cry-on-select listener.
+            porysuite_main._on_species_picked()
         ps_ui.tree_pokemon.itemSelectionChanged.connect(_wrapped_species_changed)
 
         # ── Wire stacked widget page changes to PorySuite's save/load logic ──
@@ -1142,6 +1144,8 @@ class UnifiedMainWindow(QMainWindow):
         if hasattr(porysuite_main, 'trainers_editor'):
             porysuite_main.trainers_editor.setup_battle_requested.connect(
                 self._on_jump_to_event_editor)
+            porysuite_main.trainers_editor.add_battle_dialogue_requested.connect(
+                self._on_add_trainer_battle)
         # Event Editor → Trainer tab (right-click "Edit Trainer Party")
         eventide_main.event_editor_tab.jump_to_trainer.connect(
             self._on_jump_to_trainer)
@@ -1554,13 +1558,31 @@ class UnifiedMainWindow(QMainWindow):
         saved_porysuite = False
         saved_eventide = False
 
+        # Overworld renames go LAST, after every editor has written its files
+        # under the old names. Taken now because an editor's save can reload
+        # the overworld tab, which would forget them.
+        ow_tab = getattr(self._porysuite_window, 'overworld_graphics_tab', None)
+        ow_renames = ow_tab.take_staged_renames() if ow_tab else ([], False)
+
+        # Constant renames wait too, until every editor that writes map scripts
+        # has saved. Run inside update_save(), they changed files the Event
+        # and Shop editors then wrote back with the old names.
+        try:
+            defer_renames = (self._porysuite_window.source_data
+                             .refactor_service.staged_rename_count() > 0)
+        except AttributeError:      # no project loaded
+            defer_renames = False
+
         # Save PorySuite data — always attempt if a project is loaded.
         # The dirty flag can fall out of sync with suppress-dirty wrappers,
         # so we rely on update_save()'s own internal checks instead of
         # gating on isWindowModified().
         if self._porysuite_window:
             try:
-                self._porysuite_window.update_save()
+                if defer_renames:
+                    self._porysuite_window.update_save(defer_renames=True)
+                else:
+                    self._porysuite_window.update_save()
                 # update_save() swallows per-editor problems so one bad editor
                 # cannot abort the rest. The Items flush records its failures
                 # instead of discarding them, so a failed item or icon write
@@ -1731,6 +1753,39 @@ class UnifiedMainWindow(QMainWindow):
         elif _lab_dirty is False and hasattr(self, "_label_manager"):
             outcome.nothing_to_save("Label Manager")
 
+        # Save Shop Editor (rewrites .2byte item lists in map scripts.inc)
+        saved_shops = False
+        _shop_dirty = (self._editor_dirty(
+            "Shop Editor", self._shop_editor.has_unsaved_changes, outcome)
+            if hasattr(self, '_shop_editor') else False)
+        if _shop_dirty:
+            try:
+                ok, errs = self._shop_editor.flush_to_disk()
+                if ok > 0:
+                    saved_shops = True
+                    self.log_message(f"Saved {ok} shop(s)")
+                if errs:
+                    self.log_message(f"Shop save errors: {', '.join(errs)}")
+                if errs and ok > 0:
+                    outcome.partial("Shop Editor", "; ".join(errs))
+                elif errs:
+                    outcome.failed("Shop Editor", "; ".join(errs))
+                else:
+                    outcome.saved("Shop Editor")
+            except Exception as e:
+                outcome.failed("Shop Editor", str(e))
+                self.log_message(f"Error saving shops: {e}")
+        elif _shop_dirty is False and hasattr(self, '_shop_editor'):
+            outcome.nothing_to_save("Shop Editor")
+        # Same partial-save trap as the tilesets dot above: `saved_shops` is
+        # True when ANY shop was written, so a partial save would have cleared
+        # the dot with shops still unsaved.
+        if saved_shops and outcome.may_clear_dirty("Shop Editor"):
+            self.set_page_dirty("shops", False)
+
+        if defer_renames:
+            self._apply_constant_renames(outcome)
+
         # Save Sound Editor data (voicegroups + song table when modified)
         saved_sound = False
         if hasattr(self, '_sound_editor'):
@@ -1882,36 +1937,6 @@ class UnifiedMainWindow(QMainWindow):
         if _tiles_clean and (saved_tilemap or saved_tile_anim or _tm_now_clean):
             self.set_page_dirty("tilesets", False)
 
-        # Save Shop Editor (rewrites .2byte item lists in map scripts.inc)
-        saved_shops = False
-        _shop_dirty = (self._editor_dirty(
-            "Shop Editor", self._shop_editor.has_unsaved_changes, outcome)
-            if hasattr(self, '_shop_editor') else False)
-        if _shop_dirty:
-            try:
-                ok, errs = self._shop_editor.flush_to_disk()
-                if ok > 0:
-                    saved_shops = True
-                    self.log_message(f"Saved {ok} shop(s)")
-                if errs:
-                    self.log_message(f"Shop save errors: {', '.join(errs)}")
-                if errs and ok > 0:
-                    outcome.partial("Shop Editor", "; ".join(errs))
-                elif errs:
-                    outcome.failed("Shop Editor", "; ".join(errs))
-                else:
-                    outcome.saved("Shop Editor")
-            except Exception as e:
-                outcome.failed("Shop Editor", str(e))
-                self.log_message(f"Error saving shops: {e}")
-        elif _shop_dirty is False and hasattr(self, '_shop_editor'):
-            outcome.nothing_to_save("Shop Editor")
-        # Same partial-save trap as the tilesets dot above: `saved_shops` is
-        # True when ANY shop was written, so a partial save would have cleared
-        # the dot with shops still unsaved.
-        if saved_shops and outcome.may_clear_dirty("Shop Editor"):
-            self.set_page_dirty("shops", False)
-
         if outcome.may_clear_dirty("Label Manager"):
             self.set_page_dirty("labels", False)
 
@@ -1923,6 +1948,11 @@ class UnifiedMainWindow(QMainWindow):
             except Exception as e:
                 outcome.failed("Project plugins", str(e))
                 self.log_message(f"Error saving project plugin editors: {e}")
+
+        renamed_overworlds = False
+        if ow_renames[0]:
+            renamed_overworlds = self._apply_overworld_renames(
+                ow_tab, ow_renames, outcome)
 
         # Clear the window-modified flag only when nothing FAILED. It used to
         # be cleared unconditionally, with the comment below as the reason —
@@ -1956,6 +1986,9 @@ class UnifiedMainWindow(QMainWindow):
         else:
             self.statusBar().showMessage("Nothing to save.", 2000)
 
+        if renamed_overworlds:
+            self._reload_after_overworld_rename()
+
         # The answer a destructive caller needs. `all_ok()` is True for an
         # editor that had nothing to save, which is right here: there is
         # nothing left in memory to lose. An EMPTY outcome also reports True,
@@ -1964,6 +1997,125 @@ class UnifiedMainWindow(QMainWindow):
         # correct. Said out loud because "nothing was recorded" and
         # "everything succeeded" must never be confused by accident.
         return outcome.all_ok()
+
+    def _apply_constant_renames(self, outcome) -> None:
+        """Write the staged constant renames. Only runs when every editor so
+        far saved: one that did not still holds the old name and would write
+        it back later. Anything not applied stays staged."""
+        name = "Constant rename"
+        ps = self._porysuite_window
+        applied = []
+        if outcome.any_failed():
+            outcome.failed(name, "waiting until everything else has saved")
+        else:
+            try:
+                applied = ps.apply_deferred_renames()
+                problems = list(getattr(ps, "_write_failures", []) or [])
+                if problems:
+                    outcome.failed(name, "; ".join(problems))
+                else:
+                    outcome.saved(name)
+            except Exception as e:
+                outcome.failed(name, str(e))
+                self.log_message(f"Error applying the renames: {e}")
+        if outcome.state(name) == "failed":
+            ps.setWindowModified(True)
+            self.setWindowModified(True)
+        if applied:
+            self._reload_after_constant_rename()
+
+    def _reload_after_constant_rename(self) -> None:
+        """Re-read what the other editors loaded under the old names. Nothing
+        unsaved is lost: renames are only applied once these have saved."""
+        steps = []
+        if hasattr(self, "project_data"):
+            pd = self.project_data
+            # The rename reload made a new data manager.
+            pd.attach_source_data(self._porysuite_window.source_data)
+            # One signal refreshes EVENTide's lists for every kind.
+            steps.append(("EVENTide's lists", pd.notify_trainers_changed))
+        if self._eventide_window:
+            eet = self._eventide_window.event_editor_tab
+            steps.append(("The Event Editor",
+                          lambda: eet.reload_current_map(force=True)))
+        shops = getattr(self, "_shop_editor", None)
+        if shops is not None and getattr(shops, "_project_root", ""):
+            def _shops():
+                if hasattr(self, "project_data"):
+                    shops.set_item_names(self.project_data.get_items_list())
+                shops.load()
+            steps.append(("The Shop editor", _shops))
+        for name, step in steps:
+            try:
+                step()
+            except Exception as e:
+                self.log_message(
+                    f"{name} may still show the old names; press F5 to "
+                    f"reload: {e}")
+
+    def _apply_overworld_renames(self, ow_tab, staged: tuple, outcome) -> bool:
+        """Write the staged overworld renames. Only runs when every editor
+        saved: one that did not still holds the old name and would write it
+        back later. Anything not applied stays staged."""
+        name = "Overworld rename"
+        if outcome.any_failed():
+            outcome.failed(name, "waiting until everything else has saved")
+        else:
+            try:
+                from core.overworld_rename import apply_plan, build_plan
+                root = self.project_info.get("dir", "")
+                plan = build_plan(root, staged[0], staged[1])
+                if plan.problems:
+                    outcome.failed(name, " ".join(plan.problems))
+                else:
+                    apply_plan(root, plan)
+                    outcome.saved(name)
+                    self.log_message(
+                        f"Renamed {len(plan.overworlds)} overworld(s): "
+                        f"{len(plan.edits)} file(s) updated, "
+                        f"{len(plan.files)} renamed.")
+                    return True
+            except Exception as e:
+                outcome.failed(name, str(e))
+                self.log_message(f"Error renaming overworlds: {e}")
+        ow_tab.restore_staged_renames(staged)
+        self.set_page_dirty("overworld", True)
+        self.setWindowModified(True)
+        return False
+
+    def _reload_after_overworld_rename(self) -> None:
+        """Reload only what shows an overworld's name: the Overworld and Fame
+        Checker tabs, EVENTide, and project plugins (which may).
+
+        Not the full F5 refresh: that re-reads every song, creature, trainer
+        and battle animation, about twenty seconds in which the window is
+        frozen, and none of them can hold an overworld name. Nothing unsaved
+        is lost: a rename is only applied when every editor has saved."""
+        from core.sprite_palette_bus import CAT_OVERWORLD, get_bus
+        from ui.overworld_graphics_tab import clear_overworld_cache
+        root = self.project_info.get("dir", "")
+        get_bus().forget_category(CAT_OVERWORLD)
+        clear_overworld_cache()
+        steps = [
+            ("Overworld GFX", lambda:
+                self._porysuite_window.overworld_graphics_tab.load(root)),
+            ("Fame Checker", lambda:
+                self._porysuite_window._sync_fame_checker_tab(root)),
+        ]
+        ev = self._eventide_window
+        if ev and ev.project_info:
+            steps.append(("EVENTide", lambda: ev.load_data(ev.project_info)))
+        if getattr(self, "_plugin_host", None) is not None:
+            steps.append(("Project plugins", self._plugin_host.reload))
+        for name, step in steps:
+            try:
+                step()
+            except Exception as e:
+                self.log_message(
+                    f"{name} still shows the old overworld names; press F5 "
+                    f"to reload it: {e}")
+        for section in ("overworld", "events", "maps", "regionmap"):
+            self.set_page_dirty(section, False)
 
     def _report_save_outcome(self, outcome) -> None:
         """Show ONE dialog naming what saved and what did not.
@@ -2990,6 +3142,27 @@ class UnifiedMainWindow(QMainWindow):
             self.statusBar().showMessage(
                 f'{trainer_const} is not on a map yet — add a trainerbattle '
                 f'command to an NPC.', 8000)
+
+    def _on_add_trainer_battle(self, trainer_const: str, map_name: str,
+                               person: int, texts: dict):
+        """Trainer editor "Add battle dialogue…": EVENTide gives the chosen
+        person its Trainer template for this trainer (in memory; written by
+        Save), and the Trainer editor is told how it went. The user stays on
+        the Trainer editor."""
+        editor = self.sender()
+        ev = self._eventide_window
+        eet = getattr(ev, 'event_editor_tab', None) if ev else None
+        if eet is None:
+            ok, msg = False, 'EVENTide is not loaded.'
+        else:
+            try:
+                ok, msg = eet.add_trainer_battle_to_person(
+                    map_name, person, trainer_const, texts)
+            except Exception as e:
+                ok, msg = False, f'EVENTide could not add the battle: {e}'
+        self.log_message(f'Add battle dialogue ({trainer_const}): {msg}')
+        if editor is not None and hasattr(editor, 'battle_dialogue_added'):
+            editor.battle_dialogue_added(trainer_const, ok, msg)
 
     def _on_jump_to_shop_script(self, map_name: str, mart_label: str):
         """Jump to EVENTide for a shop ("Open in EVENTide" in the Shop Editor).

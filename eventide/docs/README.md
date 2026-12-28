@@ -64,7 +64,7 @@ The centrepiece. A visual script editor modeled after RPG Maker XP's event edito
 ### Event pages
 
 **NPCs and signs.** One page has no conditions: the **Default page**, which runs when no other page matches.
-Every other page carries flag or variable conditions. When the player talks to the event, the condition pages
+Every other page carries flag, variable or trainer conditions. When the player talks to the event, the condition pages
 are checked in tab order and the first one whose conditions all match runs. The default page is the fallback.
 
 - **Drag a condition tab left or right to change the check order.** Tab order is check order, and it survives
@@ -75,6 +75,16 @@ are checked in tab order and the first one whose conditions all match runs. The 
 - **A flag or variable typed by hand is matched to the project's real constant.** Typing `402C` or `0x402c`
   saves `VAR_0x402C`, spelled the way the header spells it. Text that is not a usable name gets an amber
   warning naming the field.
+
+**Trainers.** Tick **Trainer** in Conditions to make a page depend on whether a trainer **is beaten** or **is NOT
+beaten**; **+ Add condition** requires several at once. This map's trainers are listed first. It works on walking
+triggers too, for a guard who turns the player back until a battle is won. A trainer who spots the player from a
+distance cannot have condition pages, and the editor warns when one does.
+
+A trainer's own script has tabs above the command list: **First battle**, **After they're beaten**, **Rematch**
+(and **Right after winning** when the battle has one). **Whole script** shows every line. The tabs only change what
+is on screen; the script stays in one piece, as the game needs. **Movement** is one setting for the whole event, so the
+beaten and rematch tabs carry a note saying what the game does with it.
 
 **Walking triggers.** A trigger's pages are **stages**: each page is its own trigger on the same tile, armed by
 a different value of one variable. This is the engine's own mechanism (stock FireRed uses it in Oak's Lab and
@@ -349,6 +359,10 @@ the `HEAL_LOCATION_*` constants.
   `respawn_dir` (the way you face), those controls appear, each with an *Engine default* choice that
   leaves the value out of the entry. Any other value the template reads gets a plain text box. A stock
   project shows only the stock fields.
+- **Same tile as above**: when both maps are the same (a place that heals you on the spot), tick this and you reappear on the
+  place's own tile. There is then only one spot, so moving the heal marker in Porymap moves where you
+  reappear too. The first use adds that rule to the project's template. Shown only when the template
+  reads `respawn_x` / `respawn_y` in a way PorySuite recognises.
 - **Nothing you did not change is rewritten.** Values the dialog does not know, and every field you did
   not touch, are saved exactly as they were. An entry with no ID or no map, or two entries with the same
   ID, stop the save and are named.
@@ -359,8 +373,13 @@ the `HEAL_LOCATION_*` constants.
 ### Command list interaction
 - **Keyboard**: `Del` delete, `Ctrl+C` / `Ctrl+X` / `Ctrl+V` copy / cut / paste, `Ctrl+D` duplicate,
   `Alt+Up` / `Alt+Down` move, `Ctrl+Z` undo, `Ctrl+Shift+Z` (or `Ctrl+Y`) redo, `Ctrl+F` find.
-- **Select several commands** with Ctrl-click or Shift-click. Delete, Copy and Cut act on the whole selection;
-  structural rows (label markers, the inner When / Branch-End markers) are skipped rather than breaking a block.
+- **Select several commands** with Ctrl-click or Shift-click. Delete, Copy and Cut act on the whole selection.
+  A selected Show Choices, When or Branch End line brings its whole block, so half a block is never copied or left.
+- **Choices inside choices**: a Show Choices can go inside any answer's branch, as deep as you like, and the list
+  indents each level the way RPG Maker does. Selecting a Show Choices line and adding a command puts it in the first
+  answer. Move Up / Down moves a Show Choices line together with its whole block; When and Branch End lines stay
+  with their block, and a command stepped past one of them moves into the next branch or out of the block. No labels
+  to manage: each block gets its own on save, and a pasted copy gets new ones.
 - **Undo / redo**: 50 levels, covering add, edit, delete, duplicate, paste, move and drag-reorder. The history
   belongs to the page you are looking at and resets when you switch page, event or map.
 - **Drag-to-reorder**: InternalMove drag-drop

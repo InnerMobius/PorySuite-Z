@@ -26,6 +26,7 @@ not let a failing Items save stop the other editors from saving.
 
 import os
 import sys
+import types
 
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for _p in (_ROOT, os.path.join(_ROOT, "core"), os.path.join(_ROOT, "ui")):
@@ -75,14 +76,15 @@ def _stand(flush_raises=None, **kw):
         def __init__(self):
             self.items_editor = _Editor(**kw)
             self.logged = []
+            # MainWindow reports through logSignal. Never give this stand-in
+            # a log_message: MainWindow has none, and the one that used to be
+            # here hid a crash in every failure path (2026-12-27).
+            self.logSignal = types.SimpleNamespace(emit=self.logged.append)
             self._item_save_errors = []
 
         def save_items_table(self):
             if flush_raises is not None:
                 raise flush_raises
-
-        def log_message(self, m):
-            self.logged.append(m)
 
     return Stand()
 

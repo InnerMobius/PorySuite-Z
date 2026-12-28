@@ -1,5 +1,6 @@
 import os
 import bisect
+import contextlib
 import functools
 import json
 import re
@@ -345,6 +346,17 @@ def _non_build_files(folder: str) -> list[str]:
             if not name.lower().endswith(_BUILD_OUTPUT_EXTS):
                 out.append(os.path.relpath(os.path.join(dirpath, name), folder))
     return sorted(out)
+
+
+# Source files that can name a trainer but that the shared sweep does not look
+# in. A project may keep trainer scripts or battle macros in any of them.
+_TRAINER_EXTRA_SCAN = (
+    ("src",     {".inc", ".s", ".pory"}),
+    ("include", {".inc"}),
+    ("asm",     {".inc", ".s"}),
+)
+# What counts as source when looking for places a rename does not reach.
+_SOURCE_EXTS = (".c", ".h", ".inc", ".s", ".asm", ".pory")
 
 
 class RefactorService:
@@ -845,8 +857,25 @@ class RefactorService:
                         _app.processEvents()
         return preview
 
-    def _search_and_replace(self, old: str, new: str, preview_only: bool) -> List[PreviewEntry]:
+    @contextlib.contextmanager
+    def preview_session(self):
+        """While this is open, preview scans of the project are remembered.
+
+        For a Rename window: only the NEW name changes as the user types, so
+        the lines naming the old one are read from disk once and each letter
+        just re-words them. Closing it forgets them, so the scan made when the
+        rename is staged, and the one Save makes, always read the files."""
+        self._preview_hits = {}
+        try:
+            yield
+        finally:
+            self._preview_hits = None
+
+    def _search_and_replace(self, old: str, new: str, preview_only: bool,
+                            extra_scan: tuple = ()) -> List[PreviewEntry]:
         """Rewrite one token across the source tree, or report what it would do.
+
+        *extra_scan* adds (folder, extensions) pairs to the shared sweep.
 
         The preview and the write MUST use the same matcher. They did not
         before 2026-11-08 -- both were plain substring, and when the preview
@@ -854,9 +883,17 @@ class RefactorService:
         dialog described changes the save did not make. Both now go through
         :func:`_bounded`.
         """
+        # {(old, extra_scan): [(file, line number, line)]} during a
+        # preview_session, else None.
+        remembered = getattr(self, "_preview_hits", None) if preview_only else None
+        key = (old, repr(extra_scan))
+        if remembered is not None and key in remembered:
+            return [(rel, i, ln, _bounded_replace(old, new, ln))
+                    for rel, i, ln in remembered[key]]
         root = self.util.repo_root()
         preview: List[PreviewEntry] = []
         pat = _bounded(old)
+        needle = old.encode("utf-8")
         # Walk C/header files under src/ and include/, plus assembler/script
         # includes under data/ (maps, event scripts, etc.)
         scan_spec = [
@@ -876,6 +913,7 @@ class RefactorService:
             # .mk files at the project root reference graphics assets by
             # slug name (e.g. old_bulbasaur.4bpp in graphics_file_rules.mk).
             (".",       {".mk"}),
+            *extra_scan,
         ]
         try:
             from PyQt6.QtWidgets import QApplication
@@ -895,8 +933,18 @@ class RefactorService:
                     # Never rewrite map / region-map name data with a MON rename.
                     if _is_sweep_excluded_path(os.path.relpath(file_path, root)):
                         continue
+                    # Let Qt process events every 50 files so the UI stays responsive
+                    _file_count += 1
+                    if _app is not None and _file_count % 50 == 0:
+                        _app.processEvents()
                     if preview_only:
                         try:
+                            # Almost no file names it: rule those out unread
+                            # line by line.
+                            with open(file_path, "rb") as f:
+                                named = needle in f.read()
+                            if not named:
+                                continue
                             with open(file_path, "r", encoding="utf-8", errors="surrogateescape") as f:
                                 for i, ln in enumerate(f, 1):
                                     if pat.search(ln):
@@ -908,10 +956,8 @@ class RefactorService:
                             continue
                     else:
                         self._rename_in_file(file_path, old, new, preview)
-                    # Let Qt process events every 50 files so the UI stays responsive
-                    _file_count += 1
-                    if _app is not None and _file_count % 50 == 0:
-                        _app.processEvents()
+        if remembered is not None:
+            remembered[key] = [entry[:3] for entry in preview]
         return preview
 
     def _force_species_display_name(self, const: str, display: str) -> None:
@@ -1897,9 +1943,10 @@ class RefactorService:
 
         previews: List[PreviewEntry] = []
         # Collect preview hits for both the constant and the party symbol
-        previews.extend(self._search_and_replace(old_const, new_const, preview_only=True))
-        if old_party != new_party:
-            previews.extend(self._search_and_replace(old_party, new_party, preview_only=True))
+        for a, b in ((old_const, new_const), (old_party, new_party)):
+            if a != b:
+                previews.extend(self._search_and_replace(
+                    a, b, preview_only=True, extra_scan=_TRAINER_EXTRA_SCAN))
 
         if not preview:
             # Staged like every other rename. This used to call
@@ -1915,8 +1962,112 @@ class RefactorService:
 
         return previews
 
+    def rename_out_of_reach(self, old: str,
+                            previews: List[PreviewEntry]) -> List[Tuple[str, int]]:
+        """(file, line) of every source line naming *old* that is not in
+        *previews*, i.e. that the rename will not change. Reads only."""
+        root = self.util.repo_root()
+        covered = {(p[0], p[1]) for p in previews}
+        pat = _bounded(old)
+        left: List[Tuple[str, int]] = []
+        for dirpath, dirs, files in os.walk(root):
+            # Hidden folders (.git) and build output are not source.
+            dirs[:] = [d for d in dirs if not d.startswith(".")
+                       and not (dirpath == root and d.startswith("build"))]
+            for name in files:
+                if not name.endswith(_SOURCE_EXTS):
+                    continue
+                path = os.path.join(dirpath, name)
+                rel = os.path.relpath(path, root)
+                try:
+                    with open(path, encoding="utf-8", errors="replace") as fh:
+                        text = fh.read()
+                except OSError:
+                    continue
+                if old not in text:
+                    continue
+                left.extend((rel, i) for i, ln in enumerate(text.split("\n"), 1)
+                            if (rel, i) not in covered and pat.search(ln))
+        return left
+
+    def _apply_trainer_rename(self, op: dict) -> str:
+        """Write one staged trainer rename: all of it, or none of it.
+
+        Every file it changes is opened for writing first, so a read-only
+        file stops the rename before anything is written; an error part-way
+        puts the files already written back. Returns "" when it was applied,
+        otherwise what went wrong, in words for the user.
+        """
+        root = self.util.repo_root()
+        old, new = op["old"], op["new"]
+        old_party = op.get("old_party") or self._trainer_to_party_symbol(old)
+        new_party = op.get("new_party") or self._trainer_to_party_symbol(new)
+        pairs = [(a, b) for a, b in ((old, new), (old_party, new_party)) if a != b]
+        trainers_json = os.path.join(root, "src", "data", "trainers.json")
+
+        paths = {os.path.join(root, *rel.split("/")) for rel in _SWEEP_SKIP_JSON
+                 if not rel.endswith("rename_history.json")}
+        for a, b in pairs:
+            for entry in self._search_and_replace(
+                    a, b, preview_only=True, extra_scan=_TRAINER_EXTRA_SCAN):
+                paths.add(os.path.normpath(os.path.join(root, entry[0])))
+        originals: dict[str, bytes] = {}
+        blocked = []
+        for path in sorted(p for p in paths if os.path.isfile(p)):
+            try:
+                with open(path, "r+b") as fh:
+                    originals[path] = fh.read()
+            except OSError:
+                blocked.append(os.path.relpath(path, root).replace("\\", "/"))
+        if blocked:
+            return (f"Trainer rename {old} → {new} was not applied, because "
+                    f"these files could not be written: {', '.join(blocked)}. "
+                    "Nothing was renamed, and the rename is still waiting for "
+                    "the next Save")
+        try:
+            for a, b in pairs:
+                self._search_and_replace(a, b, preview_only=False,
+                                         extra_scan=_TRAINER_EXTRA_SCAN)
+            self._rename_in_json(trainers_json, old, new, None)
+            # The trainer's entry still names the OLD party symbol in its
+            # `party` field, and other caches may name the constant.
+            for a, b in pairs:
+                self._rename_token_in_json_caches(a, b)
+        except Exception as exc:
+            logging.exception("trainer rename %s -> %s failed", old, new)
+            stuck = []
+            for path, data in originals.items():
+                try:
+                    with open(path, "rb") as fh:
+                        if fh.read() == data:
+                            continue
+                    with open(path, "wb") as fh:
+                        fh.write(data)
+                except OSError:
+                    stuck.append(os.path.relpath(path, root).replace("\\", "/"))
+            if stuck:
+                return (f"Trainer rename {old} → {new} stopped part-way "
+                        f"({exc}), and these files could not be put back: "
+                        f"{', '.join(stuck)}. They may already use the new "
+                        "constant. The rename is still waiting for the next "
+                        "Save")
+            return (f"Trainer rename {old} → {new} was not applied ({exc}). "
+                    "The files were put back as they were, and the rename is "
+                    "still waiting for the next Save")
+        if self._logger:
+            self._logger(f"Renamed trainer constant {old} -> {new}")
+            if old_party != new_party:
+                self._logger(f"Renamed party symbol {old_party} -> {new_party}")
+        self._record("trainers", old, new)
+        return ""
+
     def apply_pending(self, logger=None):
-        """Apply all queued rename operations to disk. Called on File > Save."""
+        """Apply all queued rename operations to disk. Called on File > Save.
+
+        Returns the operations that were applied. ``rename_problems`` then
+        holds one message for each that was not; those stay staged.
+        """
+        self.rename_problems: List[str] = []
         if not self.pending:
             return []
         root = self.util.repo_root()
@@ -1927,7 +2078,11 @@ class RefactorService:
         applied = []
         names_written = False   # a name-only change is not an applied RENAME
 
-        for op in ops:
+        held = []               # not applied, so still staged afterwards
+
+        for i, op in enumerate(ops):
+            # If an operation raises, the ones after it are still staged.
+            self.pending = held + ops[i + 1:]
             kind = op.get("op")
             old = op.get("old")
             new = op.get("new")
@@ -2286,29 +2441,15 @@ class RefactorService:
                 self._record("abilities", old, new)
                 applied.append(op)
             elif kind == "rename_trainer":
-                old_party = op.get("old_party") or self._trainer_to_party_symbol(old)
-                new_party = op.get("new_party") or self._trainer_to_party_symbol(new)
-                # Replace trainer constant everywhere (.c and .h under src/ and include/)
-                self._search_and_replace(old, new, preview_only=False)
-                if self._logger:
-                    self._logger(f"Renamed trainer constant {old} -> {new}")
-                # Replace party symbol everywhere
-                if old_party != new_party:
-                    self._search_and_replace(old_party, new_party, preview_only=False)
+                problem = self._apply_trainer_rename(op)
+                if problem:
+                    self.rename_problems.append(problem)
+                    held.append(op)
+                    self.pending = held + ops[i + 1:]
                     if self._logger:
-                        self._logger(f"Renamed party symbol {old_party} -> {new_party}")
-                # Update trainers.json key
-                trainers_json = os.path.join(root, "src", "data", "trainers.json")
-                self._rename_in_json(trainers_json, old, new, None)
-                # The trainer's entry still names the OLD party symbol in its
-                # `party` field, and other caches may name the constant.
-                self._rename_token_in_json_caches(old, new)
-                if old_party != new_party:
-                    self._rename_token_in_json_caches(old_party, new_party)
-                if self._logger:
-                    self._logger("Updated src/data/trainers.json")
-                self._record("trainers", old, new)
-                applied.append(op)
+                        self._logger(problem)
+                else:
+                    applied.append(op)
         # A rename changes the display name the dex search sorts by, so the
         # derived sort arrays in pokedex_orders.h must be re-derived from the
         # just-written name table. Never blocks the rename on failure.

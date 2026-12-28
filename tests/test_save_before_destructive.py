@@ -41,6 +41,7 @@ If you touch any of those methods, keep this file green.
 import ast
 import os
 import sys
+import types
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 _ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -490,11 +491,13 @@ def _main_stand(**attrs):
 
     class Stand(QWidget):
         _save_for_destructive_action = M._save_for_destructive_action
+        _save_failures = M._save_failures
         try_save_before_closing = M.try_save_before_closing
 
         def __init__(self):
             super().__init__()
             self.log = []
+            self.logSignal = types.SimpleNamespace(emit=self.log.append)
             self._modified = True
             self.saves = 0
             self.raise_on_save = None
@@ -508,9 +511,6 @@ def _main_stand(**attrs):
             if self.raise_on_save:
                 raise self.raise_on_save
             self._item_save_errors = list(self.item_errors_after_save)
-
-        def log_message(self, m):
-            self.log.append(m)
 
         def isWindowModified(self):
             return self._modified

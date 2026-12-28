@@ -188,6 +188,11 @@ class SpritePaletteBus(QObject):
         """Drop a cached entry (e.g. on species delete)."""
         self._cache.pop((category, key), None)
 
+    def forget_category(self, category: str) -> None:
+        """Drop every cached entry of one category."""
+        for entry in [e for e in self._cache if e[0] == category]:
+            del self._cache[entry]
+
     def clear(self) -> None:
         """Drop the entire cache (e.g. on project close)."""
         self._cache.clear()

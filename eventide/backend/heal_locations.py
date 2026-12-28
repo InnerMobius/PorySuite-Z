@@ -160,6 +160,72 @@ def engine_fields(root: str) -> Dict[str, bool]:
             for k, gs in _usages(text).items()}
 
 
+# ── One spot for both: respawning on the landing tile ───────────────────────
+#
+# When a place's respawn map IS its own map, an entry that names no respawn
+# tile can reappear on the place's own x / y. Map editors show and move only
+# that x / y, so a second copy of it goes stale the moment it is dragged.
+
+_SAME_MAP = "heal_location.map == heal_location.respawn_map"
+_FOLLOW_TAG = "{% else if " + _SAME_MAP + " %}"
+_TILE_BLOCK_RE = re.compile(
+    r"""(\{%-?\s*if\s+existsIn\s*\(\s*heal_location\s*,\s*["']respawn_[xy]["']"""
+    r"""\s*\)\s*-?%\})((?:(?!\{%).)*)(?=\{%-?\s*else\s*-?%\})""")
+
+
+def uses_one_spot(loc: Dict) -> bool:
+    """True when *loc* respawns on its own map and names no respawn tile."""
+    rmap = str(loc.get("respawn_map", "") or "").strip()
+    return (bool(rmap) and rmap == str(loc.get("map", "") or "").strip()
+            and not any(k in loc for k in EXTENDED_INT_FIELDS))
+
+
+def template_uses_one_spot(root: str) -> bool:
+    """True when the project's template already sends such an entry to its
+    own x / y."""
+    return _SAME_MAP in (_read_template(root) or "")
+
+
+def _one_spot_template(text: str) -> str | None:
+    """*text* with the one-spot branch added wherever it prints the respawn
+    tile, or None when the template prints that tile in a way not
+    understood (nothing is guessed)."""
+    def add(m):
+        body = re.sub(r"heal_location\.respawn_([xy])\b",
+                      r"heal_location.\1", m.group(2))
+        return m.group(0) + _FOLLOW_TAG + body
+    covered = "".join(m.group(2) for m in _TILE_BLOCK_RE.finditer(text))
+    for key in EXTENDED_INT_FIELDS:
+        printed = text.count("heal_location." + key)
+        if not printed or covered.count("heal_location." + key) != printed:
+            return None
+    return _TILE_BLOCK_RE.sub(add, text)
+
+
+def can_use_one_spot(root: str) -> bool:
+    """True when the template has the one-spot branch or can be given it."""
+    text = _read_template(root)
+    return text is not None and (
+        _SAME_MAP in text or _one_spot_template(text) is not None)
+
+
+def enable_one_spot(root: str) -> Tuple[bool, str]:
+    """Teach the project's template the one-spot branch. Only that branch is
+    added; every other byte stays. Returns (ok, message)."""
+    if template_uses_one_spot(root):
+        return True, ""
+    p = template_path(root)
+    try:
+        with open(p, encoding="utf-8", newline="") as f:
+            new = _one_spot_template(f.read())
+    except (OSError, UnicodeDecodeError) as e:
+        return False, f"Could not read heal_locations.json.txt: {e}"
+    if new is None:
+        return False, ("This project's heal_locations.json.txt sets the "
+                       "respawn tile in a way PorySuite does not know.")
+    return _write_text(p, new)
+
+
 # ── Who stands on a map ─────────────────────────────────────────────────────
 
 def map_json_index(root: str) -> Dict[str, str]:
@@ -255,24 +321,30 @@ def save(root: str, locations: List[Dict]) -> Tuple[bool, str]:
     else:
         data = {"heal_locations": clean, **data}
 
+    ok, msg = _write_text(
+        p, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+    return ok, msg or f"Saved {len(clean)} heal location(s)."
+
+
+def _write_text(p: str, text: str) -> Tuple[bool, str]:
+    """Replace file *p* whole, or leave it untouched and say why."""
     tmp = p + ".tmp"
     try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+        with open(tmp, "w", encoding="utf-8", newline="") as f:
+            f.write(text)
         os.replace(tmp, p)
     except Exception as e:
         try:
             os.remove(tmp)
         except OSError:
             pass
-        return False, f"Could not write heal_locations.json: {e}"
+        return False, f"Could not write {os.path.basename(p)}: {e}"
     try:
         from core import own_writes
         own_writes.note_written(p)
     except Exception:
         pass
-    return True, f"Saved {len(clean)} heal location(s)."
+    return True, ""
 
 
 # ── Checks ──────────────────────────────────────────────────────────────────

@@ -70,6 +70,8 @@ import os
 import re
 from dataclasses import dataclass, field
 
+from core.gba_quotes import game_quotes
+
 DUMMY = "gDummyPokedexText"
 
 _BLOCK_RE = re.compile(
@@ -515,6 +517,12 @@ def write_descriptions(
         return WriteResult(failure=(
             f"The Pokedex description files could not be read ({exc}), so "
             "nothing was written. No engine file was modified."))
+
+    # As the game's font can print them; the editor keeps what was typed.
+    natdex = [
+        {**e, "descriptionText": game_quotes(e["descriptionText"], primary_path)}
+        if isinstance(e.get("descriptionText"), str) else e
+        for e in natdex]
 
     text_files = {p: originals[p] for p in paths}
     try:

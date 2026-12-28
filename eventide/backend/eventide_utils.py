@@ -14,6 +14,7 @@ import re
 from pathlib import Path
 from collections import OrderedDict
 
+from core.gba_quotes import game_quotes
 from core.gba_text_metrics import encode_gba_linebreaks
 
 # EVENTide's own docs directory (ships with the app, not the project)
@@ -565,6 +566,28 @@ def file_newline(path) -> str:
         return '\n'
 
 
+def replace_file(tmp: Path, path: Path, *, attempts: int = 20,
+                 wait: float = 0.1) -> None:
+    """``os.replace(tmp, path)``, retried while Windows refuses it.
+
+    On Windows a replace fails with "Access is denied" (WinError 5) or "in use"
+    (WinError 32) while another program holds the target open for a moment:
+    a file watcher, Porymap re-reading the map it shows, an antivirus scan.
+    Seen three times on map saves (BUGS.md 2026-12-03 and 2026-12-21). The
+    hold lasts milliseconds, so waiting up to about two seconds rides it out;
+    anything longer is reported as before.
+    """
+    import time
+    for n in range(attempts):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            if n == attempts - 1:
+                raise
+            time.sleep(wait)
+
+
 def write_file_atomically(path: Path, text: str, newline: str = '\n'):
     """All-or-nothing file write: render to a sibling ``.tmp``, swap it in.
 
@@ -580,7 +603,7 @@ def write_file_atomically(path: Path, text: str, newline: str = '\n'):
     try:
         with tmp.open('w', encoding='utf-8', newline=newline) as fh:
             fh.write(text)
-        os.replace(tmp, path)
+        replace_file(tmp, path)
     except BaseException:
         try:
             tmp.unlink(missing_ok=True)
@@ -621,6 +644,10 @@ def write_text_inc(texts: dict, path: Path):
     else:
         original, on_disk, eol = '', OrderedDict(), '\n'
 
+    # A text that already matches the file stays as it is; any other is
+    # written with the quotes the game's font has.
+    texts = {lbl: txt if on_disk.get(lbl) == txt
+             else _text_for_game(txt, path) for lbl, txt in texts.items()}
     changed = {lbl: txt for lbl, txt in texts.items()
                if lbl in on_disk and on_disk[lbl] != txt}
     added = [lbl for lbl in texts if lbl not in on_disk]
@@ -687,6 +714,15 @@ def write_text_inc(texts: dict, path: Path):
 
 _TEXT_LABEL_RE = re.compile(r'^([A-Za-z0-9_]+)::')
 _TEXT_DIRECTIVE_RE = re.compile(r'^\s*\.(?:string|braille)\s')
+
+
+def _text_for_game(text: str, path) -> str:
+    """*text* with typed quotes as *path*'s project prints them.
+
+    Braille uses its own character set, which has no quotes at all.
+    """
+    return (text if text.startswith(_BRAILLE_PREFIX)
+            else game_quotes(text, path))
 
 
 def text_body_lines(text: str, indent: str = '    ', eol: str = '\n') -> list:
@@ -799,6 +835,7 @@ def patch_text_in_file(path, label: str, content: str) -> bool:
             original = fh.read()
     except Exception:
         return False
+    content = _text_for_game(content, path)
     lines = original.splitlines(keepends=True)
     out: list = []
     i, n = 0, len(lines)
@@ -853,6 +890,8 @@ _GOTO_TO_CALL = {
     'goto_if_eq': 'call_if_eq', 'goto_if_ne': 'call_if_ne',
     'goto_if_lt': 'call_if_lt', 'goto_if_ge': 'call_if_ge',
     'goto_if_le': 'call_if_le', 'goto_if_gt': 'call_if_gt',
+    'goto_if_defeated': 'call_if_defeated',
+    'goto_if_not_defeated': 'call_if_not_defeated',
 }
 _CALL_TO_GOTO = {v: k for k, v in _GOTO_TO_CALL.items()}
 
@@ -1017,12 +1056,16 @@ def parse_scripts_inc(map_dir: Path, texts: OrderedDict | None = None) -> tuple[
 #     ('goto_if_set',  FLAG)                — flag must be ON
 #     ('goto_if_unset', FLAG)               — flag must be OFF
 #     ('goto_if_eq', VAR, VALUE) (or ne/lt/ge/le/gt)  — variable comparison
+#     ('goto_if_defeated', TRAINER)         — trainer must be beaten
+#     ('goto_if_not_defeated', TRAINER)     — trainer must not be beaten yet
 
 _NEGATE_GOTO = {
     'goto_if_set': 'goto_if_unset', 'goto_if_unset': 'goto_if_set',
     'goto_if_eq': 'goto_if_ne', 'goto_if_ne': 'goto_if_eq',
     'goto_if_lt': 'goto_if_ge', 'goto_if_ge': 'goto_if_lt',
     'goto_if_le': 'goto_if_gt', 'goto_if_gt': 'goto_if_le',
+    'goto_if_defeated': 'goto_if_not_defeated',
+    'goto_if_not_defeated': 'goto_if_defeated',
 }
 
 
@@ -1696,6 +1739,14 @@ def _parse_script_lines(lines: list[str], texts: dict) -> list[tuple]:
             m = re.match(r'goto_if_unset\s+([^,]+),\s*(\S+)', stripped)
             if m:
                 cmds.append(('goto_if_unset', m.group(1).strip(), m.group(2).strip()))
+                i += 1; continue
+        elif head in ('goto_if_defeated', 'goto_if_not_defeated',
+                      'call_if_defeated', 'call_if_not_defeated'):
+            # Only the plain two-argument form; any other spelling stays
+            # verbatim through the generic path below.
+            m = re.fullmatch(rf'{head}\s+(\w+),\s*(\w+)', stripped)
+            if m:
+                cmds.append((head, m.group(1), m.group(2)))
                 i += 1; continue
         elif head == 'call_if_eq':
             m = re.match(r'call_if_eq\s+([^,]+),\s*([^,]+),\s*(\S+)', stripped)
@@ -2747,8 +2798,10 @@ def lines_from_commands(
                 args = data[1] if len(data) > 1 else ''
                 visible.append(f'{cmd} {args}\n')
         elif cmd in ('goto_if_set', 'goto_if_unset',
-                     'call_if_set', 'call_if_unset'):
-            # (cmd, flag, label)
+                     'call_if_set', 'call_if_unset',
+                     'goto_if_defeated', 'goto_if_not_defeated',
+                     'call_if_defeated', 'call_if_not_defeated'):
+            # (cmd, flag or trainer, label)
             if len(data) >= 3:
                 visible.append(f'{cmd} {data[1]}, {data[2]}\n')
             else:

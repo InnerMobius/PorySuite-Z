@@ -22,12 +22,14 @@ import os
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor, QStandardItem, QStandardItemModel
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QCompleter, QFrame, QGridLayout,
+    QAbstractItemView, QCheckBox, QComboBox, QCompleter, QDialog,
+    QDialogButtonBox, QFrame, QGridLayout,
     QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
     QListWidgetItem, QMenu, QMessageBox, QPushButton, QScrollArea, QSpinBox,
     QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget)
 
-from core.encounter_edit import CATEGORY_ORDER, EncounterProject
+from core.encounter_edit import (
+    CATEGORY_ORDER, DEFAULT_MAX_LEVEL, DEFAULT_MIN_LEVEL, EncounterProject)
 from core.time_of_day import parse_time_of_day
 from core.fishing_rod_reach import read_rod_reach, write_rod_reach, RODS
 from core.map_transfer import scan_maps
@@ -58,6 +60,17 @@ _TIP_CHANCE = ("How likely this slot is, as a share of the whole table — worke
 _TIP_ROD = ("Which rod catches this slot. The rod is fixed by the slot's "
             "position in the engine, so to require a specific rod, put the "
             "Pokémon in one of that rod's rows. Read-only.")
+_TIP_ALL_LEVELS = ("Give every slot in this table the same level range in one "
+                   "go. Only this table changes; other tabs keep their levels.")
+_TIP_COPY_MAP = ("Copy encounter tables from another map onto this one. You "
+                 "pick the map and which categories to bring over.")
+_WARN_MARK = "  \u26a0"
+_TIP_COPY_TIMES = ("Copy the table of the time-of-day tab you're on now onto "
+                   "another time of day, or onto all of them. The times you "
+                   "don't pick keep their own tables.")
+_TIP_CLEAR_TIME = ("Turn off encounters for the time-of-day tab you're on now: "
+                   "the encounter rate becomes 0 and every slot is emptied. "
+                   "The other times are not changed.")
 _TIP_SPLIT = ("Give this category its own table for each time of day, so its "
               "Pokémon can change with the clock.")
 
@@ -107,7 +120,34 @@ class _SlotTable(QWidget):
         self._rate.valueChanged.connect(self._on_rate)
         top.addWidget(self._rate)
         top.addStretch()
+        all_lbl = QLabel("All slots: Lv")
+        all_lbl.setToolTip(_TIP_ALL_LEVELS)
+        top.addWidget(all_lbl)
+        self._all_min = QSpinBox()
+        self._all_min.setRange(1, 100)
+        self._all_min.setValue(DEFAULT_MIN_LEVEL)
+        self._all_min.setToolTip(_TIP_ALL_LEVELS)
+        top.addWidget(self._all_min)
+        top.addWidget(QLabel("to"))
+        self._all_max = QSpinBox()
+        self._all_max.setRange(1, 100)
+        self._all_max.setValue(DEFAULT_MAX_LEVEL)
+        self._all_max.setToolTip(_TIP_ALL_LEVELS)
+        top.addWidget(self._all_max)
+        apply_btn = QPushButton("Apply to all")
+        apply_btn.setToolTip(_TIP_ALL_LEVELS)
+        apply_btn.clicked.connect(self._apply_all_levels)
+        top.addWidget(apply_btn)
         v.addLayout(top)
+
+        # Shown while encounters are on (rate above 0) but some slot is empty:
+        # the engine starts a battle with whatever the rolled slot holds.
+        self._warn = QLabel()
+        self._warn.setWordWrap(True)
+        self._warn.setStyleSheet(
+            "color:#ffb74d; border:1px solid #ffb74d; border-radius:4px; "
+            "padding:4px;")
+        v.addWidget(self._warn)
 
         # Fishing gets a read-only "Rod" column: its slots are split across
         # Old / Good / Super Rod BY POSITION in the engine, so the rod each slot
@@ -134,6 +174,7 @@ class _SlotTable(QWidget):
         self._grid = grid
         self._combos = []
         self._icons = []
+        self._level_boxes = []          # [(min spin, max spin)] per row
         for i, mon in enumerate(mons):
             icon = QLabel()
             icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -181,6 +222,7 @@ class _SlotTable(QWidget):
             mx.valueChanged.connect(
                 lambda v, r=i: self._on_level(r, "max_level", v))
             grid.setCellWidget(i, 4, mx)
+            self._level_boxes.append((mn, mx))
             ratio = ratios[i] if i < len(ratios) else 0
             ri = QTableWidgetItem(str(ratio))
             ri.setFlags(Qt.ItemFlag.ItemIsEnabled)
@@ -195,6 +237,26 @@ class _SlotTable(QWidget):
         grid.horizontalHeader().setSectionResizeMode(
             2, QHeaderView.ResizeMode.Stretch)
         v.addWidget(grid)
+        self._update_warning()
+
+    def _update_warning(self):
+        """Show or hide the empty-slot warning, and refresh the ⚠ marks on the
+        category / time-of-day tabs."""
+        if EncounterProject.has_empty_slots_while_on(self._table):
+            n = EncounterProject.empty_slot_count(self._table)
+            total = len(self._table.get("mons", []))
+            self._warn.setText(
+                "\u26a0 %d of %d slots are empty, but the encounter rate is "
+                "above 0. If the game rolls an empty slot it starts a battle "
+                "with no real Pok\u00e9mon, which looks glitched. Fill every "
+                "slot, or set the rate to 0 to turn encounters off here."
+                % (n, total))
+            self._warn.setVisible(True)
+        else:
+            self._warn.setVisible(False)
+        refresh = getattr(self._tab, "_refresh_warn_marks", None)
+        if callable(refresh):
+            refresh()
 
     def relabel_rods(self, labels):
         """Refresh the read-only Rod column (col 1) after a reach change."""
@@ -227,6 +289,7 @@ class _SlotTable(QWidget):
 
     def _on_rate(self, _v):
         self._table["encounter_rate"] = self._rate.value()
+        self._update_warning()
         self._tab._on_edited()
 
     def _on_species(self, r):
@@ -235,6 +298,7 @@ class _SlotTable(QWidget):
             return
         self._table["mons"][r]["species"] = const
         self._refresh_icon(r)
+        self._update_warning()
         self._tab._on_edited()
 
     def _finish_species_edit(self, combo, r):
@@ -250,10 +314,102 @@ class _SlotTable(QWidget):
             j = combo.findData(const)
             combo.setEditText(combo.itemText(j) if j >= 0 else "")
 
+    def _apply_all_levels(self):
+        lo, hi = self._all_min.value(), self._all_max.value()
+        if lo > hi:
+            QMessageBox.warning(
+                self, "Levels the wrong way round",
+                "The first level (%d) is higher than the second (%d). Swap them "
+                "and try again." % (lo, hi))
+            return
+        if not EncounterProject.set_levels(self._table, lo, hi):
+            return                          # already that range: nothing to mark
+        for mn, mx in self._level_boxes:
+            for box, val in ((mn, lo), (mx, hi)):
+                box.blockSignals(True)
+                box.setRange(min(box.minimum(), val), max(box.maximum(), val))
+                box.setValue(val)
+                box.blockSignals(False)
+        self._tab._on_edited()
+
     def _on_level(self, r, key, value):
         # Only the box the user changed is written.
         self._table["mons"][r][key] = value
         self._tab._on_edited()
+
+
+class _CopyFromMapDialog(QDialog):
+    """Pick a map to copy from, and which of its categories to bring over."""
+
+    def __init__(self, tab, sources, dest_entry):
+        super().__init__(tab)
+        self.setWindowTitle("Copy from another map")
+        self._sources = sources
+        self._dest = dest_entry or {}
+        v = QVBoxLayout(self)
+        v.addWidget(QLabel("Copy encounter tables from:"))
+        self._combo = QComboBox()
+        self._combo.setEditable(True)
+        self._combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        comp = self._combo.completer()
+        comp.setCompletionMode(QCompleter.CompletionMode.PopupCompletion)
+        comp.setFilterMode(Qt.MatchFlag.MatchContains)
+        comp.setCaseSensitivity(Qt.CaseSensitivity.CaseInsensitive)
+        for i, e in enumerate(sources):
+            self._combo.addItem(tab._base_text(e), i)
+        v.addWidget(self._combo)
+        self._box = QGroupBox("Categories to copy")
+        self._box_lay = QVBoxLayout(self._box)
+        v.addWidget(self._box)
+        self._checks = []
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok
+                              | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        self._ok = bb.button(QDialogButtonBox.StandardButton.Ok)
+        self._ok.setText("Copy")
+        v.addWidget(bb)
+        self._combo.currentIndexChanged.connect(self._rebuild_checks)
+        self._rebuild_checks()
+        if install_scroll_guard_recursive:
+            try:
+                install_scroll_guard_recursive(self)
+            except Exception:
+                pass
+
+    def _source(self):
+        i = self._combo.currentData()
+        return self._sources[i] if isinstance(i, int) else None
+
+    def _rebuild_checks(self, *_):
+        for c in self._checks:
+            c.setParent(None)
+            c.deleteLater()
+        self._checks = []
+        src = self._source()
+        keys = [k for k in (src or {}) if k.endswith("_mons")]
+        keys.sort(key=lambda k: (CATEGORY_ORDER.index(k)
+                                 if k in CATEGORY_ORDER else len(CATEGORY_ORDER)))
+        for k in keys:
+            text = _CATEGORY_LABEL.get(k, k)
+            if EncounterProject.is_split(src, k):
+                text += "  (by time of day)"
+            if k in self._dest:
+                text += "  — replaces this map's table"
+            c = QCheckBox(text)
+            c.setChecked(True)
+            c.setProperty("cat_key", k)
+            c.toggled.connect(self._sync_ok)
+            self._box_lay.addWidget(c)
+            self._checks.append(c)
+        self._sync_ok()
+
+    def _sync_ok(self, *_):
+        self._ok.setEnabled(any(c.isChecked() for c in self._checks))
+
+    def result_choice(self):
+        return self._source(), [c.property("cat_key") for c in self._checks
+                                if c.isChecked()]
 
 
 class EncountersTab(QWidget):
@@ -275,6 +431,7 @@ class EncountersTab(QWidget):
         self._species_cache = None
         self._species_model_cache = None
         self._dirty_labels = set()      # map labels whose data was edited
+        self._warn_marks = []           # (tab widget, index, text, tables)
 
         root = QVBoxLayout(self)
         self._note = QLabel("")
@@ -550,6 +707,7 @@ class EncountersTab(QWidget):
         """Remove EVERYTHING from the detail area. The whole panel is a single
         container widget, so deleting that one child takes its entire subtree —
         no orphaned labels left parented to the host (the overlap bug)."""
+        self._warn_marks = []
         while self._detail.count():
             item = self._detail.takeAt(0)
             w = item.widget()
@@ -591,6 +749,7 @@ class EncountersTab(QWidget):
                            lambda _=False, k=c: self._add_category(entry, k))
         add.setMenu(menu)
         head.addWidget(add)
+        head.addWidget(self._copy_from_button(entry.get("map"), entry))
         v.addLayout(head)
 
         self._fishing_tables = []           # rebuilt per map; live-relabel refs
@@ -598,8 +757,12 @@ class EncountersTab(QWidget):
         self._cat_tabs = cat_tabs           # for restoring selection after a copy
         for cat_key in CATEGORY_ORDER:
             if cat_key in entry:
-                cat_tabs.addTab(self._build_category(entry, cat_key),
-                                _CATEGORY_LABEL[cat_key])
+                idx = cat_tabs.addTab(self._build_category(entry, cat_key),
+                                      _CATEGORY_LABEL[cat_key])
+                self._warn_marks.append(
+                    (cat_tabs, idx, _CATEGORY_LABEL[cat_key],
+                     self._category_tables(entry, cat_key)))
+        self._refresh_warn_marks()
         if cat_tabs.count() == 0:
             v.addWidget(QLabel("This map has no encounter tables. Use "
                                "“Add category”."))
@@ -632,12 +795,65 @@ class EncountersTab(QWidget):
                                map_const, k))
         add.setMenu(menu)
         head.addWidget(add)
+        head.addWidget(self._copy_from_button(map_const, None))
         v.addLayout(head)
         v.addWidget(QLabel(
             "This map has no wild encounters yet. Use “Add category” to give it "
             "a Grass, Surfing, Rock Smash, or Fishing table."))
         v.addStretch(1)
         self._detail.addWidget(container)
+
+    # ── copy tables from another map ─────────────────────────────────────────
+
+    def _copy_from_button(self, map_const, entry):
+        btn = QPushButton("Copy from another map…")
+        btn.setToolTip(_TIP_COPY_MAP)
+        btn.setEnabled(any(self._entry_label(e) != self._current_label
+                           and any(k.endswith("_mons") for k in e)
+                           for e in self._visible_entries()))
+        btn.clicked.connect(
+            lambda _=False, m=map_const, e=entry: self._copy_from_map(m, e))
+        return btn
+
+    def _copy_from_map(self, map_const, entry):
+        """Ask for a source map and categories, then copy them onto this map
+        (creating its encounter entry first if it has none yet)."""
+        sources = [e for e in self._visible_entries()
+                   if self._entry_label(e) != self._current_label
+                   and any(k.endswith("_mons") for k in e)]
+        if not sources:
+            return
+        dlg = _CopyFromMapDialog(self, sources, entry)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        src, cats = dlg.result_choice()
+        if src is None or not cats:
+            return
+        replacing = [c for c in cats if entry is not None and c in entry]
+        if replacing and QMessageBox.question(
+                self, "Replace tables",
+                "This map already has: %s.\nReplace %s with the copy?"
+                % (", ".join(_CATEGORY_LABEL.get(c, c) for c in replacing),
+                   "it" if len(replacing) == 1 else "them")) \
+                != QMessageBox.StandardButton.Yes:
+            return
+        if entry is None:
+            entry = self._ep.add_map_entry(
+                map_const, self._new_base_label(map_const))
+            if entry is None:
+                QMessageBox.warning(
+                    self, "Couldn't copy",
+                    "This wild_encounters.json has no map-keyed group to add "
+                    "to.")
+                return
+            self._ep.copy_categories(src, entry, cats)
+            label = self._entry_label(entry)
+            self._populate_map_list()
+            self._select_label(label)
+            self._on_edited()
+            return
+        self._ep.copy_categories(src, entry, cats)
+        self._after_structural(entry)
 
     def _new_base_label(self, map_const) -> str:
         """A unique C label for a newly-created map entry, from its real folder
@@ -704,19 +920,26 @@ class EncountersTab(QWidget):
             for pk in EncounterProject.phase_keys_of(entry):
                 table = EncounterProject.category_table(entry, cat_key, pk)
                 st = _SlotTable(self, table, cat_key)
+                idx = phase_tabs.addTab(st, pk.title())
+                self._warn_marks.append((phase_tabs, idx, pk.title(), [table]))
                 if cat_key == "fishing_mons":
                     self._fishing_tables.append(st)
-                phase_tabs.addTab(st, pk.title())
             v.addWidget(phase_tabs, 1)
             copy_bar = QHBoxLayout()
             copy_bar.addStretch()
-            copy_btn = QPushButton("Copy this table to all times")
-            copy_btn.setToolTip(
-                "Copy the loadout of the time-of-day tab you're on now to every "
-                "other time of day, so you don't have to re-enter them.")
-            copy_btn.clicked.connect(
+            clear_btn = QPushButton("Clear this time")
+            clear_btn.setToolTip(_TIP_CLEAR_TIME)
+            clear_btn.clicked.connect(
                 lambda _=False, e=entry, k=cat_key, pt=phase_tabs:
-                self._copy_phase_to_all(e, k, pt))
+                self._clear_phase(e, k, pt))
+            copy_bar.addWidget(clear_btn)
+            copy_btn = QPushButton("Copy this table to")
+            copy_btn.setToolTip(_TIP_COPY_TIMES)
+            copy_menu = QMenu(copy_btn)
+            copy_menu.aboutToShow.connect(
+                lambda m=copy_menu, e=entry, k=cat_key, pt=phase_tabs:
+                self._fill_copy_menu(m, e, k, pt))
+            copy_btn.setMenu(copy_menu)
             copy_bar.addWidget(copy_btn)
             v.addLayout(copy_bar)
         else:
@@ -727,33 +950,101 @@ class EncountersTab(QWidget):
             v.addWidget(st, 1)
         return w
 
-    def _copy_phase_to_all(self, entry, cat_key, phase_tabs):
-        """Copy the currently-viewed time-of-day table over the others."""
+    @staticmethod
+    def _category_tables(entry, cat_key):
+        cv = entry.get(cat_key)
+        if EncounterProject.is_category_split(cv):
+            return list(cv.get("time_of_day", []))
+        return [cv] if isinstance(cv, dict) else []
+
+    def _refresh_warn_marks(self):
+        """Put a ⚠ on each category / time-of-day tab holding a table whose
+        encounters are on while some slot is empty."""
+        for tw, idx, text, tables in self._warn_marks:
+            try:
+                bad = any(EncounterProject.has_empty_slots_while_on(t)
+                          for t in tables)
+                tw.setTabText(idx, text + (_WARN_MARK if bad else ""))
+            except RuntimeError:            # tab widget already deleted
+                pass
+
+    def _fill_copy_menu(self, menu, entry, cat_key, phase_tabs):
+        """Targets for "Copy this table to": each other time, then all."""
+        menu.clear()
+        keys = EncounterProject.phase_keys_of(entry)
+        idx = phase_tabs.currentIndex()
+        if not (0 <= idx < len(keys)):
+            return
+        others = [k for k in keys if k != keys[idx]]
+        for k in others:
+            menu.addAction(k.title(), lambda _=False, t=[k]:
+                           self._copy_phase_to(entry, cat_key, phase_tabs, t))
+        if len(others) > 1:
+            menu.addSeparator()
+            menu.addAction("All other times", lambda _=False:
+                           self._copy_phase_to(entry, cat_key, phase_tabs,
+                                               None))
+
+    def _copy_phase_to(self, entry, cat_key, phase_tabs, targets):
+        """Copy the currently-viewed time-of-day table onto `targets` (None =
+        every other time)."""
         keys = EncounterProject.phase_keys_of(entry)
         idx = phase_tabs.currentIndex()
         if not (0 <= idx < len(keys)):
             return
         src_phase = keys[idx]
-        if len(keys) > 1 and QMessageBox.question(
-                self, "Copy to all times",
-                "Copy the %s %s table to every time of day? This overwrites the "
-                "other times’ tables for this category."
-                % (src_phase.title(), _CATEGORY_LABEL.get(cat_key, ""))) \
+        names = [k for k in keys if k != src_phase
+                 and (targets is None or k in targets)]
+        if not names:
+            return
+        if QMessageBox.question(
+                self, "Copy table",
+                "Copy the %s %s table to %s? This overwrites %s for this "
+                "category." % (
+                    src_phase.title(), _CATEGORY_LABEL.get(cat_key, ""),
+                    " and ".join(n.title() for n in names),
+                    "that table" if len(names) == 1 else "those tables")) \
                 != QMessageBox.StandardButton.Yes:
             return
-        if not self._ep.copy_phase_to_all(entry, cat_key, src_phase):
+        if not self._ep.copy_phase_to(entry, cat_key, src_phase, targets):
             return
-        # Rebuild the panel with the new data, landing back on the same category
-        # tab and time-of-day tab the user copied from.
+        self._rebuild_keeping_tabs(idx)
+        self._on_edited()
+
+    def _clear_phase(self, entry, cat_key, phase_tabs):
+        """Turn encounters off for the currently-viewed time of day."""
+        keys = EncounterProject.phase_keys_of(entry)
+        idx = phase_tabs.currentIndex()
+        if not (0 <= idx < len(keys)):
+            return
+        table = EncounterProject.category_table(entry, cat_key, keys[idx])
+        if table is None:
+            return
+        if QMessageBox.question(
+                self, "Clear this time",
+                "Clear the %s %s table? Its encounter rate becomes 0 and every "
+                "slot is emptied, so there are no %s encounters at that time. "
+                "The other times are not changed." % (
+                    keys[idx].title(), _CATEGORY_LABEL.get(cat_key, ""),
+                    _CATEGORY_LABEL.get(cat_key, "").lower())) \
+                != QMessageBox.StandardButton.Yes:
+            return
+        if not EncounterProject.clear_table(table):
+            return
+        self._rebuild_keeping_tabs(idx)
+        self._on_edited()
+
+    def _rebuild_keeping_tabs(self, phase_idx):
+        """Rebuild the panel with the new data, landing back on the same
+        category tab and time-of-day tab."""
         cat_idx = self._cat_tabs.currentIndex() if self._cat_tabs else 0
         self._show_entry(self._current_label)
         if self._cat_tabs is not None and 0 <= cat_idx < self._cat_tabs.count():
             self._cat_tabs.setCurrentIndex(cat_idx)
             cur = self._cat_tabs.currentWidget()
             pt = cur.findChild(QTabWidget) if cur is not None else None
-            if pt is not None and 0 <= idx < pt.count():
-                pt.setCurrentIndex(idx)
-        self._on_edited()
+            if pt is not None and 0 <= phase_idx < pt.count():
+                pt.setCurrentIndex(phase_idx)
 
     # ── fishing rod reach ─────────────────────────────────────────────────────
 

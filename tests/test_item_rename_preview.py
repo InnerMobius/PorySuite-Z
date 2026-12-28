@@ -231,18 +231,22 @@ def test_unrelated_constants_survive_a_confirmed_rename(svc, project, tmp_path):
 
 # ── 5. errors must be visible ───────────────────────────────────────────────
 
-def test_the_preview_handler_no_longer_discards_errors_silently():
+def test_a_failed_preview_says_so_in_the_preview_pane(svc, monkeypatch, caplog):
     """A bare `except: pass` is what hid the TypeError for months."""
-    import re
-    mw = open(os.path.join(_ROOT, "ui", "mainwindow.py"),
-              encoding="utf-8", errors="replace").read()
-    i = mw.index("item rename preview failed") if \
-        "item rename preview failed" in mw else -1
-    assert i > 0, (
-        "the item rename preview handler must log its failure rather than "
-        "discard it"
-    )
-    # and it must tell the user, where the preview would have been
-    window = mw[i - 1200:i + 600]
-    assert "preview unavailable" in window, (
-        "a failed preview must say so in the preview pane")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PyQt6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from ui.custom_widgets.rename_dialog import RenameDialog
+    dlg = RenameDialog(None, prefix="ITEM_", entity_type="Item",
+                       name_drives_constant=False)
+    dlg.set_old_constant("ITEM_OLD")
+    monkeypatch.setattr(RenameDialog, "exec",
+                        lambda self: self.suffix_edit.setText("NEW"))
+
+    def _broken(_new, _name):
+        raise TypeError("unexpected keyword")
+    dlg.exec_with_preview(svc, _broken)
+    text = dlg.preview.toPlainText()
+    assert "preview unavailable" in text and "unexpected keyword" in text
+    assert "rename preview failed" in caplog.text
+    assert app is not None

@@ -536,20 +536,46 @@ def test_vanilla_harbor_sailor_is_an_ordinary_event(qapp, tmp_path,
 
 
 @requires_vanilla
-def test_vanilla_door_guard_is_a_raw_page(qapp, tmp_path, monkeypatch):
-    """One of the vanilla events the pipeline can't round-trip."""
+def test_vanilla_door_guard_is_an_ordinary_event(qapp, tmp_path,
+                                                 monkeypatch):
+    """Was a Raw Page until 2026-12-19: its second page opens with a text
+    colour the first page does not set, and a save used to drop it. Editing
+    the event now keeps that line."""
     tab, d = _load_vanilla(qapp, tmp_path, monkeypatch, 'SaffronCity')
-    obj = next((o for o in tab._objects
-                if o.get('script') == 'SaffronCity_EventScript_DoorGuardGrunt'),
-               None)
-    assert obj is not None and obj.get('_raw_mode')
+    obj = next(o for o in tab._objects
+               if o.get('script') == 'SaffronCity_EventScript_DoorGuardGrunt')
+    assert not obj.get('_raw_mode')
+    asleep = obj['_pages'][1]['commands']
+    assert asleep[0] == ('textcolor', 'NPC_TEXT_COLOR_NEUTRAL')
+    before = (d / 'scripts.inc').read_text('utf-8')
+    i = tab._objects.index(obj)
+    tab.obj_combo.setCurrentIndex(i)
+    tab._display_object(i)
+    tab._loading = False
+    tab._rebuild_cmd_list([*tab._cmd_tuples[:-1], ('closemessage',),
+                           tab._cmd_tuples[-1]])
+    tab._mark_dirty()
+    tab._on_save()
+    after = (d / 'scripts.inc').read_text('utf-8')
+    assert after != before
+    label = 'SaffronCity_EventScript_DoorGuardAsleep::'
+    assert after.split(label)[1].split('::')[0] == \
+        before.split(label)[1].split('::')[0]
+
+
+@requires_vanilla
+def test_a_vanilla_event_beyond_the_pipeline_is_a_raw_page(
+        qapp, tmp_path, monkeypatch):
+    """One of the vanilla events the pipeline still can't round-trip."""
+    tab, d = _load_vanilla(qapp, tmp_path, monkeypatch,
+                           'PewterCity_Museum_1F')
+    obj = next(o for o in tab._objects if o.get('_raw_mode'))
     i = tab._objects.index(obj)
     tab.obj_combo.setCurrentIndex(i)
     tab._display_object(i)
     tab._loading = False
     assert tab._right_stack.currentIndex() == 2
-    assert 'SaffronCity_EventScript_DoorGuardGrunt::' in \
-        tab._raw_view.toPlainText()
+    assert f"{obj['script']}::" in tab._raw_view.toPlainText()
 
 
 @requires_vanilla

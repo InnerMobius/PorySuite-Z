@@ -167,6 +167,15 @@ class DummyBox:
         return self._data
     def findData(self, data):
         return 0
+    # One row, whose text is whatever the box says and whose data is its name.
+    def count(self):
+        return 1
+    def currentIndex(self):
+        return 0
+    def itemText(self, index):
+        return self._text
+    def itemData(self, index):
+        return self._text.strip()
     def setEnabled(self, enabled=True):
         self._enabled = bool(enabled)
     def isEnabled(self):
@@ -318,6 +327,10 @@ class EvolutionsTreeTest(unittest.TestCase):
     def test_add_and_save_evolution(self):
         self.mw.update_data("SPECIES_A")
         self.tree.setCurrentItem(self.tree.topLevelItem(1))
+        # A new evolution starts blank, so pick what it evolves into and how.
+        self.mw.ui.evo_species.setEditText("SPECIES_B")
+        self.mw.ui.evo_method._data = "EVO_LEVEL"
+        self.mw.ui.evo_param.setEditText("10")
         self.mw.add_evolution()
         self.assertEqual(self.tree.topLevelItemCount(), 3)
         self.mw.save_species_data("SPECIES_A")

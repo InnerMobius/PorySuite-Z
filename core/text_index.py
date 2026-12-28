@@ -20,6 +20,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Optional
 
+from core.gba_quotes import game_quotes
 from core.gba_text_metrics import encode_gba_linebreaks
 
 
@@ -877,7 +878,8 @@ def _save_c_string(entry: TextEntry) -> bool:
     # last save", which only coincides with "what convention does the file
     # use" until the first save — after which a second edit silently dropped
     # the terminator.
-    content = encode_gba_linebreaks(entry.content).rstrip("$")
+    content = encode_gba_linebreaks(
+        game_quotes(entry.content, entry.file_path)).rstrip("$")
 
     pattern = re.compile(
         r'(\b' + re.escape(entry.label) +
@@ -909,7 +911,7 @@ def _save_asm_string(entry: TextEntry, single_line: bool = False) -> bool:
     # the assembler rejects it (breaks the build). Encode to the convention from
     # whatever form the content is in (real newlines from a plain-text edit, or
     # existing escapes); idempotent, so a clean entry is rewritten unchanged.
-    value = encode_gba_linebreaks(entry.content)
+    value = encode_gba_linebreaks(game_quotes(entry.content, entry.file_path))
 
     # Split value at GBA line-break boundaries, keeping delimiter attached
     segments = [value] if single_line else re.split(r"(?<=\\[npl])", value)

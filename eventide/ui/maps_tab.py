@@ -22,7 +22,7 @@ Section assignment with "Change Section".
 import os
 import json
 
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer
 from PyQt6.QtGui import QColor
 import re
 
@@ -160,6 +160,11 @@ class MapsTab(QWidget):
         self.project_info = None
         self._renamer = None
         self._warp_validator = None
+        # Folder of the project the tree was last built for. A reload of the
+        # SAME project (after a save, or when another editor changes the map
+        # data) keeps which groups are open; a different project starts with
+        # every group closed.
+        self._tree_project_dir = None
         self._dirty_items: set[str] = set()
         # MAPSEC constant → in-game area name, stored exactly as found in
         # region_map_sections.json (ALL CAPS — no transformation applied).
@@ -240,7 +245,21 @@ class MapsTab(QWidget):
         self.search_box.setPlaceholderText(
             "Search by folder name, section, layout, or in-game area...")
         self.search_box.textChanged.connect(self._filter_tree)
-        map_layout.addWidget(self.search_box)
+        search_row = QHBoxLayout()
+        search_row.addWidget(self.search_box, 1)
+        # Groups start closed; these open or close all of them at once.
+        # They only change the view, never the project.
+        self.btn_expand_all = QPushButton("Expand All")
+        self.btn_expand_all.setToolTip(
+            "Open every group in the tree. Only changes the view.")
+        self.btn_expand_all.clicked.connect(self._on_expand_all)
+        self.btn_collapse_all = QPushButton("Collapse All")
+        self.btn_collapse_all.setToolTip(
+            "Close every group in the tree. Only changes the view.")
+        self.btn_collapse_all.clicked.connect(self._on_collapse_all)
+        search_row.addWidget(self.btn_expand_all)
+        search_row.addWidget(self.btn_collapse_all)
+        map_layout.addLayout(search_row)
 
         # Tree
         self.map_tree = QTreeWidget()
@@ -503,7 +522,14 @@ class MapsTab(QWidget):
         # marker clears too, not just the button. Setting the button directly
         # left the dot lit after an F5 that had discarded the staged edits.
         self._refresh_save_state()
-        self._populate_tree()
+        # Same project again (a save, F5, or another editor changing the map
+        # data): keep the open groups, selection and scroll. A new project
+        # starts with every group closed.
+        same_project = (self._tree_project_dir is not None
+                        and os.path.normcase(os.path.abspath(project_dir))
+                        == self._tree_project_dir)
+        self._populate_tree(keep_view=same_project)
+        self._tree_project_dir = os.path.normcase(os.path.abspath(project_dir))
         self._mw.log_message(f"Maps tab: loaded {project_dir}")
 
         self.layouts_tab.load_project(project_info)
@@ -559,7 +585,97 @@ class MapsTab(QWidget):
     # Tree population and filtering
     # ─────────────────────────────────────────────────────────────────────────
 
-    def _populate_tree(self):
+    # ── Tree view state (open groups, selection, scroll) ─────────────────
+    # The tree is rebuilt from disk after every save and every disk
+    # operation. Without this, each rebuild reset the view, so the user
+    # lost their place mid-work.
+
+    def _capture_tree_view(self) -> dict:
+        """Remember which groups are open, what is selected, and the scroll."""
+        expanded = set()
+        for i in range(self.map_tree.topLevelItemCount()):
+            item = self.map_tree.topLevelItem(i)
+            gdata = item.data(0, Qt.ItemDataRole.UserRole) or {}
+            if item.isExpanded() and gdata.get("name"):
+                expanded.add(gdata["name"])
+        selected = None
+        cur = self.map_tree.currentItem()
+        if cur is not None:
+            d = cur.data(0, Qt.ItemDataRole.UserRole) or {}
+            if d.get("type") == "group":
+                selected = ("group", d.get("name"))
+            elif d.get("type") == "map":
+                selected = ("map", d.get("folder"))
+        return {
+            "expanded": expanded,
+            "selected": selected,
+            "vscroll": self.map_tree.verticalScrollBar().value(),
+            "hscroll": self.map_tree.horizontalScrollBar().value(),
+        }
+
+    def _restore_tree_view(self, state: dict, renamed: dict | None = None):
+        """Put back what _capture_tree_view remembered.
+
+        `renamed` maps an old group or map name to its new one, so a renamed
+        group stays open and a renamed map stays selected.
+        """
+        renamed = renamed or {}
+        expanded = {renamed.get(n, n) for n in state.get("expanded", ())}
+        sel = state.get("selected")
+        if sel:
+            sel = (sel[0], renamed.get(sel[1], sel[1]))
+        sel_item = None
+        for i in range(self.map_tree.topLevelItemCount()):
+            item = self.map_tree.topLevelItem(i)
+            gdata = item.data(0, Qt.ItemDataRole.UserRole) or {}
+            gname = gdata.get("name")
+            item.setExpanded(gname in expanded)
+            if sel == ("group", gname):
+                sel_item = item
+            elif sel and sel[0] == "map" and sel_item is None:
+                for j in range(item.childCount()):
+                    child = item.child(j)
+                    mdata = child.data(0, Qt.ItemDataRole.UserRole) or {}
+                    if mdata.get("folder") == sel[1]:
+                        sel_item = child
+                        break
+        if sel_item is not None:
+            # Auto-scroll would jump to the item and open its group; the
+            # user's own scroll position and closed groups win.
+            auto = self.map_tree.hasAutoScroll()
+            self.map_tree.setAutoScroll(False)
+            try:
+                self.map_tree.setCurrentItem(sel_item)
+            finally:
+                self.map_tree.setAutoScroll(auto)
+        self._restore_tree_scroll(state)
+        # The view may finish laying out later; set the scroll once more then.
+        QTimer.singleShot(0, lambda: self._restore_tree_scroll(state))
+
+    def _restore_tree_scroll(self, state: dict):
+        try:
+            self.map_tree.doItemsLayout()
+            self.map_tree.verticalScrollBar().setValue(state.get("vscroll", 0))
+            self.map_tree.horizontalScrollBar().setValue(state.get("hscroll", 0))
+        except RuntimeError:
+            pass  # the widget was destroyed before the deferred call ran
+
+    def _on_expand_all(self):
+        self.map_tree.expandAll()
+
+    def _on_collapse_all(self):
+        self.map_tree.collapseAll()
+
+    def _populate_tree(self, keep_view: bool = True,
+                       renamed: dict | None = None):
+        """Rebuild the tree from disk.
+
+        keep_view=True (the default, used after saves and disk operations)
+        keeps open groups, selection and scroll. keep_view=False is a fresh
+        start: every group closed.
+        """
+        view = (self._capture_tree_view()
+                if keep_view and self.map_tree.topLevelItemCount() else None)
         self.map_tree.clear()
         if not self._renamer:
             return
@@ -617,9 +733,14 @@ class MapsTab(QWidget):
                     "area_name": area_name,   # raw ALL CAPS, may be ""
                 })
 
-        self.map_tree.expandAll()
+        # Groups start closed; the user opens the ones they want.
         for col in range(_TREE_COLS):
             self.map_tree.resizeColumnToContents(col)
+        if view is not None:
+            self._restore_tree_view(view, renamed)
+        # Keep an active search applied to the rebuilt tree.
+        if self.search_box.text():
+            self._filter_tree(self.search_box.text())
 
         # Status line: count groups (excluding group_order key) and maps.
         n_groups = len(groups.get('group_order', []))
@@ -651,6 +772,10 @@ class MapsTab(QWidget):
                 if visible:
                     any_visible = True
             group_item.setHidden(not any_visible and bool(text))
+            # Groups start closed, so open the ones holding a match or the
+            # match would stay out of sight.
+            if text and any_visible:
+                group_item.setExpanded(True)
 
     def _selected_item_data(self):
         items = self.map_tree.selectedItems()
@@ -756,7 +881,7 @@ class MapsTab(QWidget):
                 callback=lambda msg: self._mw.log_message(msg))
             self._mw.log_message(f"Renamed map {old_folder} → {new_folder}")
             self._mark_dirty(new_folder)
-            self._populate_tree()
+            self._populate_tree(renamed={old_folder: new_folder})
             self._apply_dirty_styling()
             self.data_changed.emit()
             left = {
@@ -1113,7 +1238,7 @@ class MapsTab(QWidget):
             self._renamer.rename_group(old_name, new_name)
             self._mw.log_message(f"Renamed group {old_name} → {new_name}")
             self._mark_dirty(new_name)
-            self._populate_tree()
+            self._populate_tree(renamed={old_name: new_name})
             self._apply_dirty_styling()
             self.data_changed.emit()
         except Exception as e:

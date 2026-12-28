@@ -2705,6 +2705,7 @@ class PokemonMoves(pokemon_data.PokemonMoves):
             if os.path.isfile(descs_c):
                 try:
                     import re as _re
+                    from core.gba_quotes import game_quotes
                     with open(descs_c, "r", encoding="utf-8") as fh:
                         desc_text = fh.read()
                     desc_changed = False
@@ -2731,7 +2732,7 @@ class PokemonMoves(pokemon_data.PokemonMoves):
                             + r"\s*\[\]\s*=\s*_\()\"(?:[^\\\"]|\\.)*\"(\s*\)\s*;)",
                             _re.S,
                         )
-                        c_desc = new_desc.replace('"', '\\"')
+                        c_desc = game_quotes(new_desc, descs_c).replace('"', '\\"')
                         updated = pat.sub(lambda m: m.group(1) + '"' + c_desc + '"' + m.group(2), desc_text)
                         if updated != desc_text:
                             desc_text = updated

@@ -62,7 +62,8 @@ class SpriteSetImportDialog(QDialog):
         intro = QLabel(
             "Pick your artist's PNGs. The normal sprite's pixels become the "
             "shared sprite; the shiny palette is auto-mapped from the shiny PNG "
-            "pixel-for-pixel, so both display exactly as drawn. Only Normal "
+            "pixel-for-pixel. The palette always comes from Normal Front, and "
+            "the back is matched to those colours. Only Normal "
             "Front is required — leave the rest blank if you don't have them.")
         intro.setWordWrap(True)
         intro.setStyleSheet("color:#aaa;")

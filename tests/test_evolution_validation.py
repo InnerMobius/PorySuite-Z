@@ -212,6 +212,9 @@ def test_rows_store_the_target_constant_in_column_zero(src):
 def test_dropdown_restore_uses_find_data(src):
     m = re.search(r"\n    def update_evolutions\(.*?(?=\n    def )", src, re.S)
     assert m
+    assert "self._show_evo_row_species(item)" in m.group(0)
+    m = re.search(r"\n    def _show_evo_row_species\(.*?(?=\n    def )", src, re.S)
+    assert m
     assert "evo_species.findData(" in m.group(0), (
         "update_evolutions must restore the target by constant, not by text"
     )

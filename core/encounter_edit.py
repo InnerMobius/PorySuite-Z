@@ -44,6 +44,12 @@ from typing import List, Optional
 CATEGORY_ORDER = ("land_mons", "water_mons", "rock_smash_mons", "fishing_mons")
 
 TIME_KEY = "time_of_day"
+# Level range given to the blank slots of a newly added category. Wild
+# Pokemon are never below level 5 in the stock games, so a new table starts
+# at 5-8 rather than 1-1.
+DEFAULT_MIN_LEVEL = 5
+DEFAULT_MAX_LEVEL = 8
+
 # A convenience marker the codegen reads: present on an entry iff ANY category
 # is split, holding the map's phase order. It lets the template gate on one key
 # and iterate the phases to emit the right number of headers, without hunting
@@ -316,34 +322,75 @@ class EncounterProject:
         entry[cat_key] = {k: block[k] for k in block if k != "phase"}
         self._sync_phases_key(entry)
 
-    def copy_phase_to_all(self, entry: dict, cat_key: str,
-                          source_phase_key: str) -> bool:
-        """Overwrite every OTHER phase of a split category with a deep copy of
-        `source_phase_key`'s table (encounter_rate + mons), so one loadout can be
-        filled in once and stamped across all times of day. Each phase keeps its
-        own `phase` key and field order. False if the category isn't split or the
-        source phase is missing.
+    def copy_phase_to(self, entry: dict, cat_key: str, source_phase_key: str,
+                      target_phase_keys: Optional[List[str]] = None) -> List[str]:
+        """Overwrite the chosen phases of a split category with a deep copy of
+        `source_phase_key`'s table (encounter_rate + mons), so one loadout can
+        be filled in once and stamped onto other times of day. `None` means
+        every other phase. Each phase keeps its own `phase` key and field
+        order; phases not chosen are untouched. Returns the phases written
+        (empty if the category isn't split or the source phase is missing).
         """
         cv = entry.get(cat_key)
         if not self.is_category_split(cv):
-            return False
+            return []
         src = None
         for ph in cv[TIME_KEY]:
             if ph.get("phase") == source_phase_key:
                 src = ph
                 break
         if src is None:
-            return False
+            return []
+        done = []
         for ph in cv[TIME_KEY]:
-            if ph.get("phase") == source_phase_key:
-                continue
             pk = ph.get("phase")
+            if pk == source_phase_key:
+                continue
+            if target_phase_keys is not None and pk not in target_phase_keys:
+                continue
             ph.clear()
             ph["phase"] = pk
             for k in src:
                 if k != "phase":
                     ph[k] = json.loads(json.dumps(src[k]))   # deep copy
-        return True
+            done.append(pk)
+        return done
+
+    @staticmethod
+    def is_empty_species(species) -> bool:
+        return species in (None, "", "SPECIES_NONE")
+
+    @classmethod
+    def empty_slot_count(cls, table: dict) -> int:
+        """How many slots of a table hold no species."""
+        return sum(1 for m in (table or {}).get("mons", [])
+                   if cls.is_empty_species(m.get("species")))
+
+    @classmethod
+    def has_empty_slots_while_on(cls, table: dict) -> bool:
+        """True when encounters can happen (rate above 0) but some slot is
+        empty. The stock engine starts a battle with whatever species the
+        rolled slot holds, so an empty slot gives a broken battle."""
+        try:
+            rate = int((table or {}).get("encounter_rate", 0))
+        except (TypeError, ValueError):
+            return False
+        return rate > 0 and cls.empty_slot_count(table) > 0
+
+    @staticmethod
+    def clear_table(table: dict) -> bool:
+        """Turn a table's encounters off: rate 0 and every slot's species
+        SPECIES_NONE. Levels and any other keys are kept. Only values that
+        differ are written; returns whether anything changed."""
+        changed = False
+        if table.get("encounter_rate") != 0:
+            table["encounter_rate"] = 0
+            changed = True
+        for m in table.get("mons", []):
+            if m.get("species") != "SPECIES_NONE":
+                m["species"] = "SPECIES_NONE"
+                changed = True
+        return changed
 
     def _sync_phases_key(self, entry: dict) -> None:
         """Keep `PHASES_KEY` present iff the entry has any split category. Placed
@@ -362,8 +409,14 @@ class EncounterProject:
         if cat_key in entry:
             return
         table = {"encounter_rate": default_rate,
-                 "mons": [{"min_level": 1, "max_level": 1,
+                 "mons": [{"min_level": DEFAULT_MIN_LEVEL,
+                           "max_level": DEFAULT_MAX_LEVEL,
                            "species": "SPECIES_NONE"} for _ in range(slot_count)]}
+        self._insert_category(entry, cat_key, table)
+
+    @staticmethod
+    def _insert_category(entry: dict, cat_key: str, value) -> None:
+        """Put a NEW category into `entry` in canonical order."""
         # Insert the new category in canonical order WITHOUT moving anything
         # else: before the first existing canonical category that ranks after
         # it, otherwise right after the last category. Keys PorySuite does not
@@ -383,9 +436,48 @@ class EncounterProject:
             cats = [i for i, k in enumerate(keys) if _is_category(k)]
             at = cats[-1] + 1 if cats else len(keys)
         items = list(entry.items())
-        items.insert(at, (cat_key, table))
+        items.insert(at, (cat_key, value))
         entry.clear()
         entry.update(items)
+
+    @staticmethod
+    def set_levels(table: dict, min_level: int, max_level: int) -> int:
+        """Give every slot of one `{encounter_rate, mons}` table the same level
+        range. Only values that actually differ are written, so applying the
+        range a table already has changes nothing. Returns how many slots
+        changed."""
+        changed = 0
+        for mon in (table or {}).get("mons", []):
+            hit = False
+            if mon.get("min_level") != min_level:
+                mon["min_level"] = min_level
+                hit = True
+            if mon.get("max_level") != max_level:
+                mon["max_level"] = max_level
+                hit = True
+            changed += hit
+        return changed
+
+    def copy_categories(self, src_entry: dict, dst_entry: dict,
+                        cat_keys: List[str]) -> List[str]:
+        """Copy whole categories (constant or split by time of day) from one
+        map's entry to another's, as deep copies. A category the destination
+        already has is replaced where it stands; a new one is placed in
+        canonical order. Everything else on the destination is left alone.
+        Returns the categories copied."""
+        done = []
+        for k in cat_keys:
+            if k not in src_entry or not _is_category(k):
+                continue
+            value = json.loads(json.dumps(src_entry[k]))       # deep copy
+            if k in dst_entry:
+                dst_entry[k] = value                           # keeps its place
+            else:
+                self._insert_category(dst_entry, k, value)
+            done.append(k)
+        if done:
+            self._sync_phases_key(dst_entry)
+        return done
 
     def remove_category(self, entry: dict, cat_key: str) -> None:
         """Remove a category entirely (constant or split)."""

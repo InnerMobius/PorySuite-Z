@@ -2984,6 +2984,9 @@ class OverworldGraphicsTab(QWidget):
         # Pending (W, H) per dirty sprite so the save path doesn't have to
         # re-read the spinbox state.  Keyed by gfx_const.
         self._pending_geometry: Dict[str, Tuple[int, int]] = {}
+        # Overworld renames waiting for Save (core/overworld_rename.py).
+        self._staged_renames: list = []
+        self._rename_templates = False
         # Per-sprite collision footprints (gfx_const → Footprint).  Loaded
         # from src/data/object_events/object_event_footprints.h on project
         # open, edited via the Edit Collision Footprint dialog, regenerated
@@ -3125,6 +3128,23 @@ class OverworldGraphicsTab(QWidget):
         )
         self._add_sprite_btn.clicked.connect(self._add_new_sprite)
         lv.addWidget(self._add_sprite_btn)
+
+        self._rename_sprite_btn = QPushButton("Rename Selected Sprite…")
+        self._rename_sprite_btn.setToolTip(
+            "Rename this overworld, or the whole set it belongs to, in the\n"
+            "maps, scripts, game code and files that use it. A creature,\n"
+            "trainer or line of dialogue with the same name is not touched.\n"
+            "Applied when you save."
+        )
+        self._rename_sprite_btn.setEnabled(False)
+        self._rename_sprite_btn.clicked.connect(self._rename_selected_sprite)
+        lv.addWidget(self._rename_sprite_btn)
+
+        self._rename_note = QLabel("")
+        self._rename_note.setWordWrap(True)
+        self._rename_note.setStyleSheet("color: #ffb74d;")
+        self._rename_note.hide()
+        lv.addWidget(self._rename_note)
 
         # Delete-sprite button.  Lives directly under "Add New Sprite"
         # so the two destructive-ish actions sit together visually.
@@ -3492,8 +3512,63 @@ class OverworldGraphicsTab(QWidget):
         self._search.textChanged.connect(self._rebuild_grid)
 
     # ────────────────────────────────────────────────────────── loading ──
-    def load(self, project_root: str) -> None:
-        """Parse C headers and populate the sprite browser."""
+    def _reload_keeping_edits(self) -> None:
+        """Read the project again after THIS TAB wrote to it, keeping what is
+        not saved yet. ``load()`` alone is F5: it discards unsaved work, so an
+        import used to lose its own palette and every staged rename.
+
+        Edits of a sprite or palette that is gone (deleted) are dropped."""
+        kept = {t: self._palettes[t] for t in self._palette_dirty
+                if t in self._palettes}
+        images = {g: self._sprite_imgs[g] for g in self._sprite_png_dirty
+                  if g in self._sprite_imgs}
+        anims = {g: self._all_sprites[g].anim_table for g in self._anim_dirty
+                 if g in self._all_sprites}
+        sizes = {g: self._pending_geometry[g] for g in self._geometry_dirty
+                 if g in self._pending_geometry}
+        feet = {g: self._footprints.get(g) for g in self._footprint_dirty}
+        renames, templates = self._staged_renames, self._rename_templates
+
+        self.load(self._project_root, keep_effects=True)
+
+        here = self._all_sprites
+        for tag, colors in kept.items():
+            if tag in self._pools_by_tag:
+                self._palettes[tag] = colors
+                self._palette_dirty.add(tag)
+        for gfx, img in images.items():
+            if gfx in here:
+                self._sprite_imgs[gfx] = img
+                self._sprite_png_dirty.add(gfx)
+        for gfx, table in anims.items():
+            if gfx in here:
+                here[gfx].anim_table = table
+                self._anim_dirty.add(gfx)
+        for gfx, size in sizes.items():
+            if gfx in here:
+                self._pending_geometry[gfx] = size
+                self._geometry_dirty.add(gfx)
+        for gfx, fp in feet.items():
+            if gfx in here:
+                if fp is None:
+                    self._footprints.pop(gfx, None)
+                else:
+                    self._footprints[gfx] = fp
+                self._footprint_dirty.add(gfx)
+        self._staged_renames = [
+            r for r in renames
+            if any(self._rename_covers(r, g) for g in here)]
+        self._rename_templates = templates and bool(self._staged_renames)
+        self._refresh_rename_note()
+        self._loading = True
+        try:
+            self._rebuild_grid()
+        finally:
+            self._loading = False
+
+    def load(self, project_root: str, *, keep_effects: bool = False) -> None:
+        """Parse C headers and populate the sprite browser, discarding every
+        unsaved edit (``keep_effects`` leaves the Field Effects page alone)."""
         # Kill any pending debounce refresh so a stale timer can't re-dirty
         # the grid after we clear the dirty state below.
         self._list_refresh_timer.stop()
@@ -3539,6 +3614,10 @@ class OverworldGraphicsTab(QWidget):
         # Delete button is meaningless without a selected sprite.
         if hasattr(self, "_delete_sprite_btn"):
             self._delete_sprite_btn.setEnabled(False)
+        self._rename_sprite_btn.setEnabled(False)
+        self._staged_renames = []
+        self._rename_templates = False
+        self._refresh_rename_note()
 
         # Reset ALL right-panel visual state to clean.  Without this the
         # palette-frame amber highlight, stale swatch colours, and stale sprite
@@ -3638,7 +3717,8 @@ class OverworldGraphicsTab(QWidget):
             self._loading = False
 
         # Load field effect sprites tab
-        self._fe_tab.load(project_root)
+        if not keep_effects:
+            self._fe_tab.load(project_root)
 
         # Emote / VS-seeker frame-9 sweep.  For projects whose vanilla NPC
         # PNGs already carry a 10th frame the engine doesn't currently
@@ -3764,7 +3844,7 @@ class OverworldGraphicsTab(QWidget):
 
         # Reload so the survey updates and per-sprite detail panels
         # reflect the new state.
-        self.load(self._project_root)
+        self._reload_keeping_edits()
 
     def _build_per_sprite_emote_section(self, entry: SpriteEntry) -> Optional[QWidget]:
         """Return a widget showing the 10th-frame thumbnail + an Upgrade
@@ -4103,7 +4183,8 @@ class OverworldGraphicsTab(QWidget):
                        entry.gfx_const == self._current_sprite.gfx_const)
         is_dirty = (entry.palette_tag in self._palette_dirty
                     or entry.gfx_const in self._anim_dirty
-                    or entry.gfx_const in self._footprint_dirty)
+                    or entry.gfx_const in self._footprint_dirty
+                    or self._is_rename_staged(entry.gfx_const))
         if is_selected:
             border_color = "#1565c0"
         elif is_dirty:
@@ -4168,8 +4249,64 @@ class OverworldGraphicsTab(QWidget):
         # Enable the Delete button now that a sprite is selected.
         if hasattr(self, "_delete_sprite_btn"):
             self._delete_sprite_btn.setEnabled(True)
+        self._rename_sprite_btn.setEnabled(True)
         # Rebuild grid to update selection highlight
         self._rebuild_grid()
+
+    # ── renaming ─────────────────────────────────────────────────────────
+    # Staged here and written as the LAST step of Save All: every other
+    # editor still knows the old name, so the rename must run after they have
+    # all written their files.
+
+    @staticmethod
+    def _rename_covers(r, gfx_const: str) -> bool:
+        from core.overworld_rename import GFX
+        return (gfx_const == GFX + r.old
+                or (r.whole_set and gfx_const.startswith(f"{GFX}{r.old}_")))
+
+    def _is_rename_staged(self, gfx_const: str) -> bool:
+        return any(self._rename_covers(r, gfx_const)
+                   for r in self._staged_renames)
+
+    def _refresh_rename_note(self) -> None:
+        self._rename_note.setText("\n".join(
+            f"On Save: {r.old} becomes {r.new}"
+            + (" (whole set)" if r.whole_set else "")
+            for r in self._staged_renames))
+        self._rename_note.setVisible(bool(self._staged_renames))
+
+    def _rename_selected_sprite(self) -> None:
+        entry = self._current_sprite
+        if entry is None or not self._project_root:
+            return
+        from ui.overworld_rename_dialog import OverworldRenameDialog
+        dlg = OverworldRenameDialog(
+            self._project_root, entry.gfx_const,
+            [s.gfx_const for s in self._all_sprites.values() if s.gfx_const],
+            self._staged_renames, self._rename_templates, self)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._staged_renames = dlg.renames()
+        self._rename_templates = dlg.change_templates()
+        self._refresh_rename_note()
+        self._rebuild_grid()
+        if self._staged_renames:
+            self.modified.emit()
+
+    def take_staged_renames(self) -> tuple:
+        """Hand the staged renames to Save All, which gives them back through
+        :meth:`restore_staged_renames` when they could not be applied."""
+        taken = (list(self._staged_renames), self._rename_templates)
+        self._staged_renames = []
+        self._rename_templates = False
+        self._refresh_rename_note()
+        return taken
+
+    def restore_staged_renames(self, taken: tuple) -> None:
+        self._staged_renames, self._rename_templates = list(taken[0]), taken[1]
+        self._refresh_rename_note()
+        self._rebuild_grid()
+        self.modified.emit()
 
     def _delete_selected_sprite(self) -> None:
         """Delete the currently-selected overworld sprite from the project.
@@ -4273,7 +4410,7 @@ class OverworldGraphicsTab(QWidget):
                 f"Applied:\n{apl_lines}\n\nErrors:\n{err_lines}",
             )
             # Reload anyway so the UI reflects whatever did land.
-            self.load(self._project_root)
+            self._reload_keeping_edits()
             return
 
         QMessageBox.information(
@@ -4284,7 +4421,7 @@ class OverworldGraphicsTab(QWidget):
             + "\n\nClick Make Modern (Ctrl+Shift+M) to rebuild.",
         )
         # Reload the tab so the grid + pools rebuild without this sprite.
-        self.load(self._project_root)
+        self._reload_keeping_edits()
 
     def _load_sprite_palette(self, entry: SpriteEntry) -> None:
         """Load the selected sprite's palette into the swatch editor."""
@@ -4619,12 +4756,27 @@ class OverworldGraphicsTab(QWidget):
                     self._frame_hint_lbl.setStyleSheet(
                         "color: #ffb74d; font-size: 10px;"
                     )
-                    self._frame_hint_lbl.setText(plan.message)
+                    self._frame_hint_lbl.setText(
+                        self._frame_table_hint(entry, plan, w, h))
                     return
         self._frame_hint_lbl.setStyleSheet(
             "color: #888; font-size: 10px;"
         )
         self._frame_hint_lbl.setText("  ·  ".join(parts))
+
+    def _frame_table_hint(self, entry, plan, w: int, h: int) -> str:
+        """What to do about a size the sprite's frame table cannot follow."""
+        n = self._sheet_frame_count(entry.png_path, w, h)
+        pics = f"{n} frame{'' if n == 1 else 's'}"
+        if plan.can_rebuild:
+            return (f"{pics} at {w}×{h}. The sprite's frame order was made "
+                    f"for its old picture, so Save will ask to replace it. "
+                    f"Answer Yes to use the {pics} of this sheet.")
+        pick = self._suggest_anim_table_for_count(n)
+        if pick:
+            return (f"{pics} at {w}×{h}, but the selected animation needs "
+                    f"more. Pick \"{pick}\" in the Animation box.")
+        return plan.message
 
     @staticmethod
     def _suggest_anim_table_for_count(n_frames: int) -> str:
@@ -5178,6 +5330,7 @@ class OverworldGraphicsTab(QWidget):
 
     def _detect_resize_target(
         self, png_path: str, cur_fw: int, cur_fh: int,
+        loop_frames: int = 0,
     ) -> Tuple[Optional[int], Optional[int]]:
         """Heuristic — silent — pick the best (frame_w, frame_h) for a
         freshly-imported PNG without asking the user.
@@ -5188,6 +5341,8 @@ class OverworldGraphicsTab(QWidget):
         alone, the same as before this feature existed.
 
         Priority order:
+          0. **The loop the user just picked** (``loop_frames``, see
+             ``_picked_loop_frames``): a one-row sheet of that many frames.
           1. **Keep current geometry** when PNG height matches the
              sprite's current ``cur_fh`` AND ``cur_fw`` cleanly divides
              the PNG width.  Same-shape replacements stay same-shape.
@@ -5211,11 +5366,26 @@ class OverworldGraphicsTab(QWidget):
         if probe.isNull():
             return None, None
         return self._resize_target_for_dims(
-            probe.width(), probe.height(), cur_fw, cur_fh)
+            probe.width(), probe.height(), cur_fw, cur_fh, loop_frames)
+
+    def _picked_loop_frames(self, gfx_const: str, anim_table: str) -> int:
+        """Frame count of the Generic Loop picked for a sprite and not saved
+        yet, else 0. A saved one says nothing about the next sheet."""
+        if gfx_const not in self._anim_dirty:
+            return 0
+        from core.anim_table_upgrade import (
+            GENERIC_LOOP_FRAME_COUNTS, generic_loop_table_symbol,
+        )
+        for n in GENERIC_LOOP_FRAME_COUNTS:
+            if anim_table in (generic_loop_table_symbol(n, False),
+                              generic_loop_table_symbol(n, True)):
+                return n
+        return 0
 
     @staticmethod
     def _resize_target_for_dims(
         png_w: int, png_h: int, cur_fw: int, cur_fh: int,
+        loop_frames: int = 0,
     ) -> Tuple[Optional[int], Optional[int]]:
         """The frame size :meth:`_detect_resize_target` picks for a sheet of
         ``png_w`` x ``png_h`` — usable before the sheet is written."""
@@ -5223,6 +5393,12 @@ class OverworldGraphicsTab(QWidget):
             return None, None
 
         from core.overworld_sprite_geometry import validate
+
+        # Priority 0: one row of exactly the frames the picked loop plays.
+        if loop_frames and png_w % loop_frames == 0:
+            ok, _ = validate(png_w // loop_frames, png_h)
+            if ok:
+                return png_w // loop_frames, png_h
 
         # Priority 1: keep current geometry when PNG height matches.
         if (cur_fh > 0 and cur_fw > 0 and cur_fh == png_h
@@ -5257,6 +5433,7 @@ class OverworldGraphicsTab(QWidget):
         png_path: str,
         old_frames: Optional[int] = None,
         rebuild_table: bool = False,
+        loop_frames: int = 0,
     ) -> None:
         """Bring GraphicsInfo / pic table / spritesheet_rules.mk in sync
         with the PNG that was just written by Import Manually.
@@ -5277,7 +5454,8 @@ class OverworldGraphicsTab(QWidget):
         """
         if not info_name or not png_path:
             return
-        new_fw, new_fh = self._detect_resize_target(png_path, cur_fw, cur_fh)
+        new_fw, new_fh = self._detect_resize_target(
+            png_path, cur_fw, cur_fh, loop_frames)
         if new_fw is None or new_fh is None:
             return
         if new_fw == cur_fw and new_fh == cur_fh:
@@ -5297,7 +5475,7 @@ class OverworldGraphicsTab(QWidget):
             if not okn:
                 self._warn_frame_table_kept(errn)
                 return
-            self.load(self._project_root)
+            self._reload_keeping_edits()
             ne = self._all_sprites.get(gfx_const)
             if ne is not None:
                 self._current_sprite = ne
@@ -5329,6 +5507,12 @@ class OverworldGraphicsTab(QWidget):
             self._warn_frame_table_kept(errs2)
             return
 
+        # The sheet's own size is on disk now; an older pending one is void.
+        self._geometry_dirty.discard(gfx_const)
+        self._pending_geometry.pop(gfx_const, None)
+        if self._planned_anim_after_resize(old_anim_table, new_count):
+            self._anim_dirty.discard(gfx_const)
+
         # Stale per-sprite cycle anim cleanup + reload.  Wrapped in
         # try so any failure here doesn't surface a dialog either.
         try:
@@ -5337,7 +5521,7 @@ class OverworldGraphicsTab(QWidget):
         except Exception:
             pass
         try:
-            self.load(self._project_root)
+            self._reload_keeping_edits()
             new_entry = self._all_sprites.get(gfx_const)
             if new_entry is not None:
                 self._current_sprite = new_entry
@@ -5451,6 +5635,7 @@ class OverworldGraphicsTab(QWidget):
     def _confirm_frame_table_for_import(
         self, info_name: str, anim_table: str,
         cur_fw: int, cur_fh: int, png_w: int, png_h: int,
+        loop_frames: int = 0,
     ) -> Optional[Tuple[Optional[int], bool]]:
         """Check, BEFORE Import Manually writes anything, what the new sheet
         does to the sprite's frame table, and ask the user where a choice is
@@ -5471,7 +5656,7 @@ class OverworldGraphicsTab(QWidget):
         old_frames = (png_frame_count(entry.png_path, cur_fw, cur_fh)
                       if entry is not None and entry.png_path else None)
         new_fw, new_fh = self._resize_target_for_dims(
-            png_w, png_h, cur_fw, cur_fh)
+            png_w, png_h, cur_fw, cur_fh, loop_frames)
         if new_fw is None or new_fh is None:
             return old_frames, False
         new_frames = (png_w // new_fw) * (png_h // new_fh)
@@ -5480,7 +5665,7 @@ class OverworldGraphicsTab(QWidget):
             planned = self._planned_anim_after_resize(anim_table, new_frames)
         plan = plan_pic_table(
             self._project_root, info_name, new_fw, new_fh, new_frames,
-            old_frames=old_frames, anim_table=planned)
+            old_frames=old_frames, anim_table=planned or anim_table or None)
         rebuild_text = (
             f"Rebuild it as one slot per picture (0-{new_frames - 1})? This "
             f"replaces the current arrangement.")
@@ -5533,7 +5718,10 @@ class OverworldGraphicsTab(QWidget):
         )
         return plan_pic_table(
             self._project_root, info_name, w, h, new_count,
-            old_frames=png_frame_count(entry.png_path, cur_w, cur_h))
+            old_frames=png_frame_count(entry.png_path, cur_w, cur_h),
+            # The animation selected in the tab, saved or not: Save writes
+            # it before the size.
+            anim_table=getattr(entry, "anim_table", "") or None)
 
     def _ask_rebuild_frame_table_for_resize(
         self, entry, info_name: str, w: int, h: int,
@@ -5708,22 +5896,27 @@ class OverworldGraphicsTab(QWidget):
         # is written, so a refusal or a cancel leaves every file untouched.
         captured_old_frames: Optional[int] = None
         rebuild_table = False
+        loop_frames = self._picked_loop_frames(
+            captured_gfx_const, captured_anim_table)
         if manual and remapped_img is not None and captured_info_name:
             decision = self._confirm_frame_table_for_import(
                 captured_info_name, captured_anim_table,
                 captured_cur_fw, captured_cur_fh,
-                remapped_img.width(), remapped_img.height())
+                remapped_img.width(), remapped_img.height(), loop_frames)
             if decision is None:
                 return
             captured_old_frames, rebuild_table = decision
-        if manual and remapped_img is not None:
-            self._save_remapped_sprite_png(remapped_img, colors)
+        picture_saved = (
+            manual and remapped_img is not None
+            and self._save_remapped_sprite_png(remapped_img, colors))
 
         # ── Apply: either fork a new tag or rewrite the shared one ────
         if fork_mode:
             self._apply_palette_fork(colors)
         else:
             self._apply_palette_to_tag(tag, colors)
+            if picture_saved:
+                self._write_imported_palette(tag, colors)
 
         # ── Post-processing for manual mode ──────────────────────────
         # When the new sheet's dimensions hint that the sprite's frame
@@ -5734,6 +5927,14 @@ class OverworldGraphicsTab(QWidget):
         # If the detected layout matches the current geometry, this block
         # is a clean no-op.
         if manual and captured_info_name:
+            if picture_saved and captured_gfx_const in self._anim_dirty:
+                # The frame table below is judged and written for the
+                # animation picked in the tab, so that goes to disk with it.
+                from core.anim_table_upgrade import _rewrite_sprite_anims
+                if _rewrite_sprite_anims(
+                        self._project_root, captured_info_name,
+                        captured_anim_table)[0]:
+                    self._anim_dirty.discard(captured_gfx_const)
             self._sync_metadata_after_manual_import(
                 captured_gfx_const,
                 captured_info_name,
@@ -5743,17 +5944,18 @@ class OverworldGraphicsTab(QWidget):
                 self._current_sprite.png_path,
                 old_frames=captured_old_frames,
                 rebuild_table=rebuild_table,
+                loop_frames=loop_frames,
             )
 
     def _save_remapped_sprite_png(
         self, remapped: QImage, palette: List[Color],
-    ) -> None:
+    ) -> bool:
         """Overwrite the current sprite's source PNG with a remapped
         indexed image.  Surfaces a clear error dialog on failure so the
         user knows the palette landed but the image didn't.
         """
         if not self._current_sprite or not self._current_sprite.png_path:
-            return
+            return False
         dest = self._current_sprite.png_path
         try:
             from ui.dialogs.manual_palette_pick_dialog import save_remapped_image
@@ -5764,7 +5966,7 @@ class OverworldGraphicsTab(QWidget):
                 self, "Image Save Failed",
                 f"Couldn't save the remapped image to:\n{dest}\n\n{exc}",
             )
-            return
+            return False
         if not ok:
             QMessageBox.warning(
                 self, "Image Save Failed",
@@ -5772,6 +5974,33 @@ class OverworldGraphicsTab(QWidget):
                 "The palette was loaded into the editor but the PNG on "
                 "disk was not updated.  Check folder permissions.",
             )
+            return False
+        # An older unsaved copy of this picture must not be written over the
+        # import by the next Save.
+        for gfx, entry in self._all_sprites.items():
+            if entry.png_path == dest:
+                self._sprite_imgs.pop(gfx, None)
+                self._sprite_png_dirty.discard(gfx)
+        return True
+
+    def _write_imported_palette(self, tag: str, colors: List[Color]) -> None:
+        """Save an imported picture's palette together with the picture.
+
+        The picture's pixels only mean anything with these colours, so the
+        two must never be apart on disk. The palette stays marked unsaved:
+        Save still bakes it into the other pictures that share it."""
+        pal = self._pal_paths.get(tag, "")
+        gbapal = self._gbapal_paths.get(tag, "")
+        if not pal or not gbapal:
+            return
+        from core.overworld_palette_io import write_palette_pair
+        if not all(write_palette_pair(gbapal, pal, colors)):
+            QMessageBox.warning(
+                self, "Palette Not Saved Yet",
+                f"The picture was saved, but its palette file could not be "
+                f"written:\n{pal}\n\nUntil it is, the sprite shows the wrong "
+                f"colours. The palette is still here unsaved: check the file "
+                f"is not locked, then use Save All.")
 
     def _apply_palette_to_tag(self, tag: str, colors: List[Color]) -> None:
         """Existing in-memory + bus update for the (possibly shared) tag."""
@@ -5830,7 +6059,7 @@ class OverworldGraphicsTab(QWidget):
             )
             # Even on partial success the disk may have stale state;
             # reload to surface whatever DID land.
-            self.load(self._project_root)
+            self._reload_keeping_edits()
             return
 
         # Push palette into the bus immediately so other tabs / icon
@@ -5853,7 +6082,7 @@ class OverworldGraphicsTab(QWidget):
         # new tag.  The sprite list re-selects by gfx_const so the user
         # stays on the same sprite after reload.
         target_gfx = self._current_sprite.gfx_const
-        self.load(self._project_root)
+        self._reload_keeping_edits()
         try:
             for entry in self._all_sprites.values():
                 if entry.gfx_const == target_gfx:
@@ -6167,7 +6396,7 @@ class OverworldGraphicsTab(QWidget):
             # Push new constant into EVENTide's ConstantsManager immediately
             self._notify_new_gfx_constant(gfx_const, dlg.png_path)
             # Reload to pick up the new sprite
-            self.load(self._project_root)
+            self._reload_keeping_edits()
         else:
             err_str = "\n".join(f"  ! {e}" for e in error_list)
             QMessageBox.warning(
@@ -6178,7 +6407,7 @@ class OverworldGraphicsTab(QWidget):
                 f"You may need to fix the remaining entries manually."
             )
             self._notify_new_gfx_constant(gfx_const, dlg.png_path)
-            self.load(self._project_root)
+            self._reload_keeping_edits()
 
     # ──────────────────────────────────────────────── dynamic palettes ──
     def _update_dowp_status(self) -> None:
@@ -6345,7 +6574,8 @@ class OverworldGraphicsTab(QWidget):
         self.gfx_constants_changed.emit()
 
     def has_unsaved_changes(self) -> bool:
-        return (bool(self._palette_dirty) or bool(self._sprite_png_dirty)
+        return (bool(self._staged_renames)
+                or bool(self._palette_dirty) or bool(self._sprite_png_dirty)
                 or bool(self._anim_dirty)
                 or bool(self._footprint_dirty)
                 or bool(self._geometry_dirty)

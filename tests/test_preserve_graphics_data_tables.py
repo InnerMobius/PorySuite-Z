@@ -168,7 +168,10 @@ def test_failed_write_leaves_the_file_whole(project):
         ok, errs = c.save_all()
     finally:
         os.chmod(p, 0o666)
-    assert errs == ["elev:SPECIES_BEEDRILL"] and ok == 0
+    # The refusal names the row AND says why (2026-12-24: it named only the
+    # row, so a locked file looked like a bug in the edit).
+    assert len(errs) == 1 and ok == 0
+    assert errs[0].startswith("elev:SPECIES_BEEDRILL (") and errs[0].endswith(")")
     assert _read(project, gd.ELEVATION_REL) == before
     assert not os.path.exists(p + ".porysuite-tmp")
     assert c.has_pending_changes()

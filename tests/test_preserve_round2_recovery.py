@@ -26,6 +26,7 @@ import re
 import shutil
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -194,13 +195,11 @@ def test_form_save_cancel_reaches_failure_list_and_keep_is_remembered(tmp_path, 
 
         def __init__(self, answer):
             self.answer, self.asked, self.logged = answer, 0, []
+            self.logSignal = types.SimpleNamespace(emit=self.logged.append)
 
         def _ask_generated_form_files(self, title, paths):
             self.asked += 1
             return self.answer
-
-        def log_message(self, m):
-            self.logged.append(m)
 
     before = _tree(root)
     cancel = Stand(None)

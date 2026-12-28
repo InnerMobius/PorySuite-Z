@@ -30,6 +30,7 @@ what it was when the dialog opened. So:
 Every test here was run against the pre-fix code first and watched fail,
 except the ones marked as guards for behaviour that was already right.
 """
+import contextlib
 import os
 import sys
 import types
@@ -170,6 +171,9 @@ class _Service:
     def staged_rename(self, kind, old):
         return None
 
+    def preview_session(self):
+        return contextlib.nullcontext()
+
     def rename_move(self, old, new, display_name="", preview=False):
         if not preview:
             self.queued.append((old, new, display_name))
@@ -294,7 +298,7 @@ def _species_window(monkeypatch, names):
                                    species_name=QLineEdit())
     win._mark_list_item_dirty = lambda *a, **k: None
     win.sectionDirtyChanged = types.SimpleNamespace(emit=lambda *a: None)
-    for helper in ("_show_species_name", "_apply_species_name_only",
+    for helper in ("_relabel_evo_species", "_show_species_name", "_apply_species_name_only",
                    "_staged_rename_for", "_cancel_staged_rename"):
         fn = getattr(mw.MainWindow, helper, None)
         if fn is not None:

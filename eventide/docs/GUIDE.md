@@ -143,7 +143,8 @@ Yes. The trainer constant (e.g. `TRAINER_LASS_IRIS`) is defined once in PorySuit
 Each NPC can have multiple "pages" — these are separate script labels that the main script can jump to using `goto` or `goto_if_set`. Common patterns:
 - **Before/after flag**: Page 1 checks a flag, jumps to Page 2 if set
 - **Item giver**: Page 1 gives the item, Page 2 is the "already got it" text
-- **Trainer**: Usually just one page (the battle command handles the state internally)
+- **Trainer**: Usually just one page. The tabs above the command list split it into the first battle, what they say once beaten, and the rematch
+- **Trainer who waits for others**: Page 1 says "not yet"; Page 2 has the battle, with a **Trainer ... is beaten** condition for each one that must come first
 
 ### How do I make an NPC that only appears after a certain point in the game?
 

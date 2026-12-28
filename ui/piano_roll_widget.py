@@ -1129,7 +1129,15 @@ class PianoRollCanvas(QWidget):
         n['duration'] = max(self._snap_ticks, n['duration'])
 
     def _drag_move_notes(self, pos: QPointF):
-        """Move all selected notes by the drag delta."""
+        """Move all selected notes by the drag delta.
+
+        The selection moves as ONE block: the delta is limited so its
+        earliest note stops at tick 0 and its lowest / highest note at pitch
+        0 / 127, and every note gets that same delta. Each note used to be
+        clamped on its own instead, so dragging a selection past the start
+        piled the leading notes onto tick 0 (identical notes stacked on top
+        of each other, which look deleted) while the rest kept moving, and
+        the passage's timing was destroyed."""
         if self._drag_note_idx < 0:
             return
         if self._drag_note_idx not in self._drag_originals:
@@ -1143,12 +1151,18 @@ class PianoRollCanvas(QWidget):
         delta_tick = new_tick - orig['tick']
         delta_pitch = new_pitch - orig['pitch']
 
-        # Apply delta to all selected notes
+        originals = [so for si, so in self._drag_originals.items()
+                     if 0 <= si < len(self._notes)]
+        delta_tick = max(delta_tick, -min(so['tick'] for so in originals))
+        delta_pitch = max(-min(so['pitch'] for so in originals),
+                          min(127 - max(so['pitch'] for so in originals), delta_pitch))
+
+        # Apply the same delta to all selected notes
         for si, so in self._drag_originals.items():
             if 0 <= si < len(self._notes):
                 n = self._notes[si]
-                n['tick'] = max(0, so['tick'] + delta_tick)
-                n['pitch'] = max(0, min(127, so['pitch'] + delta_pitch))
+                n['tick'] = so['tick'] + delta_tick
+                n['pitch'] = so['pitch'] + delta_pitch
 
     def _drag_resize_note(self, pos: QPointF):
         """Resize note duration by dragging the right edge."""

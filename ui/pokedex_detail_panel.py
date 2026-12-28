@@ -332,8 +332,7 @@ class PokedexDetailPanel(QWidget):
 
         self._play_cry_btn = QPushButton("\u25B6 Play Cry")
         self._play_cry_btn.setToolTip(
-            "Play this species' cry sample\n"
-            "(sound/direct_sound_samples/cries/*.wav)"
+            "Play this species' saved cry the way the game plays it"
         )
         self._play_cry_btn.setFixedWidth(90)
         self._play_cry_btn.clicked.connect(self.play_cry_requested.emit)
