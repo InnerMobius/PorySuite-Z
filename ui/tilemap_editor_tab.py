@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from ui import project_file_dialogs as pfd
 from typing import Optional
 
 from PyQt6.QtCore import (
@@ -262,9 +263,9 @@ class PaletteEditorWidget(QWidget):
     def _import_pal(self, slot: int):
         if not self._palette_set:
             return
-        path, _ = QFileDialog.getOpenFileName(
-            self, f"Import Palette for Slot {slot}",
-            "", "JASC Palette (*.pal);;All files (*)")
+        path = pfd.get_open_file_name(
+            self, f"Import Palette for Slot {slot}", "tilemap_palettes",
+            "JASC Palette (*.pal);;All files (*)")
         if not path:
             return
         from ui.palette_utils import read_jasc_pal
@@ -289,8 +290,8 @@ class PaletteEditorWidget(QWidget):
     def _export_pal(self, slot: int):
         if not self._palette_set or not self._palette_set.is_slot_loaded(slot):
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, f"Export Palette Slot {slot}",
+        path = pfd.get_save_file_name(
+            self, f"Export Palette Slot {slot}", "tilemap_palettes",
             _slot_export_filename(self._palette_set, slot),
             "JASC Palette (*.pal)")
         if not path:
@@ -302,9 +303,9 @@ class PaletteEditorWidget(QWidget):
     def _extract_from_png(self, slot: int):
         if not self._palette_set:
             return
-        path, _ = QFileDialog.getOpenFileName(
+        path = pfd.get_open_file_name(
             self, f"Extract Palette from PNG for Slot {slot}",
-            "", "PNG images (*.png);;All files (*)")
+            "tilemap_palette_png", "PNG images (*.png);;All files (*)")
         if not path:
             return
         img = QImage(path)
@@ -355,8 +356,8 @@ class PaletteEditorWidget(QWidget):
         action = menu.exec(self.mapToGlobal(self.rect().center()))
 
         if action == act_separate:
-            dir_path = QFileDialog.getExistingDirectory(
-                self, "Export All Palettes to Directory")
+            dir_path = pfd.get_existing_directory(
+                self, "Export All Palettes to Directory", "tilemap_palettes")
             if not dir_path:
                 return
             from ui.palette_utils import write_jasc_pal
@@ -371,10 +372,9 @@ class PaletteEditorWidget(QWidget):
                 self, "Export", f"Exported {count} palette(s) to {dir_path}")
 
         elif action == act_combined:
-            path, _ = QFileDialog.getSaveFileName(
-                self, "Export Combined 256-Color Palette",
-                "palette_256.pal",
-                "JASC Palette (*.pal)")
+            path = pfd.get_save_file_name(
+                self, "Export Combined 256-Color Palette", "tilemap_palettes",
+                "palette_256.pal", "JASC Palette (*.pal)")
             if not path:
                 return
             from ui.palette_utils import write_jasc_pal
@@ -2792,9 +2792,9 @@ class TilemapEditorTab(QWidget):
         if not action:
             return
 
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Import JASC Palette",
-            "", "JASC Palette (*.pal);;All files (*)")
+        path = pfd.get_open_file_name(
+            self, "Import JASC Palette", "tilemap_palettes",
+            "JASC Palette (*.pal);;All files (*)")
         if not path:
             return
         from ui.palette_utils import read_jasc_pal
@@ -2858,8 +2858,8 @@ class TilemapEditorTab(QWidget):
         act_combined = menu.addAction("Export as single 256-color .pal file...")
         action = menu.exec(self.cursor().pos())
         if action == act_separate:
-            dir_path = QFileDialog.getExistingDirectory(
-                self, "Export All Palettes to Directory")
+            dir_path = pfd.get_existing_directory(
+                self, "Export All Palettes to Directory", "tilemap_palettes")
             if not dir_path:
                 return
             from ui.palette_utils import write_jasc_pal
@@ -2873,10 +2873,9 @@ class TilemapEditorTab(QWidget):
             QMessageBox.information(
                 self, "Export", f"Exported {count} palette(s) to {dir_path}")
         elif action == act_combined:
-            path, _ = QFileDialog.getSaveFileName(
-                self, "Export Combined 256-Color Palette",
-                "palette_256.pal",
-                "JASC Palette (*.pal)")
+            path = pfd.get_save_file_name(
+                self, "Export Combined 256-Color Palette", "tilemap_palettes",
+                "palette_256.pal", "JASC Palette (*.pal)")
             if not path:
                 return
             from ui.palette_utils import write_jasc_pal

@@ -193,6 +193,10 @@ def _move_window(monkeypatch):
         data={"pokemon_moves": types.SimpleNamespace(data=moves)})
     win.ui = types.SimpleNamespace(moves_widget=_MovesWidget(moves))
     win._on_move_edited = lambda: None
+    # The handler reads the project's move-name length limit. An empty temp
+    # folder has no headers, so the stock limit applies.
+    import tempfile
+    win.project_info = {"dir": tempfile.gettempdir()}
     import ui.mainwindow as _mw
     for _helper in ("_staged_rename_for", "_cancel_staged_rename"):
         _fn = getattr(_mw.MainWindow, _helper, None)

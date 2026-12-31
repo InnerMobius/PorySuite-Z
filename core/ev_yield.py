@@ -29,7 +29,8 @@ never drift from the data):
 Stage comes from the project's REAL evolution graph, oriented by
 ``core.stat_balance.classify_evolution_edges`` so a reversible evolution
 (devolution) never miscounts as an incoming forward edge. When the graph
-cannot say (an unresolved cycle), the result says so and the UI lets the
+cannot say (an unresolved cycle, or a circular evolution path with no
+single first stage), the result says so and the UI lets the
 user pick the stage instead of guessing.
 """
 from __future__ import annotations
@@ -103,6 +104,11 @@ def classify_project_stage(species: str,
                 "This creature is part of an evolution cycle whose "
                 "direction could not be determined from the project's "
                 "data, so its stage is not guessed.")
+    if edges.in_cyclic_group(species):
+        return ("uncertain",
+                "This creature is part of a circular evolution path (these "
+                "creatures can evolve into one another), so there is no "
+                "single first or final stage and its stage is not guessed.")
     evolves = bool(edges.forward.get(species))
     has_pre = any(species in tgts for tgts in edges.forward.values())
     rev = edges.reverse_edges_touching(species)

@@ -29,7 +29,7 @@ UNKNOWN = "unknown"
 # ── Kinds ───────────────────────────────────────────────────────────────────
 MANUAL = "manual"     # user clicks Install (and maybe Remove) in the window
 ONE_WAY = "oneway"    # user clicks Install; there is no undo
-AUTO = "auto"         # applied by a feature when first needed; status only
+AUTO = "auto"         # applied by a feature when first needed; status, maybe Remove
 
 
 class EnginePatchError(RuntimeError):
@@ -320,6 +320,33 @@ def _prize_money_status(root: str) -> PatchStatus:
                                   f"(stock is ×4).")
 
 
+def _egg_species_status(root: str) -> PatchStatus:
+    from core import egg_species
+    st = egg_species.status(root)
+    return PatchStatus(st.state, st.detail)
+
+
+def _evolution_capacity_status(root: str) -> PatchStatus:
+    from core import evolution_capacity as ec
+    cap = ec.read_capacity(root)
+    if cap is None:
+        return PatchStatus(NOT_APPLICABLE, f"No {ec.CONSTANT} in this "
+                           "project's headers.")
+    top, _who = ec.most_used(root)
+    detail = (f"Room for {cap} evolutions per species (stock FireRed: "
+              f"{ec.VANILLA_CAPACITY}); the most any species uses is {top}.")
+    return PatchStatus(INSTALLED if cap > ec.VANILLA_CAPACITY
+                       else NOT_INSTALLED, detail)
+
+
+def _egg_species_remove(root: str) -> str:
+    from core import egg_species
+    try:
+        return egg_species.remove(root)
+    except egg_species.EggPatchError as exc:
+        raise EnginePatchError(str(exc)) from exc
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # The registry
 # ─────────────────────────────────────────────────────────────────────────────
@@ -376,6 +403,19 @@ _SPECS: List[PatchSpec] = [
         status=_music_override_status,
         install=_music_override_install,
         remove=_music_override_remove,
+    ),
+    PatchSpec(
+        key="evolution_capacity",
+        title="Evolutions per species",
+        explanation=(
+            "How many evolutions each species can have (EVOS_PER_MON; stock "
+            "FireRed has room for 5). Raising it costs a little ROM and "
+            "nothing in RAM or save files. The window checks every engine "
+            "function that reads the evolution table before changing the one "
+            "number."),
+        kind=MANUAL,
+        status=_evolution_capacity_status,
+        opens_dialog="evolution_capacity",
     ),
     # ── One-way ─────────────────────────────────────────────────────────
     PatchSpec(
@@ -440,6 +480,16 @@ _SPECS: List[PatchSpec] = [
                     "NPC dialogue uses the standard text color.",
         kind=AUTO, status=_gender_dialogue_status,
         managed_by="Config tab"),
+    PatchSpec(
+        key="egg_species", title="Egg Species table",
+        explanation="Eggs hatch as the species chosen per Pokémon, instead "
+                    "of stock FireRed's walk back through the evolution "
+                    "table (which devolution and transformation rows "
+                    "confuse). Optional: projects without it keep stock "
+                    "breeding. Remove puts stock GetEggSpecies back and "
+                    "keeps the table file.",
+        kind=AUTO, status=_egg_species_status, remove=_egg_species_remove,
+        managed_by="Pokemon tab (Breeding box, Egg species → Set up…)"),
     PatchSpec(
         key="prize_money", title="Battle prize multiplier",
         explanation="How much prize money battles pay out.",

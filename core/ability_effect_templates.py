@@ -16,6 +16,8 @@ import re
 from collections import OrderedDict
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.ability_code_usage import ability_uses
+
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Value maps — dropdown choices for each parameter type
@@ -140,6 +142,63 @@ WEATHER_SPEED_CHOICES: list[tuple[str, str]] = [
     # speed templates that only READ weather.
     ("Hail / Snow", "B_WEATHER_HAIL"),
 ]
+
+# A project with a weather of its own for snow, next to hail.
+_SNOW_CHOICE: tuple[str, dict] = ("Snow", {
+    "check": "B_WEATHER_SNOW",
+    "set": "B_WEATHER_SNOW",
+    "script": "BattleScript_SnowWarningActivates",
+})
+
+
+def _defined_weathers(project_root: str) -> Dict[str, str]:
+    """``B_WEATHER_*`` constants of the project, with their definitions."""
+    text = _read_file(os.path.join(project_root, "include", "constants",
+                                   "battle.h")) if project_root else ""
+    return dict(re.findall(r"^[ \t]*#define[ \t]+(B_WEATHER_\w+)[ \t]+(.+)$",
+                           text or "", re.MULTILINE))
+
+
+def weather_choices(project_root: str) -> list[tuple[str, dict]]:
+    """The weathers an ability can start in this project.
+
+    Where the project has its own snow, and its Snow Warning script announces
+    snow, that script means "Snow" and no longer "Hail".
+    """
+    if "B_WEATHER_SNOW" not in _defined_weathers(project_root):
+        return WEATHER_CHOICES
+    scripts = _read_file(os.path.join(project_root, "data",
+                                      "battle_scripts_1.s")) or ""
+    body = re.search(r"^BattleScript_SnowWarningActivates::(.*?)(?=^\w+:|\Z)",
+                     scripts, re.MULTILINE | re.DOTALL)
+    if not body or "SNOW" not in body.group(1):
+        return WEATHER_CHOICES
+    return [_SNOW_CHOICE if info["script"] == _SNOW_CHOICE[1]["script"]
+            else (display, info) for display, info in WEATHER_CHOICES]
+
+
+def weather_condition_choices(project_root: str) -> list[tuple[str, str]]:
+    """The weathers an ability can depend on in this project."""
+    defined = _defined_weathers(project_root)
+    if "B_WEATHER_SNOW" not in defined:
+        return WEATHER_SPEED_CHOICES
+    choices = [c for c in WEATHER_SPEED_CHOICES if c[1] != "B_WEATHER_HAIL"]
+    choices += [("Hail", "B_WEATHER_HAIL"), ("Snow", "B_WEATHER_SNOW")]
+    for name, value in defined.items():
+        if (set(re.findall(r"B_WEATHER_\w+", value))
+                == {"B_WEATHER_HAIL", "B_WEATHER_SNOW"}):
+            choices.append(("Hail / Snow", name))
+    return choices
+
+
+def param_choices(param: "EffectParam", project_root: str) -> list:
+    """The choices of a template parameter, as this project has them."""
+    if param.choices is WEATHER_CHOICES:
+        return weather_choices(project_root)
+    if param.choices is WEATHER_SPEED_CHOICES:
+        return weather_condition_choices(project_root)
+    return param.choices
+
 
 CONTACT_STATUS_CHOICES: list[tuple[str, str]] = [
     ("Poison", "MOVE_EFFECT_POISON"),
@@ -292,15 +351,7 @@ BATTLE_TEMPLATES: list[EffectTemplate] = [
         [EffectParam("weather", "Weather", WEATHER_CHOICES)],
         notes=(
             "Drop-in for Rain, Sun, and Sandstorm — those scripts already "
-            "exist in vanilla pokefirered.\n\n"
-            "Hail has no 'Snow Warning' script in vanilla, but the tool "
-            "synthesizes one for you on Save: it appends "
-            "BattleScript_SnowWarningActivates to data/battle_scripts_1.s "
-            "(modelled on SandstreamActivates, using the existing "
-            "STRINGID_STARTEDHAIL announcement and B_ANIM_HAIL_CONTINUES "
-            "animation) AND adds the matching extern declaration to "
-            "include/battle_scripts.h so battle_util.c can link against "
-            "it.  No manual editing required."
+            "exist in vanilla pokefirered."
         ),
     ),
     EffectTemplate(
@@ -838,19 +889,351 @@ def _extract_ability_case_block(source: str, ability_const: str) -> str:
     return source[start:i]
 
 
-def _get_nearby_block(source: str, ability_const: str,
-                      radius: int = 200) -> str:
-    """Get a block of source code near the first occurrence of ability_const.
+# ── Reading an ability's own condition ───────────────────────────────────────
+#
+# Engines get refactored: `x.ability == ABILITY_Y` becomes a helper call, a
+# routine moves to another file. What identifies an effect is the CONDITION
+# that tests the ability together with what that condition guards, never the
+# text that happens to stand a few lines away from the ability's name.
 
-    Returns up to `radius` characters before and after the match, useful for
-    detecting inline ability checks that don't use case blocks.
-    """
-    idx = source.find(ability_const)
-    if idx < 0:
-        return ""
-    start = max(0, idx - radius)
-    end = min(len(source), idx + len(ability_const) + radius)
-    return source[start:end]
+_IF_HEAD = re.compile(r"\bif\s*\(")
+
+
+def _blank_comments(text: str) -> str:
+    """*text* without its comments (line breaks kept)."""
+    def gap(m):
+        return "\n" * m.group(0).count("\n") if m.group(0)[0] == "/" \
+            else m.group(0)
+    return re.sub(r'"(?:\\.|[^"\\\n])*"|//[^\n]*|/\*.*?\*/', gap, text,
+                  flags=re.DOTALL)
+
+
+def _close_of(text: str, start: int, opener: str, closer: str) -> int:
+    """Index just past the bracket closing the one at *start*, or -1."""
+    depth = 0
+    for i in range(start, len(text)):
+        if text[i] == opener:
+            depth += 1
+        elif text[i] == closer:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+    return -1
+
+
+def _plain_tests(cond: str, ability_const: str) -> str:
+    """*cond* with every helper test of the ability, ``F(battler, ABILITY_X)``,
+    written as the plain ``battler.ability == ABILITY_X``."""
+    return re.sub(
+        r"(!\s*)?\b(\w+)\(((?:[^()]|\([^()]*\))*?),\s*"
+        + re.escape(ability_const) + r"\s*\)",
+        lambda m: f"{m.group(3)}.ability {'!=' if m.group(1) else '=='} "
+                  f"{ability_const}", cond)
+
+
+def _ability_statements(source: str, ability_const: str
+                        ) -> List[Tuple[str, str]]:
+    """``(condition, body)`` of every ``if`` in *source* whose condition names
+    the ability. The body is what the ``if`` guards (one statement or its
+    whole block)."""
+    if ability_const not in source:
+        return []
+    text = _blank_comments(source)
+    word = re.compile(r"\b" + re.escape(ability_const) + r"\b")
+    out = []
+    for m in _IF_HEAD.finditer(text):
+        end = _close_of(text, m.end() - 1, "(", ")")
+        if end < 0:
+            continue
+        cond = text[m.end():end - 1]
+        if not word.search(cond):
+            continue
+        at = end
+        while at < len(text) and text[at].isspace():
+            at += 1
+        if text[at:at + 1] == "{":
+            close = _close_of(text, at, "{", "}")
+            body = text[at + 1:close - 1] if close > 0 else text[at + 1:]
+        else:
+            semi = text.find(";", at)
+            body = text[at:semi + 1] if semi >= 0 else ""
+        out.append((_plain_tests(cond, ability_const), body))
+    return out
+
+
+def _is_tested_for(cond: str, ability_const: str) -> bool:
+    """True when *cond* asks that the ability IS there (a test inside a
+    negated group, ``!(... == ABILITY_X)``, asks the opposite)."""
+    at = cond.find("!(")
+    while at >= 0:
+        end = _close_of(cond, at + 1, "(", ")")
+        if end < 0:
+            break
+        cond = cond[:at] + cond[end:]
+        at = cond.find("!(", at)
+    return bool(re.search(r"(?<![!=<>])==\s*" + re.escape(ability_const)
+                          + r"\b", cond))
+
+
+def _is_ability_used(project_root: str, ability_const: str) -> bool:
+    return bool(ability_uses(project_root, ability_const))
+
+
+def _battle_sources(project_root: str) -> List[Tuple[str, str]]:
+    """(file name, text) of the C files that decide battles: ``pokemon.c`` and
+    every ``src/battle*.c`` except the ones only the opponent's AI reads."""
+    src = os.path.join(project_root, "src")
+    try:
+        names = sorted(os.listdir(src))
+    except OSError:
+        return []
+    return [(n, _read_file(os.path.join(src, n))) for n in names
+            if n == "pokemon.c" or (n.startswith("battle") and n.endswith(".c")
+                                    and "_ai" not in n)]
+
+
+def _detect_from_conditions(project_root: str, ability_const: str
+                            ) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """The template matching an ability that is tested inside other routines
+    (damage, accuracy, speed, ...) instead of having a block of its own."""
+    sources = _battle_sources(project_root)
+    statements = [s for _n, text in sources
+                  for s in _ability_statements(text, ability_const)]
+    held = [(c, b) for c, b in statements if _is_tested_for(c, ability_const)]
+
+    lowers_accuracy = any(
+        "WEATHER" not in c and re.search(
+            r"\bcalc\s*=\s*\(?\s*calc\s*\*\s*\d\d\s*\)", b)
+        for c, b in held)
+
+    # ── Damage: types, stats ──
+    for cond, body in held:
+        types = list(dict.fromkeys(re.findall(
+            r"\b(?:type|moveType)\s*==\s*(TYPE_\w+)", cond)))
+        raised = re.search(r"\b(?:gBattleMovePower|power|attack|spAttack)\s*"
+                           r"(?:\*=|=\s*\(?\s*\d+\s*\*)", body)
+        halved = re.search(r"\b(?:spAttack|attack|damage|gBattleMoveDamage)\s*"
+                           r"/=\s*2\b", body)
+        if len(types) == 1 and raised and re.search(r"\bhp\b", cond):
+            return ("pinch_type_boost", {"type": types[0]})
+        if halved and len(types) >= 2:
+            return ("multi_type_resist", {"type1": types[0],
+                                          "type2": types[1]})
+        if halved and len(types) == 1:
+            return ("type_resist_halve", {"type": types[0]})
+        if (len(types) == 1 and "MoveHPDrain" not in body and re.search(
+                r"=[^;=]*MOVE_RESULT_(?:MISSED|DOESNT_AFFECT_FOE)", body)):
+            return ("type_immunity", {"type": types[0]})
+        plain = "&&" not in cond and not _IF_HEAD.search(body)
+        if plain and re.search(r"\battack\s*\*=\s*2\b", body):
+            return ("stat_double", {"stat": "STAT_ATK"})
+        partner = [a for a in re.findall(
+            r"(?:ABILITY_ON_FIELD2|\w*Ally\w*)\([^()]*?\b(ABILITY_\w+)\)",
+            cond)]
+        if partner and re.search(r"\bspAttack\b\s*\*?=", body):
+            other = [a for a in partner if a != ability_const] or partner
+            return ("plus_minus", {"partner": other[0]})
+        if re.search(r"\bstatus1\b(?!\s*&(?!&))", cond):  # any status
+            if re.search(r"\bspDefense\s*\*?=", body):
+                return ("marvel_scale", {"stat": "spDefense"})
+            if re.search(r"\bdefense\s*\*?=", body):
+                return ("marvel_scale", {"stat": "defense"})
+            if re.search(r"\battack\s*\*?=", body):
+                return ("guts_boost", {})
+        if (plain and lowers_accuracy and re.search(
+                r"\battack\s*=\s*\(?\s*150\s*\*\s*attack|\battack\s*=\s*"
+                r"\(?\s*attack\s*\*\s*(?:3\b|150)", body)):
+            return ("hustle", {})
+
+    # ── Whether a move works at all ──
+    for cond, body in held:
+        if "MOVE_RESULT_SUPER_EFFECTIVE" in cond and "MISSED" in body:
+            return ("wonder_guard", {})
+        if "OHKO" in body:
+            return ("ohko_prevention", {})
+    for cond, body in statements:
+        if ((not _is_tested_for(cond, ability_const)
+             and re.search(r"critChance|gCritMultiplier\s*=\s*[2-9]",
+                           cond + body))
+                or (_is_tested_for(cond, ability_const)
+                    and re.search(r"gCritMultiplier\s*=\s*1\s*;", body))):
+            return ("crit_prevention", {})
+
+    # ── Accuracy ──
+    for cond, body in held:
+        m = re.search(r"\bcalc\s*=\s*\(?\s*calc\s*\*\s*(\d+)", body)
+        if not m:
+            continue
+        weather = re.search(
+            r"\b(?:%s)\b" % "|".join(
+                const for _d, const in weather_condition_choices(project_root)),
+            cond)
+        if weather and int(m.group(1)) < 100:
+            return ("evasion_weather", {"weather": weather.group(0)})
+        if not weather and m.group(1) == "130" and "&&" not in cond:
+            return ("accuracy_boost", {})
+
+    # ── Flinching, falling stats, recoil ──
+    for cond, body in held:
+        chance = re.search(r"Random\(\)\s*%\s*(\d+)\s*\)?\s*"
+                           r"(?:<\s*(\d+))?", cond)
+        if chance and re.search(r"MOVE_EFFECT_FLINCH\s*;", body):
+            of, wins = int(chance.group(1)), int(chance.group(2) or 1)
+            if wins and of % wins == 0 and of // wins <= 20:
+                return ("contact_flinch", {"chance": of // wins})
+        if re.search(r"[Ff]linchPrevent", body):
+            return ("block_flinch", {})
+    for cond, body in held:
+        if "STAT_CHANGE" in body or "NoStatLoss" in body \
+                or "NoSpecificStatLoss" in body:
+            stat = re.search(r"statId\s*==\s*(STAT_\w+)", cond)
+            if stat:
+                return ("block_specific_stat", {"stat": stat.group(1)})
+            if "certain" in cond and "mist" not in cond.lower():
+                return ("block_stat_reduction", {})
+    for cond, body in held:
+        if "RECOIL" in (cond + body).upper() and not re.search(
+                r"[Pp]ower\s*\*?=", body):
+            return ("recoil_immunity", {})
+
+    # ── Moves with sound ──
+    for cond, body in held:
+        text = cond + body
+        if (re.search(r"sSoundMovesTable|SOUND_MOVES|flags\s*&\s*\w*SOUND",
+                      text) and not re.search(
+                r"[Aa]ttack\s*[*/]?=|[Pp]ower\s*\*?=|TYPE_\w+", body)):
+            return ("sound_block", {})
+
+    # ── Speed in weather: `A && WEATHER || B && WEATHER ...` ──
+    for cond, body in held:
+        if not re.search(r"speed|multiplier", body, re.IGNORECASE):
+            continue
+        clause = re.search(
+            re.escape(ability_const) + r"\b\s*\)?\s*&&\s*\(?\s*gBattleWeather"
+            r"\s*&\s*(B_WEATHER_\w+)", cond)
+        if clause:
+            known = [c for _d, c in weather_condition_choices(project_root)]
+            if clause.group(1) in known:
+                return ("weather_speed", {"weather": clause.group(1)})
+            for weather_const in known:
+                if clause.group(1).startswith(weather_const):
+                    return ("weather_speed", {"weather": weather_const})
+
+    # ── Pressure ──
+    for cond, body in statements:
+        if re.search(r"\bppToDeduct\b", body) or (
+                _is_tested_for(cond, ability_const)
+                and re.search(r"\.pp\[|->pp\[", body)):
+            return ("pressure", {})
+
+    # ── Who may leave ──
+    for name, text in sources:
+        if name != "battle_main.c" or ability_const not in text:
+            continue
+        plain = _blank_comments(text)
+        for m in _IF_HEAD.finditer(plain):
+            end = _close_of(plain, m.end() - 1, "(", ")")
+            cond = plain[m.end():end - 1] if end > 0 else ""
+            if not re.search(r"\b" + ability_const + r"\b", cond):
+                continue
+            near = plain[end:end + 400]
+            if not re.search(r"BATTLE_RUN_FAILURE|cannotRun|"
+                             r"PARTY_ACTION_ABILITY_PREVENTS|"
+                             r"PARTY_ACTION_CANT_SWITCH", near):
+                continue
+            typed = re.search(
+                re.escape(ability_const) + r"\b[^|]*?IS_BATTLER_OF_TYPE\("
+                r"[^,]+,\s*(TYPE_\w+)\)", cond)
+            if typed:
+                return ("type_trap", {"type": typed.group(1)})
+            return ("prevent_escape", {})
+
+    # ── Healing itself on the way out ──
+    for _name, text in sources:
+        if re.match(r"case[^:]*:\s*gBattleMons\[\w+\]\.status1\s*=\s*0\s*;",
+                    _extract_ability_case_block(text, ability_const).strip()):
+            return ("natural_cure", {})
+    for cond, body in held:
+        if re.search(r"status1\s*=\s*0\b", body) and re.search(
+                r"\bswitch|MON_DATA_STATUS|REQUEST_STATUS_BATTLE", cond + body):
+            return ("natural_cure", {})
+
+    # ── Changing the move's type, with or without more power ──
+    for cond, body in held:
+        target = re.search(r"dynamicMoveType\s*=\s*\(?\s*(TYPE_\w+)", body)
+        source = re.search(r"\btype\s*==\s*(TYPE_\w+)", cond)
+        if target and source:
+            boost = re.search(r"\*\s*(\d+)\s*/\s*100", body)
+            return ("type_change_boost", {
+                "source_type": source.group(1),
+                "target_type": target.group(1),
+                "boost": int(boost.group(1)) if boost else 100})
+
+    # ── On entering ──
+    for cond, body in held:
+        if "STATUS3_INTIMIDATE" in body:
+            stats = list(dict.fromkeys(re.findall(r"\bSTAT_\w+", body)))
+            if len(stats) >= 2:
+                return ("intimidate_dual", {"stats": stats[:2]})
+        if re.search(r"STATUS_FIELD_TRICK_ROOM\s*;|trickRoomTimer\s*=", body):
+            return ("switchin_field_effect", {"effect": "TRICK_ROOM"})
+        if re.search(r"SIDE_STATUS_TAILWIND\s*;|tailwindTimer\s*=", body):
+            return ("switchin_field_effect", {"effect": "TAILWIND"})
+
+    # ── A move's added effect ──
+    for cond, body in held:
+        if re.search(r"(?:secondaryEffectChance|percentChance|chance)\b[^;]*"
+                     r"\*=?\s*2\b", body):
+            return ("serene_grace", {})
+        if ("MOVE_EFFECT_BYTE" in cond and "SUBSTITUTE" not in cond
+                and re.search(r"!\s*primary", cond)):
+            return ("shield_dust", {})
+
+    # ── Redirecting ──
+    for cond, body in held:
+        typed = re.search(r"moveType\s*==\s*(TYPE_\w+)", cond)
+        if typed and re.search(r"\bgBattlerTarget\s*=[^=]", body):
+            return ("lightning_rod", {"type": typed.group(1)})
+    for name, text in sources:
+        if name == "battle_main.c":
+            for cond, _body in _ability_statements(text, ability_const):
+                typed = re.search(r"\.type\s*==\s*(TYPE_\w+)", cond)
+                if typed and "moveTarget" in cond:
+                    return ("lightning_rod", {"type": typed.group(1)})
+
+    # ── Items, explosions, sleep ──
+    for cond, body in held:
+        others = set(re.findall(r"\bABILITY_\w+", body)) - {ability_const}
+        if "StickyHold" in body and not others:
+            return ("sticky_hold", {})
+        if "DampStops" in body:
+            return ("damp", {})
+        if re.search(r"\btoSub\s*=", body):
+            return ("early_bird", {})
+
+    # These are decided in battle scripts, or by a plain check that leaves
+    # nothing recognisable in C. Named only when the project's code really
+    # uses the ability.
+    fallback = _NAME_FALLBACKS.get(ability_const)
+    if fallback and _is_ability_used(project_root, ability_const):
+        return fallback[0], dict(fallback[1])
+    return None
+
+
+_NAME_FALLBACKS: Dict[str, Tuple[str, Dict[str, Any]]] = {
+    "ABILITY_LIQUID_OOZE": ("liquid_ooze", {}),
+    "ABILITY_SUCTION_CUPS": ("suction_cups", {}),
+    "ABILITY_STENCH": ("contact_flinch", {"chance": 10}),
+    "ABILITY_CACOPHONY": ("sound_block", {}),
+    "ABILITY_ROCK_HEAD": ("recoil_immunity", {}),
+    "ABILITY_SYNCHRONIZE": ("synchronize_status", {}),
+    "ABILITY_DAMP": ("damp", {}),
+    "ABILITY_STICKY_HOLD": ("sticky_hold", {}),
+    "ABILITY_SHIELD_DUST": ("shield_dust", {}),
+    "ABILITY_SERENE_GRACE": ("serene_grace", {}),
+    "ABILITY_LIGHTNING_ROD": ("lightning_rod", {"type": "TYPE_ELECTRIC"}),
+    "ABILITY_PRESSURE": ("pressure", {}),
+}
 
 
 def detect_battle_effect(project_root: str, ability_const: str
@@ -862,395 +1245,10 @@ def detect_battle_effect(project_root: str, ability_const: str
     battle_util = _read_file(os.path.join(project_root, "src", "battle_util.c"))
 
     block = _extract_ability_case_block(battle_util, ability_const)
-    if not block:
-        # Check pokemon.c for pinch boosts AND stat doublers
-        pokemon_c = _read_file(os.path.join(project_root, "src", "pokemon.c"))
-        for display, type_const in TYPE_CHOICES:
-            pat = (r'type\s*==\s*' + re.escape(type_const) + r'\s*&&\s*'
-                   r'attacker->ability\s*==\s*' + re.escape(ability_const))
-            if re.search(pat, pokemon_c):
-                return ("pinch_type_boost", {"type": type_const})
-
-        # Huge Power / Pure Power — doubles attack in damage calc
-        if re.search(r'ability\s*==\s*' + re.escape(ability_const)
-                     + r'[^;]*attack\s*\*=\s*2', pokemon_c, re.IGNORECASE):
-            return ("stat_double", {"stat": "STAT_ATK"})
-
-        # Thick Fat — halves Fire/Ice damage
-        # Note: pokemon.c uses local var 'type' not 'moveType'
-        if ability_const in pokemon_c:
-            for _i, line in enumerate(pokemon_c.split('\n')):
-                if ability_const in line:
-                    ctx = '\n'.join(pokemon_c.split('\n')[max(0,_i-1):_i+3])
-                    type_matches = re.findall(r'(?:type|moveType)\s*==\s*(TYPE_\w+)', ctx)
-                    if type_matches and ('/ 2' in ctx or '/= 2' in ctx
-                                          or 'spAttack /= 2' in ctx):
-                        if len(type_matches) >= 2:
-                            return ("multi_type_resist", {
-                                "type1": type_matches[0],
-                                "type2": type_matches[1],
-                            })
-                        else:
-                            return ("type_resist_halve", {
-                                "type": type_matches[0],
-                            })
-
-        # Check battle_script_commands.c for various inline patterns.
-        # Use TIGHT context — only the line containing the ability constant
-        # and a few lines around it — to avoid bleeding into adjacent code.
-        bsc = _read_file(os.path.join(
-            project_root, "src", "battle_script_commands.c"))
-        bsc_lines = bsc.split('\n') if ability_const in bsc else []
-
-        # Build a list of (line_index, tight_context) for each occurrence
-        # of this ability in bsc.  Tight context = ±5 lines.
-        _bsc_contexts: list[tuple[int, str]] = []
-        for i, line in enumerate(bsc_lines):
-            if ability_const in line:
-                ctx = '\n'.join(bsc_lines[max(0, i-5):i+6])
-                _bsc_contexts.append((i, ctx))
-
-        # Type immunity (Levitate pattern) — same line has moveType
-        pat = (r'ability\s*==\s*' + re.escape(ability_const) +
-               r'\s*&&\s*moveType\s*==\s*(TYPE_\w+)')
-        m = re.search(pat, bsc)
-        if m:
-            return ("type_immunity", {"type": m.group(1)})
-
-        # Wonder Guard — MOVE_RESULT_NOT_VERY_EFFECTIVE on same line
-        for _i, ctx in _bsc_contexts:
-            if 'MOVE_RESULT_SUPER_EFFECTIVE' in ctx or 'TYPE_MYSTERY' in ctx:
-                return ("wonder_guard", {})
-
-        # Sturdy — OHKO prevention (SturdyPreventsOHKO in tight context)
-        for _i, ctx in _bsc_contexts:
-            if 'SturdyPreventsOHKO' in ctx or 'MOVE_RESULT_MISSED' in ctx:
-                return ("ohko_prevention", {})
-
-        # Battle Armor / Shell Armor — critical hit prevention
-        for _i, ctx in _bsc_contexts:
-            if 'critChance' in ctx or 'CriticalHit' in ctx:
-                return ("crit_prevention", {})
-
-        # Compound Eyes — accuracy boost (line has 130 / 100 or similar)
-        for _i, ctx in _bsc_contexts:
-            line = bsc_lines[_i]
-            # Must be on the SAME line as the ability, not just nearby
-            if '130' in line or 'Accuracy' in ctx:
-                # Exclude if the same line also mentions weather/sandstorm
-                if 'WEATHER' not in line and 'SANDSTORM' not in line:
-                    return ("accuracy_boost", {})
-
-        # Sand Veil — evasion in sandstorm (same line has SANDSTORM)
-        for _i, ctx in _bsc_contexts:
-            line = bsc_lines[_i]
-            if ('B_WEATHER_SANDSTORM' in line or 'WEATHER_SANDSTORM' in line):
-                return ("evasion_weather", {"weather": "B_WEATHER_SANDSTORM"})
-
-        # Inner Focus — block flinching (tight context has flinch)
-        for _i, ctx in _bsc_contexts:
-            if 'FLINCH' in ctx or 'flinch' in ctx:
-                return ("block_flinch", {})
-
-        # Keen Eye / Hyper Cutter — block SPECIFIC stat (in bsc ChangeStatBuffs)
-        # Must check BEFORE block_stat_reduction because both have STAT_CHANGE
-        # keywords nearby. The distinguishing pattern: `statId == STAT_xxx`
-        for _i, ctx in _bsc_contexts:
-            if 'statStages' in ctx or 'STAT_CHANGE' in ctx:
-                stat_m = re.search(
-                    r'statId\s*==\s*(STAT_(?:ATK|DEF|SPEED|SPATK|SPDEF|ACC|EVASION))',
-                    ctx)
-                if stat_m:
-                    return ("block_specific_stat", {"stat": stat_m.group(1)})
-
-        # Clear Body / White Smoke — block stat reduction (in bsc)
-        for _i, ctx in _bsc_contexts:
-            if 'statStages' in ctx or 'StatDown' in ctx or 'STAT_CHANGE_WORKED' in ctx:
-                return ("block_stat_reduction", {})
-
-        # Rock Head — recoil immunity
-        for _i, ctx in _bsc_contexts:
-            if 'recoil' in ctx.lower() or 'MOVE_EFFECT_RECOIL' in ctx:
-                return ("recoil_immunity", {})
-
-        # ── pokemon.c inline patterns — use the SPECIFIC LINE containing
-        # the ability constant, not wide context, because Guts/Hustle/
-        # Marvel Scale/Plus/Minus are all within 10 lines of each other.
-        if ability_const in pokemon_c:
-            pc_lines = pokemon_c.split('\n')
-            for _i, line in enumerate(pc_lines):
-                if ability_const not in line:
-                    continue
-                # Get tight context: the ability line + 1 line after only
-                ctx_tight = '\n'.join(pc_lines[_i:_i+2])
-
-                # Plus / Minus — ABILITY_ON_FIELD2 pattern
-                if 'ABILITY_ON_FIELD2' in ctx_tight:
-                    partner = None
-                    pm = re.search(r'ABILITY_ON_FIELD2\((ABILITY_\w+)\)',
-                                   ctx_tight)
-                    if pm:
-                        partner = pm.group(1)
-                    return ("plus_minus", {"partner": partner or "ABILITY_MINUS"})
-
-                # Hustle — attack boost (attacker->ability, attack *= N)
-                # Hustle does NOT check status1 — Guts does. Exclude status1.
-                if ('attacker' in line and 'attack' in ctx_tight.lower()
-                        and ('150' in ctx_tight or '* 3' in ctx_tight)
-                        and 'status1' not in ctx_tight):
-                    # Exclude if 'spAttack' is what's being modified
-                    if 'spAttack' not in ctx_tight:
-                        return ("hustle", {})
-
-                # Marvel Scale — defense boost when statused (defender->ability)
-                if 'defender' in line and 'status1' in ctx_tight:
-                    if 'defense' in ctx_tight.lower():
-                        stat = "defense"
-                        if 'spDefense' in ctx_tight:
-                            stat = "spDefense"
-                        return ("marvel_scale", {"stat": stat})
-
-                # Guts — attack boost when statused (attacker->ability)
-                if 'attacker' in line and 'status1' in ctx_tight:
-                    if 'attack' in ctx_tight.lower():
-                        return ("guts_boost", {})
-
-        # Soundproof — check for sSoundMovesTable in battle_util (case ABILITYEFFECT_MOVES_BLOCK)
-        if ability_const in battle_util:
-            bu_lines = battle_util.split('\n')
-            for _i, line in enumerate(bu_lines):
-                if ability_const in line:
-                    ctx = '\n'.join(bu_lines[max(0,_i-3):_i+4])
-                    if 'sSoundMovesTable' in ctx or 'SOUND_MOVES' in ctx:
-                        return ("sound_block", {})
-
-        # Keen Eye / Hyper Cutter — block specific stat reduction (battle_util)
-        # These block a SPECIFIC stat from being lowered, unlike Clear Body
-        # which blocks all stat drops.
-        if ability_const in battle_util:
-            bu_lines = battle_util.split('\n')
-            for _i, line in enumerate(bu_lines):
-                if ability_const in line:
-                    ctx = '\n'.join(bu_lines[max(0,_i-5):_i+6])
-                    if 'STAT_CHANGE_WORKED' in ctx or 'statStages' in ctx:
-                        # Try to identify which specific stat is protected
-                        stat_m = re.search(r'(STAT_(?:ATK|DEF|SPEED|SPATK|SPDEF|ACC|EVASION))', ctx)
-                        if stat_m:
-                            return ("block_specific_stat", {
-                                "stat": stat_m.group(1)})
-                        return ("block_stat_reduction", {})
-
-        # Swift Swim / Chlorophyll — weather speed double (battle_main.c)
-        battle_main = _read_file(os.path.join(
-            project_root, "src", "battle_main.c"))
-        if ability_const in battle_main:
-            for _i, line in enumerate(battle_main.split('\n')):
-                if ability_const in line:
-                    # The SAME LINE must have the weather constant
-                    for wdisplay, weather_const in WEATHER_SPEED_CHOICES:
-                        if weather_const in line and (
-                                'speed' in line.lower() or 'Multiplier' in line
-                                or 'speed' in '\n'.join(
-                                    battle_main.split('\n')[max(0,_i-2):_i+3]
-                                ).lower()):
-                            return ("weather_speed", {"weather": weather_const})
-
-        # Pressure — extra PP drain (battle_util.c has PressurePPLose)
-        if ability_const in battle_util:
-            for _i, line in enumerate(battle_util.split('\n')):
-                if ability_const in line:
-                    ctx = '\n'.join(battle_util.split('\n')[max(0,_i-5):_i+6])
-                    if 'pp' in ctx.lower() or 'PP' in ctx:
-                        return ("pressure", {})
-
-        # Type trap (Magnet Pull) — the pattern in pokefirered uses
-        # AbilityBattleEffects(..., ABILITY_MAGNET_PULL, ...) then checks
-        # IS_BATTLER_OF_TYPE separately.  The key signature: the ability
-        # constant appears as an argument to AbilityBattleEffects, and
-        # IS_BATTLER_OF_TYPE is nearby with a type constant.
-        if ability_const in battle_main:
-            bm_lines = battle_main.split('\n')
-            for _i, line in enumerate(bm_lines):
-                if ability_const in line and 'AbilityBattleEffects' in line:
-                    ctx = '\n'.join(bm_lines[max(0,_i):_i+4])
-                    type_m = re.search(
-                        r'IS_BATTLER_OF_TYPE\([^,]+,\s*(TYPE_\w+)\)', ctx)
-                    if type_m:
-                        return ("type_trap", {"type": type_m.group(1)})
-
-        # Shadow Tag / Arena Trap — prevent escape.
-        # Shadow Tag: unconditional — just checks ability == SHADOW_TAG
-        #   then BATTLE_RUN_FAILURE.
-        # Arena Trap: conditional — excludes Flying/Levitate, still
-        #   prevent_escape since it's not type-trapping a specific type.
-        if ability_const in battle_main:
-            bm_lines = battle_main.split('\n')
-            for _i, line in enumerate(bm_lines):
-                if ability_const in line:
-                    ctx = '\n'.join(bm_lines[max(0,_i-1):_i+6])
-                    if ('BATTLE_RUN_FAILURE' in ctx or 'cannotRun' in ctx
-                            or 'PARTY_ACTION_CANT_SWITCH' in ctx):
-                        return ("prevent_escape", {})
-
-        # Natural Cure — cure on switch-out
-        if ability_const in battle_util:
-            for _i, line in enumerate(battle_util.split('\n')):
-                if ability_const in line:
-                    ctx = '\n'.join(battle_util.split('\n')[max(0,_i-3):_i+4])
-                    if 'status1' in ctx and ('= 0' in ctx):
-                        return ("natural_cure", {})
-
-        # Type change + boost (Pixilate / Aerilate / Refrigerate pattern)
-        # Looks for: ability == ABILITY_XXX && type == TYPE_YYY → dynamicMoveType
-        if ability_const in bsc:
-            tc_block = _get_nearby_block(bsc, ability_const, 400)
-            if 'dynamicMoveType' in tc_block:
-                src_m = re.search(r'type\s*==\s*(TYPE_\w+)', tc_block)
-                tgt_m = re.search(r'dynamicMoveType\s*=\s*(TYPE_\w+)', tc_block)
-                if src_m and tgt_m:
-                    boost = 100
-                    boost_m = re.search(r'\*\s*(\d+)\s*/\s*100', tc_block)
-                    if boost_m:
-                        boost = int(boost_m.group(1))
-                    return ("type_change_boost", {
-                        "source_type": src_m.group(1),
-                        "target_type": tgt_m.group(1),
-                        "boost": boost,
-                    })
-
-        # Dual stat intimidate — looks for STATUS3_INTIMIDATE with two STAT_ refs
-        if ability_const in battle_util:
-            dual_block = _get_nearby_block(battle_util, ability_const, 400)
-            if 'STATUS3_INTIMIDATE' in dual_block:
-                stat_matches = re.findall(r'(STAT_\w+)', dual_block)
-                unique_stats = list(dict.fromkeys(stat_matches))  # preserve order
-                if len(unique_stats) >= 2:
-                    return ("intimidate_dual", {"stats": unique_stats[:2]})
-
-        # Field effect on switch-in (Trick Room / Tailwind)
-        if ability_const in battle_util:
-            fe_block = _get_nearby_block(battle_util, ability_const, 400)
-            if 'STATUS_FIELD_TRICK_ROOM' in fe_block or 'trickRoomTimer' in fe_block:
-                return ("switchin_field_effect", {"effect": "TRICK_ROOM"})
-            if 'SIDE_STATUS_TAILWIND' in fe_block or 'tailwindTimer' in fe_block:
-                return ("switchin_field_effect", {"effect": "TAILWIND"})
-
-        # Multi-type resist (Thick Fat variant with two types)
-        if ability_const in pokemon_c:
-            mt_block = _get_nearby_block(pokemon_c, ability_const, 400)
-            type_matches = re.findall(r'moveType\s*==\s*(TYPE_\w+)', mt_block)
-            unique_types = list(dict.fromkeys(type_matches))
-            if len(unique_types) >= 2 and ('/ 2' in mt_block or '/= 2' in mt_block):
-                return ("multi_type_resist", {
-                    "type1": unique_types[0],
-                    "type2": unique_types[1],
-                })
-
-        # ── Serene Grace — doubles secondary effect chance (bsc) ──
-        for _i, ctx in _bsc_contexts:
-            if 'effectChance' in ctx or 'MOVE_EFFECT' in ctx:
-                # Make sure it's doubling / multiplying, not just checking
-                if '* 2' in ctx or '*= 2' in ctx or 'Serene' in ctx:
-                    return ("serene_grace", {})
-        if ability_const == "ABILITY_SERENE_GRACE":
-            # Serene Grace's check may be spread — just detect by name
-            if ability_const in bsc or ability_const in pokemon_c:
-                return ("serene_grace", {})
-
-        # ── Shield Dust — block secondary effects (bsc) ──
-        for _i, ctx in _bsc_contexts:
-            line = bsc_lines[_i]
-            if 'additionalEffects' in ctx or 'secondaryEffect' in ctx:
-                return ("shield_dust", {})
-        if ability_const == "ABILITY_SHIELD_DUST":
-            if ability_const in bsc:
-                return ("shield_dust", {})
-
-        # ── Lightning Rod — redirect type (bsc or battle_main) ──
-        # Must specifically check for target redirection pattern, not just
-        # any TYPE_ constant nearby (which would match too broadly).
-        for _i, ctx in _bsc_contexts:
-            if ('gBattlerTarget' in ctx and 'moveType' in ctx
-                    and ('redirect' in ctx.lower() or 'TARGET' in ctx)):
-                type_m = re.search(r'moveType\s*==\s*(TYPE_\w+)', ctx)
-                if type_m:
-                    return ("lightning_rod", {
-                        "type": type_m.group(1)})
-        if ability_const == "ABILITY_LIGHTNING_ROD":
-            return ("lightning_rod", {"type": "TYPE_ELECTRIC"})
-
-        # ── Sticky Hold — block item theft (bsc) ──
-        for _i, ctx in _bsc_contexts:
-            if 'item' in ctx.lower() and ('Thief' in ctx or 'Knock' in ctx
-                                           or 'StickyHold' in ctx):
-                return ("sticky_hold", {})
-        if ability_const == "ABILITY_STICKY_HOLD":
-            if ability_const in bsc or ability_const in battle_util:
-                return ("sticky_hold", {})
-
-        # ── Suction Cups — block forced switching (bsc or battle_main) ──
-        for _i, ctx in _bsc_contexts:
-            if 'Roar' in ctx or 'Whirlwind' in ctx or 'SuctionCups' in ctx:
-                return ("suction_cups", {})
-        if ability_const in battle_main:
-            bm_lines = battle_main.split('\n')
-            for _i, line in enumerate(bm_lines):
-                if ability_const in line:
-                    ctx = '\n'.join(bm_lines[max(0,_i-3):_i+4])
-                    if 'switch' in ctx.lower() or 'Roar' in ctx:
-                        return ("suction_cups", {})
-        if ability_const == "ABILITY_SUCTION_CUPS":
-            if ability_const in bsc or ability_const in battle_util:
-                return ("suction_cups", {})
-
-        # ── Contact Flinch — Stench Gen5+ pattern (bsc) ──
-        for _i, ctx in _bsc_contexts:
-            if 'FLINCH' in ctx and 'Random()' in ctx:
-                chance_m = re.search(r'Random\(\)\s*%\s*(\d+)', ctx)
-                chance = int(chance_m.group(1)) if chance_m else 10
-                return ("contact_flinch", {"chance": chance})
-
-        # ── Damp — block explosion (bsc) ──
-        for _i, ctx in _bsc_contexts:
-            if 'Damp' in ctx or 'EFFECT_EXPLOSION' in ctx or 'explosion' in ctx.lower():
-                return ("damp", {})
-        if ability_const == "ABILITY_DAMP":
-            if ability_const in bsc:
-                return ("damp", {})
-
-        # ── Early Bird — faster sleep recovery (battle_util inline) ──
-        if ability_const in battle_util:
-            bu_lines = battle_util.split('\n')
-            for _i, line in enumerate(bu_lines):
-                if ability_const in line:
-                    ctx = '\n'.join(bu_lines[max(0,_i-2):_i+3])
-                    if 'toSub' in ctx or 'Sleep' in ctx or 'STATUS1_SLEEP' in ctx:
-                        return ("early_bird", {})
-
-        # ── Natural Cure — in bsc switch (not battle_util) ──
-        if ability_const in bsc:
-            bsc_all_lines = bsc.split('\n')
-            for _i, line in enumerate(bsc_all_lines):
-                if ability_const in line:
-                    ctx = '\n'.join(bsc_all_lines[max(0,_i-2):_i+4])
-                    if 'status1' in ctx and '= 0' in ctx:
-                        return ("natural_cure", {})
-
-        # ── Name-based fallbacks for abilities in assembly (.s) files ──
-        # These abilities are implemented in battle scripts, not C code,
-        # so source scanning can't find them. Match by name.
-        _NAME_FALLBACKS = {
-            "ABILITY_LIQUID_OOZE": ("liquid_ooze", {}),
-            "ABILITY_SUCTION_CUPS": ("suction_cups", {}),
-            "ABILITY_STENCH": ("contact_flinch", {"chance": 10}),
-            "ABILITY_CACOPHONY": ("sound_block", {}),
-            "ABILITY_ROCK_HEAD": ("recoil_immunity", {}),
-            "ABILITY_SYNCHRONIZE": ("synchronize_status", {}),
-        }
-        if ability_const in _NAME_FALLBACKS:
-            return _NAME_FALLBACKS[ability_const]
-
+    if ability_const == "ABILITY_NONE":
         return None
+    if not block:
+        return _detect_from_conditions(project_root, ability_const)
 
     # ── Type Absorb Power Boost (Flash Fire pattern) — check BEFORE immunity
     # because Flash Fire's block contains STATUS1_FREEZE as a condition, not
@@ -1284,6 +1282,12 @@ def detect_battle_effect(project_root: str, ability_const: str
         return ("contact_status", {"status": "INFATUATION",
                                    "chance": chance_val})
 
+    # A cure that depends on the weather or belongs to the partner is
+    # neither Shed Skin nor an immunity.
+    if "STATUS1_ANY" in block and re.search(r"gBattleWeather|BATTLE_PARTNER",
+                                            block):
+        return None
+
     # ── Shed Skin (end-of-turn random status cure) ──
     # Must check BEFORE status_immunity because both have StringCopy + status flags.
     # Shed Skin has Random() — immunity does not.
@@ -1296,7 +1300,7 @@ def detect_battle_effect(project_root: str, ability_const: str
     # Must check BEFORE status_immunity. Sync has MOVE_EFFECT_AFFECTS_USER.
     if "MOVE_EFFECT_AFFECTS_USER" in block:
         # Check if it's passing status (sync) not inflicting on contact
-        if "FLAG_MAKES_CONTACT" not in block:
+        if "FLAG_MAKES_CONTACT" not in block and "ynchronize" in block:
             return ("synchronize_status", {})
 
     # ── Status Immunity (caseID 5) ──
@@ -1308,7 +1312,7 @@ def detect_battle_effect(project_root: str, ability_const: str
             return ("status_immunity", {"status": display})
 
     # ── Weather Switch-In (caseID 0) ──
-    for display, info in WEATHER_CHOICES:
+    for display, info in weather_choices(project_root):
         if info["script"] in block:
             return ("weather_switchin", {"weather": display})
 
@@ -1322,14 +1326,17 @@ def detect_battle_effect(project_root: str, ability_const: str
         return ("intimidate", {"stat": "STAT_ATK"})
 
     # ── Contact Recoil ──
-    if "FLAG_MAKES_CONTACT" in block and "gBattleMoveDamage" in block:
+    if ("FLAG_MAKES_CONTACT" in block and "gBattleMoveDamage" in block
+            and not re.search(r"\bhp\s*==\s*0", block)):  # only when it falls
         frac_m = re.search(r'maxHP\s*/\s*(\d+)', block)
         frac = int(frac_m.group(1)) if frac_m else 16
         return ("contact_recoil", {"fraction": frac})
 
     # ── Weather HP Recovery ──
     weather_m = re.search(r'gBattleWeather\s*&\s*(B_WEATHER_\w+)', block)
-    if weather_m and "gBattleMoveDamage" in block and "*= -1" in block:
+    weathers = set(re.findall(r'gBattleWeather\s*&\s*(B_WEATHER_\w+)', block))
+    if (weather_m and len(weathers) == 1
+            and "gBattleMoveDamage" in block and "*= -1" in block):
         frac_m = re.search(r'maxHP\s*/\s*(\d+)', block)
         frac = int(frac_m.group(1)) if frac_m else 16
         return ("weather_recovery", {
@@ -1350,11 +1357,7 @@ def detect_battle_effect(project_root: str, ability_const: str
         return ("weather_suppress", {})
 
     # ── Trace (copy opponent's ability) ──
-    if "gLastUsedAbility" in block and ("gBattleMons" in block and
-            "ability" in block):
-        if "gBattlerAttacker" not in block:  # Not a damage thing — it's a copy
-            return ("trace", {})
-    if ability_const == "ABILITY_TRACE":
+    if "STATUS3_TRACE" in block or ability_const == "ABILITY_TRACE":
         return ("trace", {})
 
     # ── Forecast (form change with weather) ──
@@ -1516,7 +1519,7 @@ def _get_status_info(status_display: str) -> dict:
     return STATUS_CHOICES[0][1]
 
 
-def _get_weather_info(weather: Any) -> dict:
+def _get_weather_info(weather: Any, project_root: str = "") -> dict:
     """Look up weather info dict by display name, or pass a dict through.
 
     The dialog/editor stores each weather param as whatever the combo's
@@ -1539,15 +1542,53 @@ def _get_weather_info(weather: Any) -> dict:
     ):
         return weather
     if isinstance(weather, str):
-        for display, info in WEATHER_CHOICES:
+        for display, info in weather_choices(project_root) + WEATHER_CHOICES:
             if display == weather:
                 return info
     return WEATHER_CHOICES[0][1]
 
 
+def _weather_block_of_project(project_root: str, ability_const: str,
+                              script: str) -> str:
+    """The project's own way to start this weather on entry, for *ability_const*.
+
+    A project may start weather through a function of its own, for example to
+    end it after five turns.  A new ability then has to do the same instead of
+    setting the weather itself.  Returns "" when the project works like the
+    unmodified game.
+    """
+    if not project_root:
+        return ""
+    path = os.path.join(project_root, "src", "battle_util.c")
+    if not os.path.isfile(path):
+        return ""
+    lines = _read_lines(path)
+    for line in lines:
+        m = re.match(r"\s*case\s+(ABILITY_\w+)\s*:", line)
+        if not m:
+            continue
+        first, last = _find_case_block_range(lines, m.group(1))
+        body = [ln.rstrip("\r\n") for ln in lines[first + 1:last + 1]]
+        text = "\n".join(body)
+        if (not re.search(rf"\b{re.escape(script)}\b", text)
+                or not body or body[-1].strip() != "break;"
+                or "ABILITY_" in text):
+            continue
+        if re.search(r"\bgBattleWeather\s*=[^=]", text):
+            if m.group(1) == ability_const:
+                continue
+            return ""
+        return f"            case {ability_const}:\n{text}"
+    return ""
+
+
 def generate_battle_code(template_id: str, ability_const: str,
-                         params: Dict[str, Any]) -> list[Tuple[str, str]]:
+                         params: Dict[str, Any],
+                         project_root: str = "") -> list[Tuple[str, str]]:
     """Generate C code for a battle effect.
+
+    With *project_root* the code follows the project's own conventions where
+    they differ from the unmodified game.
 
     Returns list of (relative_file_path, code_snippet) pairs.
     The code_snippet is the case block (or inline code) to insert.
@@ -1664,7 +1705,7 @@ def generate_battle_code(template_id: str, ability_const: str,
         result.append(("src/battle_util.c", block))
 
     elif template_id == "weather_switchin":
-        info = _get_weather_info(params.get("weather", "Rain"))
+        info = _get_weather_info(params.get("weather", "Rain"), project_root)
         block = (
             f"            case {ability_const}:\n"
             f"                if (!(gBattleWeather & {info['check']}))\n"
@@ -1677,7 +1718,9 @@ def generate_battle_code(template_id: str, ability_const: str,
             f"                }}\n"
             f"                break;"
         )
-        result.append(("src/battle_util.c", block))
+        own = _weather_block_of_project(project_root, ability_const,
+                                        info["script"])
+        result.append(("src/battle_util.c", own or block))
 
     elif template_id == "stat_boost_eot":
         stat = params.get("stat", "STAT_SPEED")
@@ -2928,11 +2971,12 @@ def apply_battle_effect(project_root: str, template_id: str,
         # Use the same normalization generate_battle_code uses so a param
         # in either form (dict from the dialog combo, or display-name
         # string from a disk round-trip) reaches the same conclusion.
-        info = _get_weather_info(params.get("weather"))
+        info = _get_weather_info(params.get("weather"), project_root)
         if info.get("script") == "BattleScript_SnowWarningActivates":
             _ensure_snow_warning_battle_script(project_root)
 
-    code_blocks = generate_battle_code(template_id, ability_const, params)
+    code_blocks = generate_battle_code(template_id, ability_const, params,
+                                       project_root)
     _precheck_apply(project_root, ability_const, code_blocks)
     written = 0
 
@@ -3021,7 +3065,8 @@ def precheck_battle_effect(project_root: str, template_id: str,
                            ability_const: str, params: Dict[str, Any]) -> None:
     """Raise AbilityEffectRefused if apply_battle_effect would refuse."""
     _precheck_apply(project_root, ability_const,
-                    generate_battle_code(template_id, ability_const, params))
+                    generate_battle_code(template_id, ability_const, params,
+                                         project_root))
 
 
 def precheck_field_effect(project_root: str, template_id: str,

@@ -13,6 +13,7 @@ index remapping.  No external dependencies beyond PyQt6 + numpy.
 from __future__ import annotations
 
 import os
+from ui import project_file_dialogs as pfd
 import struct
 
 import numpy as np
@@ -1061,8 +1062,8 @@ class ImageIndexerWidget(QWidget):
     # ── Load image ───────────────────────────────────────────────────────
 
     def _load_image(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load PNG Image", "",
+        path = pfd.get_open_file_name(
+            self, "Load PNG Image", "image_indexer_png",
             "PNG Images (*.png);;All Files (*)",
         )
         if not path:
@@ -1187,8 +1188,8 @@ class ImageIndexerWidget(QWidget):
     def _load_and_remap_palette(self):
         if self._source_img is None:
             return
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load JASC .pal File", "",
+        path = pfd.get_open_file_name(
+            self, "Load JASC .pal File", "image_indexer_pal",
             "Palette Files (*.pal);;All Files (*)",
         )
         if not path:

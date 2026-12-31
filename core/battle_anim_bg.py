@@ -279,10 +279,50 @@ def bg_files(project_root: str, bg_id: str, bg_id_map=None,
     return files if files else (None, None, None)
 
 
+def _source_of(built: str, exts) -> str:
+    """The file ``built`` is made from, when it is newer or nothing was built
+    yet (a background just added, or a project never compiled); else ""."""
+    base = os.path.splitext(built)[0]
+    for ext in exts:
+        src = base + ext
+        if os.path.isfile(src):
+            if (not os.path.isfile(built)
+                    or os.path.getmtime(src) > os.path.getmtime(built)):
+                return src
+            return ""
+    return ""
+
+
+def _tile_bytes(path: str) -> bytes:
+    """4bpp tiles of a background, from the build or from its PNG."""
+    src = _source_of(path, (".png",))
+    if src:
+        from core.battle_anim_assets import load_picture
+        try:
+            px = load_picture(src).pixels
+            h, w = px.shape
+            tiles = px.reshape(h // 8, 8, w // 8, 8).swapaxes(1, 2).reshape(-1, 2)
+            return (tiles[:, 0] | tiles[:, 1] << 4).astype("uint8").tobytes()
+        except ValueError:
+            pass                         # not a 16-colour tile sheet
+    with open(path, "rb") as f:
+        return f.read()
+
+
 def read_palette_bgr555(path: str):
     """The first 16 palette entries as raw BGR555 u16 — what the engine's palette
     buffer holds. Used to LOAD the real BG palette into the engine so the move's
     own tasks animate it (and the result is read back). Returns a 16-int list."""
+    src = _source_of(path, (".pal", ".png"))
+    if src:
+        from core.battle_anim_assets import (AssetError, load_picture,
+                                             read_palette_file)
+        try:
+            colors = (read_palette_file(src) if src.endswith(".pal")
+                      else load_picture(src).palette)
+        except (AssetError, ValueError):
+            return [0] * 16
+        return [(r >> 3) | (g >> 3) << 5 | (b >> 3) << 10 for r, g, b in colors]
     try:
         raw = open(path, "rb").read()
     except Exception:
@@ -312,7 +352,13 @@ def _bg_tile_dims(cells: int, screen_size: int):
     the move set (0=256x256, 1=512x256, 2=256x512, 3=512x512). A 512-wide BG stores
     its tilemap as 32x32 screenblocks laid left-to-right then top-to-bottom, so the
     layout — NOT just a flat 32-col strip — depends on the size. -1/unknown: assume
-    32 wide (256-wide BG) as a fallback."""
+    32 wide (256-wide BG) as a fallback.
+
+    A map of one screenblock is always 32x32. A sliding background is switched to
+    size 0 while it moves and back to 1 when it stops, so the last size a move set
+    can promise a second block the art does not have."""
+    if 0 < screen_size <= 3 and cells <= 1024:
+        screen_size = 0
     if screen_size == 1:
         return 64, 32
     if screen_size == 2:
@@ -358,10 +404,12 @@ def assemble_bg_indexed(image_path: str, palette_path: str,
     the tilemap uses (for the engine palette read-back). BG palette index 0 is
     TRANSPARENT (GBA rule) so the scene/sky shows above the water, not an opaque
     backdrop colour."""
-    for p in (image_path, palette_path, tilemap_path):
-        if not os.path.isfile(p):
-            return None, None, 0
-    tiles = open(image_path, "rb").read()
+    if not os.path.isfile(tilemap_path):
+        return None, None, 0
+    try:
+        tiles = _tile_bytes(image_path)
+    except (OSError, ValueError):
+        return None, None, 0
     tmap = open(tilemap_path, "rb").read()
     pal = _read_palette(palette_path)
     pal[0] = qRgba(0, 0, 0, 0)           # BG colour 0 is transparent on GBA
@@ -370,6 +418,7 @@ def assemble_bg_indexed(image_path: str, palette_path: str,
     cells = len(tmap) // 2
     cols, rows = _bg_tile_dims(cells, screen_size)
     img = QImage(cols * 8, rows * 8, QImage.Format.Format_Indexed8)
+    img.fill(0)                          # cells the map leaves out stay transparent
     # GBA BG palette index 0 is TRANSPARENT (shows the scene/backdrop below) — it's
     # not the colour stored in .pal. Drawing it opaque is what painted Surf's
     # "green sky band" (index 0 = a pale green) over the area that should be the

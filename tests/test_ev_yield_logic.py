@@ -131,6 +131,27 @@ def test_unresolvable_cycle_reports_uncertain_not_a_guess():
     assert "not guessed" in basis
 
 
+def test_circular_evolution_path_reports_uncertain_not_middle():
+    # A circular transformation (each creature evolves into the other) in a
+    # project with a devolution convention: every member has a forward
+    # parent AND a forward target, which must NOT read as "middle stage".
+    TS = ("EVO_ITEM", "ITEM_TIME_SHARD")
+    E = classify_evolution_edges({
+        "SPECIES_OCTO": [_evo("EVO_LEVEL", 16, "SPECIES_OCTOROK")],
+        "SPECIES_OCTOROK": [
+            _evo("EVO_ITEM", "ITEM_WATER_STONE", "SPECIES_BIGOCTO"),
+            _evo(*TS, "SPECIES_OCTO")],
+        "SPECIES_BIGOCTO": [_evo(*TS, "SPECIES_OCTOROK")],
+        "SPECIES_P": [_evo("EVO_ITEM", "ITEM_THUNDER_STONE", "SPECIES_Q")],
+        "SPECIES_Q": [_evo("EVO_ITEM", "ITEM_SUN_STONE", "SPECIES_P")],
+    })
+    assert E.ambiguous_groups == []
+    cat, basis = classify_project_stage("SPECIES_P", E)
+    assert cat == "uncertain"
+    assert "circular" in basis
+    assert classify_project_stage("SPECIES_OCTO", E)[0] == "first"
+
+
 # ─────────────────────────────────── the recommendation ──
 
 def test_first_stage_balanced_creature_gets_one_point():

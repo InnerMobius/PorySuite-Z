@@ -50,8 +50,11 @@ SPECIES = {
 
 class _Window(QMainWindow):
     """The real evolution methods and widgets, without the rest of the app."""
+    # The Egg Species checks (`_egg_*`) run inside add / edit / delete of an
+    # evolution row. Without them an AttributeError raised in a button's slot
+    # aborts the whole pytest process (PyQt6), not just this test.
     for _n in dir(MW):
-        if "evo" in _n.lower():
+        if "evo" in _n.lower() or _n.startswith("_egg_"):
             locals()[_n] = MW.__dict__.get(_n, getattr(MW, _n))
     # Buttons elsewhere in the window that setupUi connects; nothing here uses them.
     for _n in re.findall(r"connect\(MainWindow\.(\w+)\)",
@@ -146,7 +149,6 @@ def win(monkeypatch):
                         lambda *a, **k: said.append(a[2]))
     w = _Window()
     w.said = said
-    w.ui.tab_pokemon_data.setCurrentWidget(w.ui.tab_pokemon_evos)
     p = w.ui.evolutions
     while p.parentWidget() is not None:     # bring its pages to the front
         q = p.parentWidget()

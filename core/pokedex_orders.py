@@ -298,7 +298,8 @@ def regenerate_pokedex_orders(project_root: str,
     (a list of dicts with ``dex_constant`` and numeric ``height`` /
     ``weight``) and takes precedence over the sizes parsed from
     ``pokedex_entries.h`` — the save pipeline calls this before/without
-    a guarantee that the numeric fields have reached the header yet.
+    a guarantee that the numeric fields have reached the header yet. It
+    never decides which species the size arrays hold.
     Display names are always read from the header tables on disk.
 
     Returns the number of arrays found (rewritten or confirmed correct),
@@ -343,8 +344,10 @@ def regenerate_pokedex_orders(project_root: str,
                     fields[key] = val
                 model_sizes[const] = fields
 
-        # Weight/height membership: constants that have a dex entry.
-        members = model_sizes if model_sizes else file_sizes
+        # Weight/height membership: constants that have a dex entry. The
+        # model also holds placeholders the header has no entry for (FireRed's
+        # OLD_UNOWN_*), so it only decides when the header can't be read.
+        members = file_sizes or model_sizes
         hw_members = [c for c in enum_order if c in members]
 
         def size_of(const: str, key: str) -> int:

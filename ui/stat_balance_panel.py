@@ -676,6 +676,13 @@ class StatBalancePanel(QWidget):
                 f"not be determined from the project's data — no stage or "
                 f"direction is assumed.")
 
+        loop = self._edges.in_cyclic_group(self._species)
+        if loop:
+            members = ", ".join(sorted(self._display_name(s) for s in loop))
+            lines.append(
+                f"{members} form a circular evolution path (they can evolve "
+                f"into one another) — no single first stage is assumed.")
+
         self._evo_label.setText(
             "\n".join(lines) if lines
             else "No evolution data for this creature.")

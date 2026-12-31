@@ -847,7 +847,9 @@ def test_import_options_match_volume_and_cut_silence(
     import ui.cry_tab as mod
     from core.cry_codec import loudest
     path, blob = _quiet_wav(tmp_path / "new.wav", gain)
-    monkeypatch.setattr(mod.QFileDialog, "getOpenFileName",
+    # The tab opens its file dialog through ui/project_file_dialogs.py.
+    from PyQt6.QtWidgets import QFileDialog
+    monkeypatch.setattr(QFileDialog, "getOpenFileName",
                         lambda *a, **k: (path, ""))
     answer, seen = {}, []
 

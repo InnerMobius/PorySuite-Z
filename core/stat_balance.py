@@ -396,9 +396,16 @@ class EvolutionEdges:
     * ``forward`` — edges judged to be forward evolution.
     * ``reverse`` — ``(src, tgt)`` edges judged to be reverse evolution
       (devolution).
-    * ``ambiguous_groups`` — sets of species forming a cycle whose
-      direction could NOT be established; no orientation is invented for
-      them (transparent uncertainty beats a guessed arrow).
+    * ``cyclic_groups`` — sets of species that still loop AFTER the
+      project's devolution edges are set aside: circular evolution or
+      transformation paths (A → B with one item, B → A with another).
+      These are real, intentional designs in some projects. Their edges
+      stay in ``forward`` (every one is an evolution the player can
+      trigger); consumers must not assume a single first stage for them.
+    * ``ambiguous_groups`` — cycles in a project that shows NO devolution
+      convention at all, so it cannot be told whether a loop is devolution
+      or a circular design; no orientation is invented for them
+      (transparent uncertainty beats a guessed arrow).
 
     HOW an edge is judged reverse — from the project's own data, never
     from BST: a cycle-closing edge is reverse only when the project shows
@@ -407,16 +414,31 @@ class EvolutionEdges:
     signature's edges breaks every cycle in the group, that signature is
     the devolution convention and those edges are reverse. A signature that
     resolved other groups is trusted for a small group it also breaks (the
-    project-wide convention). Anything else stays ambiguous. In a vanilla
-    project there are no cycles, so every edge is simply forward.
+    project-wide convention). A group that mixes both kinds of loop
+    (devolution loops AND a circular transformation, so no one signature
+    breaks everything) has the convention's edges marked reverse, and
+    whatever still loops is a ``cyclic_groups`` entry — so is a loop that
+    does not use the convention at all. Only when the project has no
+    convention does a cycle stay ambiguous. A species may have several
+    forward parents (cross-family transformations); nothing here assumes
+    one. In a vanilla project there are no cycles, so every edge is simply
+    forward.
     """
 
     def __init__(self, forward: Dict[str, List[str]],
                  reverse: List[Tuple[str, str]],
-                 ambiguous_groups: List[frozenset]):
+                 ambiguous_groups: List[frozenset],
+                 cyclic_groups: Optional[List[frozenset]] = None):
         self.forward = forward
         self.reverse = reverse
         self.ambiguous_groups = ambiguous_groups
+        self.cyclic_groups = list(cyclic_groups or [])
+
+    def in_cyclic_group(self, species: str) -> Optional[frozenset]:
+        for g in self.cyclic_groups:
+            if species in g:
+                return g
+        return None
 
     def in_ambiguous_group(self, species: str) -> Optional[frozenset]:
         for g in self.ambiguous_groups:
@@ -534,6 +556,7 @@ def classify_evolution_edges(
                      if len(c) > 1]
     reverse: List[Tuple[str, str]] = []
     ambiguous: List[frozenset] = []
+    cyclic: List[frozenset] = []
 
     if cyclic_groups:
         per_group: List[Tuple[frozenset, Dict[Tuple, List[Tuple[str, str]]]]] = []
@@ -569,9 +592,32 @@ def classify_evolution_edges(
                      and not _has_cycle(adj, grp, set(by_sig[sig]))]
             if len(match) == 1:
                 reverse.extend(by_sig[match[0]])
-            else:
+                continue
+            if not resolved_sigs:
+                # No devolution convention anywhere in the project: a loop
+                # could be devolution or a circular design — undecidable.
                 ambiguous.append(grp)
+                continue
+            # The project HAS a devolution convention, but this group also
+            # loops without it (a circular transformation alongside the
+            # devolution loops, or a loop that never uses it). Set the
+            # convention's edges aside as reverse; what still loops is a
+            # circular path, kept forward and reported as such.
+            conv_edges: List[Tuple[str, str]] = []
+            for sig in by_sig:
+                if sig in resolved_sigs and len(by_sig[sig]) < n_edges:
+                    conv_edges.extend(by_sig[sig])
+            reverse.extend(conv_edges)
+            dropped = set(conv_edges)
+            sub: Dict[str, List[str]] = {n: [] for n in grp}
+            for es in by_sig.values():
+                for s_, t_ in es:
+                    if (s_, t_) not in dropped:
+                        sub[s_].append(t_)
+            cyclic.extend(frozenset(c) for c in _strongly_connected(sub)
+                          if len(c) > 1)
 
+    reverse = list(dict.fromkeys(reverse))   # one entry per (src, tgt)
     rev_set = set(reverse)
     forward: Dict[str, List[str]] = {}
     ambiguous_all = set().union(*ambiguous) if ambiguous else set()
@@ -582,8 +628,13 @@ def classify_evolution_edges(
         # are reported as a group, not drawn as chains.
         if src in ambiguous_all and tgt in ambiguous_all:
             continue
-        forward.setdefault(src, []).append(tgt)
-    return EvolutionEdges(forward, reverse, ambiguous)
+        # Several methods to the same target (level OR item) are one
+        # evolution relationship for analysis — listing the target twice
+        # would draw the same chain twice.
+        targets = forward.setdefault(src, [])
+        if tgt not in targets:
+            targets.append(tgt)
+    return EvolutionEdges(forward, reverse, ambiguous, cyclic)
 
 
 def evolution_paths(species: str,

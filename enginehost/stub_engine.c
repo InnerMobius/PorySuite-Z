@@ -64,7 +64,8 @@ const struct MonCoords gMonFrontPicCoords[NUM_SPECIES + 1] = {
     [0 ... NUM_SPECIES] = { .size = 0x88, .y_offset = 0 } };
 const struct MonCoords gMonBackPicCoords[NUM_SPECIES + 1] = {
     [0 ... NUM_SPECIES] = { .size = 0x88, .y_offset = 0 } };
-const u8 gEnemyMonElevation[NUM_SPECIES] = {0};
+/* Sized as the project declares it: a hack may have more rows than NUM_SPECIES. */
+const __typeof__(gEnemyMonElevation) gEnemyMonElevation = {0};
 
 /* Tables we never traverse in the motion path (we drive createsprite via API,
  * not the move→script lookup). Dummy single entries keep them valid symbols. */

@@ -14,6 +14,8 @@ import os
 import shutil
 import sys
 
+import pytest
+
 ROOT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 for _p in (ROOT_DIR, os.path.join(ROOT_DIR, "core")):
     if _p not in sys.path:
@@ -105,6 +107,46 @@ def test_one_edit_changes_one_line_and_keeps_custom_content(tmp_path):
     assert diff == [("        .power = 40,", "        .power = 45,")]
 
 
+_LIST = ("        .extras = {   // CUSTOM_LIST\n"
+         "            {.a = A_ONE, .b = 30}, // CUSTOM_FIRST\n"
+         "            // CUSTOM_BETWEEN\n"
+         "            {.a = A_TWO, /* CUSTOM_INSIDE */ .b = 5},\n"
+         "        },\n"
+         "        .last = 7,\n")
+
+
+@pytest.mark.parametrize("nl", ["\n", "\r\n"])
+def test_a_list_field_is_read_whole_and_edited_in_place(tmp_path, nl):
+    """Its first inner comma used to end the field, and its closing brace the
+    move: every field after it was lost."""
+    root = _project(tmp_path)
+    bm = os.path.join(root, "src/data/battle_moves.h")
+    t = _read(bm).replace("        .pp = 35,\n", "        .pp = 35,\n" + _LIST, 1)
+    _write(bm, t.replace("\n", nl))
+    before = _read(bm)
+    m = _moves(root)
+    pound = m.data["moves"]["MOVE_POUND"]
+    assert " ".join(pound["extras"].split()) == "{ {.a = A_ONE, .b = 30}, {.a = A_TWO, .b = 5}}"
+    assert pound["last"] == "7" and "flags" in pound
+
+    def save(value):
+        pound["extras"] = value
+        m.save()
+        m.parse_to_c_code()
+        return _read(bm)
+    assert save("{\n            {.a = A_ONE, .b = 30},\n            {.a = A_TWO, .b = 6},\n"
+                "            {.b = 1},\n        }") == before.replace(
+        ".b = 5},", ".b = 6}," + nl + "            {.b = 1},")
+    assert save("{\n            {.a = A_ONE, .b = 31},\n        }") == before.replace(
+        ".b = 30}", ".b = 31}").replace(
+        "            {.a = A_TWO, /* CUSTOM_INSIDE */ .b = 5}," + nl, "")
+    # Emptied, then filled in again.
+    assert ".extras" not in save("")
+    after = save("{\n            {.a = A_ONE},\n        }")
+    assert "        .extras = {%s            {.a = A_ONE},%s        },%s" % (nl, nl, nl) in after
+    assert nl == "\n" or "\n" not in after.replace("\r\n", "")
+
+
 def test_description_edit_uses_the_existing_variable(tmp_path):
     root = _project(tmp_path)
     md = os.path.join(root, "src/move_descriptions.c")
@@ -118,3 +160,27 @@ def test_description_edit_uses_the_existing_variable(tmp_path):
     assert "gMoveDescription_Pound[" not in after
     assert after.count("[MOVE_POUND ") + after.count("[MOVE_POUND-") == before.count("[MOVE_POUND ") + before.count("[MOVE_POUND-")
     assert len(after.splitlines()) == len(before.splitlines())
+
+
+def test_a_description_in_several_parts_is_edited_or_refused_aloud(tmp_path):
+    """Both used to be skipped without a word."""
+    root = _project(tmp_path)
+    md = os.path.join(root, "src/move_descriptions.c")
+    t = _read(md)
+    one, two = [ln for ln in t.splitlines(True)
+                if ln.startswith("const u8 gMoveDescription_")][1:3]
+    name = lambda ln: ln.split("[")[0].split()[-1]
+    t = t.replace(one, "const u8 %s[] = _(\n    \"AAA \"\n    \"BBB\");\n" % name(one), 1)
+    odd = "const u8 %s[] = _(\"AAA\" /* why */ \"BBB\");\n" % name(two)
+    t = t.replace(two, odd, 1)
+    _write(md, t)
+    m = _moves(root)
+    m.data["move_descriptions"]["MOVE_KARATE_CHOP"] = "New text"
+    m.data["move_descriptions"]["MOVE_DOUBLE_SLAP"] = "Other text"
+    m.save()
+    for _ in range(2):              # still pending, so still reported
+        with pytest.raises(ValueError, match="MOVE_DOUBLE_SLAP"):
+            m.parse_to_c_code()
+    after = _read(md)
+    assert "%s[] = _(\n    \"New text\");" % name(one) in after
+    assert odd in after and "Other text" not in after

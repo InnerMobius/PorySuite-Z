@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+from ui import project_file_dialogs as pfd
 import re
 import threading
 from typing import Optional
@@ -21,7 +22,7 @@ from PyQt6.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QGroupBox,
     QTreeWidget, QTreeWidgetItem, QHeaderView,
     QComboBox, QFrame, QSizePolicy, QScrollArea,
-    QSpinBox, QSlider, QFileDialog, QMessageBox,
+    QSpinBox, QSlider, QMessageBox,
     QInputDialog, QCheckBox,
 )
 
@@ -2070,10 +2071,10 @@ class InstrumentsTab(QWidget):
         if short.startswith('DirectSoundWaveData_'):
             short = short[20:]
 
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export Sample as WAV",
+        path = pfd.get_save_file_name(
+            self, "Export Sample as WAV", "instrument_wav",
             short + ".wav",
-            "WAV Files (*.wav)")
+            "WAV Files (*.wav)", root=self._project_root or None)
         if not path:
             return
 
@@ -2109,9 +2110,9 @@ class InstrumentsTab(QWidget):
                 f"Could not find sample '{inst.sample_label}' in loaded data.")
             return
 
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Replacement WAV",
-            "", "WAV Files (*.wav)")
+        path = pfd.get_open_file_name(
+            self, "Select Replacement WAV", "instrument_wav",
+            "WAV Files (*.wav)", root=self._project_root or None)
         if not path:
             return
 
@@ -2353,9 +2354,9 @@ class InstrumentsTab(QWidget):
             return
 
         # Pick the WAV file
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select WAV File to Import",
-            "", "WAV Files (*.wav)")
+        path = pfd.get_open_file_name(
+            self, "Select WAV File to Import", "instrument_wav",
+            "WAV Files (*.wav)", root=self._project_root or None)
         if not path:
             return
 
@@ -2654,10 +2655,10 @@ class InstrumentsTab(QWidget):
         if not suggested_name:
             suggested_name = "instrument"
 
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export Instrument Preset",
+        path = pfd.get_save_file_name(
+            self, "Export Instrument Preset", "instrument_preset",
             suggested_name + ".psinst",
-            "PorySuite Instrument (*.psinst)")
+            "PorySuite Instrument (*.psinst)", root=self._project_root or None)
         if not path:
             return
 
@@ -2721,9 +2722,9 @@ class InstrumentsTab(QWidget):
                 "Project data must be loaded first.")
             return
 
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Import Instrument Preset",
-            "", "PorySuite Instrument (*.psinst)")
+        path = pfd.get_open_file_name(
+            self, "Import Instrument Preset", "instrument_preset",
+            "PorySuite Instrument (*.psinst)", root=self._project_root or None)
         if not path:
             return
 

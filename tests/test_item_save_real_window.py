@@ -48,6 +48,9 @@ class Source:
 
 class Editor:
     icons = True
+    def save_fling_changes(self):
+        pass
+
     def save_icon_changes(self):
         if isinstance(self.icons, Exception):
             raise self.icons

@@ -22,6 +22,7 @@ from PyQt6.QtWidgets import (
     QStyleOptionViewItem, QVBoxLayout, QWidget,
 )
 
+from core.item_fling import find_fling_table
 from ui.dex_description_edit import DexDescriptionEdit
 
 # ── pocket / type lookup tables (single source of truth in ui.constants) ──────
@@ -709,6 +710,14 @@ class ItemDetailPanel(QWidget):
         )
         hold_form.addRow(_lbl("Param"), self.f_holdEffectParam)
 
+        # Only for projects that have a Fling table (see core/item_fling.py)
+        self.f_fling = QSpinBox()
+        self.f_fling.setSpecialValueText("0 (cannot be thrown)")
+        self._fling_touched = False
+        hold_form.addRow(_lbl("Fling Power"), self.f_fling)
+        self._hold_form = hold_form
+        self.set_fling_table(None)
+
         root.addWidget(hold_card)
 
         # ── Use functions card ─────────────────────────────────────────────────
@@ -784,6 +793,7 @@ class ItemDetailPanel(QWidget):
         self.f_type.currentTextChanged.connect(self._emit)
         for w in (self.f_price, self.f_holdEffectParam, self.f_battleUsage, self.f_secondaryId):
             w.valueChanged.connect(self._emit)
+        self.f_fling.valueChanged.connect(self._on_fling_changed)
         self.f_pocket.currentIndexChanged.connect(self._emit)
         for w in (self.f_importance, self.f_registrability):
             w.checkStateChanged.connect(self._emit)
@@ -796,6 +806,33 @@ class ItemDetailPanel(QWidget):
             if self.sender() is self.f_name:
                 self._hdr_name.setText(self.f_name.text() or "—")
             self.changed.emit()
+
+    def _on_fling_changed(self, *_):
+        if not self._loading:
+            self._fling_touched = True
+            self._emit()
+
+    def set_fling_table(self, table) -> None:
+        """Offer the Fling power only in a project that has a table for it."""
+        self._hold_form.setRowVisible(self.f_fling, table is not None)
+        if table is not None:
+            self.f_fling.setRange(0, table.maximum)
+
+    def load_fling(self, power: int, locked: str | None) -> None:
+        """Show an item's power. *locked* is the text of an entry that is not
+        a plain number; it is shown and left alone."""
+        self._loading = True
+        try:
+            self._fling_touched = False
+            self.f_fling.setEnabled(locked is None)
+            self.f_fling.setValue(power)
+            self.f_fling.setToolTip(
+                "Power of the move Fling when a Pok\u00e9mon throws this held item.\n"
+                "0 = it cannot be thrown." if locked is None else
+                f"Written as \"{locked}\" in the project's source, so it can "
+                f"only be changed there.")
+        finally:
+            self._loading = False
 
     def _on_icon_changed(self, idx):
         """User picked a different icon from the combo."""
@@ -1211,6 +1248,8 @@ class ItemDetailPanel(QWidget):
             self.f_importance.setChecked(False)
             self.f_registrability.setChecked(False)
             self.f_secondaryId.setValue(0)
+            self.f_fling.setValue(0)
+            self._fling_touched = False
         finally:
             self._loading = False
             self._dirty = False
@@ -1247,6 +1286,8 @@ class ItemsTabWidget(QWidget):
         self._item_aliases: dict[str, str] = {}             # ITEM_ZORA_TUNIC → ITEM_0EB (items.h #defines)
         self._project_path: str = ""
         self._icon_dirty: dict[str, tuple[str, str]] = {}  # const → (new_icon, new_pal)
+        self._fling = None                        # FlingTable, if the project has one
+        self._fling_dirty: dict[str, int] = {}    # name in the table → new power
         self._build()
         # Prevent scroll-wheel from changing combos/spins unless clicked
         try:
@@ -1415,7 +1456,10 @@ class ItemsTabWidget(QWidget):
         self._current = None
         self._icon_cache.clear()
         self._icon_dirty.clear()
+        self._fling_dirty.clear()
         self._project_path = project_path
+        self._fling = find_fling_table(project_path)
+        self._detail.set_fling_table(self._fling)
 
         if isinstance(items, list):
             for entry in items:
@@ -1474,8 +1518,11 @@ class ItemsTabWidget(QWidget):
         else:
             self._item_syms = {}
 
-        self._rebuild_list()
+        # Clear FIRST: the rebuild selects a row and fills the panel. Cleared
+        # afterwards, that item was selected behind an empty panel, and the next
+        # edit wrote the empty fields over it.
         self._detail.clear()
+        self._rebuild_list()
 
     def collect_all(self) -> dict:
         """Flush current panel → return full {const: data}."""
@@ -1557,6 +1604,11 @@ class ItemsTabWidget(QWidget):
             icon_path=self._icons.get(const),
             icon_sym=icon_sym,
         )
+        if self._fling is not None:
+            key = self._fling_key(const)
+            self._detail.load_fling(
+                self._fling_dirty.get(key, self._fling.powers.get(key, 0)),
+                self._fling.locked.get(key))
         self._rename_btn.setEnabled(bool(const))
 
     def _on_changed(self):
@@ -1797,6 +1849,13 @@ class ItemsTabWidget(QWidget):
             self._items[self._current] = self._detail.collect(
                 self._items[self._current]
             )
+            if self._fling is not None and self._detail._fling_touched:
+                key = self._fling_key(self._current)
+                power = self._detail.f_fling.value()
+                if power == self._fling.powers.get(key, 0):
+                    self._fling_dirty.pop(key, None)
+                else:
+                    self._fling_dirty[key] = power
             # Track icon changes for writing back to item_icon_table.h
             new_sym = self._detail.get_selected_icon_sym()
             if new_sym:
@@ -1813,6 +1872,22 @@ class ItemsTabWidget(QWidget):
                         if png:
                             self._icons[name] = png
                             self._icon_cache.pop(name, None)
+
+    def _fling_key(self, const: str) -> str:
+        """The name the project's Fling table uses for this item (a slot can
+        go by two names), or the item's own when it has no entry yet."""
+        for name in [const, *sorted(self._names_for_row(self._icon_key(const)))]:
+            if name in self._fling.powers or name in self._fling.locked:
+                return name
+        return const
+
+    def save_fling_changes(self) -> None:
+        """Write pending Fling powers. Raises if they cannot be written; they
+        then stay pending."""
+        self._flush()
+        if self._fling is not None and self._fling_dirty:
+            self._fling.save(self._fling_dirty)
+            self._fling_dirty.clear()
 
     def save_icon_changes(self) -> bool:
         """Write any pending icon changes to item_icon_table.h.

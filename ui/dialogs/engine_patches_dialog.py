@@ -353,6 +353,14 @@ class EnginePatchesDialog(QDialog):
             open_song_guard_dialog(self, self._root)
             self._run_checks()
             return
+        if spec.opens_dialog == "evolution_capacity":
+            from ui.dialogs.evolution_capacity_dialog import (
+                EvolutionCapacityDialog)
+            # The evolution editor and the JSON import read the value
+            # fresh, so no project reload is needed after a change.
+            EvolutionCapacityDialog(self, self._root).exec()
+            self._run_checks()
+            return
 
         if spec.kind == ep.ONE_WAY and installing:
             if not self._confirm_one_way(spec):

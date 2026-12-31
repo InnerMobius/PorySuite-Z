@@ -488,10 +488,166 @@ def test_malformed_rows_and_self_loops_are_skipped():
     assert E.reverse == [] and E.ambiguous_groups == []
 
 
+def _ts():
+    return ("EVO_ITEM", "ITEM_TIME_SHARD")
+
+
+def test_mixed_family_devolution_plus_circular_transformation():
+    """One family with BOTH kinds of loop: level-up + devolution-item loops,
+    and a cross-family transformation that loops (A -> X with one stone,
+    X -> A with another). No single signature breaks every loop, which the
+    old rule called 'ambiguous'. The project-wide convention (proven by a
+    separate family) must still mark the devolution edges reverse, and the
+    remaining loop must be reported as circular with its edges forward."""
+    evos = _zeldamon_family()              # establishes the convention
+    evos.update({
+        "SPECIES_A": [_evo("EVO_LEVEL", 15, "SPECIES_B"),
+                      _evo("EVO_ITEM", "ITEM_THUNDER_STONE", "SPECIES_X")],
+        "SPECIES_B": [_evo(*_ts(), "SPECIES_A")],
+        "SPECIES_X": [_evo("EVO_LEVEL", 16, "SPECIES_Y"),
+                      _evo("EVO_ITEM", "ITEM_SUN_STONE", "SPECIES_A")],
+        "SPECIES_Y": [_evo(*_ts(), "SPECIES_X"),
+                      _evo("EVO_ITEM", "ITEM_SUN_STONE", "SPECIES_A")],
+    })
+    E = classify_evolution_edges(evos)
+    assert E.ambiguous_groups == []
+    assert ("SPECIES_B", "SPECIES_A") in E.reverse
+    assert ("SPECIES_Y", "SPECIES_X") in E.reverse
+    assert E.cyclic_groups == [frozenset(
+        {"SPECIES_A", "SPECIES_X", "SPECIES_Y"})]
+    assert E.in_cyclic_group("SPECIES_B") is None
+    # Every transformation is still a real forward evolution.
+    assert sorted(E.forward["SPECIES_A"]) == ["SPECIES_B", "SPECIES_X"]
+    assert sorted(E.forward["SPECIES_X"]) == ["SPECIES_A", "SPECIES_Y"]
+    assert E.forward["SPECIES_Y"] == ["SPECIES_A"]
+    # Traversal terminates and never repeats a creature in one chain.
+    paths = evolution_paths("SPECIES_A", E.forward, {})
+    assert paths and all(len({sp for sp, _ in p}) == len(p) for p in paths)
+
+
+def test_a_loop_that_never_uses_the_convention_is_circular():
+    evos = _zeldamon_family()
+    evos["SPECIES_P"] = [_evo("EVO_ITEM", "ITEM_FIRE_STONE", "SPECIES_Q")]
+    evos["SPECIES_Q"] = [_evo("EVO_ITEM", "ITEM_WATER_STONE", "SPECIES_P")]
+    E = classify_evolution_edges(evos)
+    assert E.ambiguous_groups == []
+    assert E.in_cyclic_group("SPECIES_P") == frozenset(
+        {"SPECIES_P", "SPECIES_Q"})
+    assert ("SPECIES_P", "SPECIES_Q") not in E.reverse
+    assert E.forward["SPECIES_P"] == ["SPECIES_Q"]
+    assert E.forward["SPECIES_Q"] == ["SPECIES_P"]
+
+
+def test_mixed_loops_with_no_convention_anywhere_stay_ambiguous():
+    # Without any project-wide devolution convention, a loop could be
+    # devolution OR a circular design — no direction may be invented.
+    evos = {
+        "SPECIES_A": [_evo("EVO_LEVEL", 15, "SPECIES_B"),
+                      _evo("EVO_ITEM", "ITEM_THUNDER_STONE", "SPECIES_X")],
+        "SPECIES_B": [_evo(*_ts(), "SPECIES_A")],
+        "SPECIES_X": [_evo("EVO_ITEM", "ITEM_SUN_STONE", "SPECIES_A")],
+    }
+    E = classify_evolution_edges(evos)
+    assert E.reverse == [] and E.cyclic_groups == []
+    assert E.in_ambiguous_group("SPECIES_A") == frozenset(
+        {"SPECIES_A", "SPECIES_B", "SPECIES_X"})
+
+
+def test_several_methods_to_one_target_count_once():
+    evos = {
+        "SPECIES_A": [_evo("EVO_LEVEL", 30, "SPECIES_B"),
+                      _evo("EVO_ITEM", "ITEM_MOON_STONE", "SPECIES_B"),
+                      _evo("EVO_TRADE", 0, "SPECIES_B")],
+    }
+    E = classify_evolution_edges(evos)
+    assert E.forward["SPECIES_A"] == ["SPECIES_B"]
+    assert len(evolution_paths("SPECIES_A", E.forward, {})) == 1
+    # And with a devolution item back, twice over, it is one reverse edge.
+    evos = _zeldamon_family()
+    evos["SPECIES_BIGOCTO"].append(_evo(*_ts(), "SPECIES_OCTOROK"))
+    E = classify_evolution_edges(evos)
+    assert E.reverse.count(("SPECIES_BIGOCTO", "SPECIES_OCTOROK")) == 1
+    assert E.ambiguous_groups == []
+
+
+def test_cross_family_target_with_two_parents():
+    # Two unrelated lines both transform into the same creature: it has
+    # two forward parents, and nothing collapses that to one.
+    evos = _zeldamon_family()
+    evos["SPECIES_KEESE"] = [_evo("EVO_ITEM", "ITEM_DUSK_STONE",
+                                  "SPECIES_SEAOCTO")]
+    E = classify_evolution_edges(evos)
+    parents = sorted(s for s, ts in E.forward.items()
+                     if "SPECIES_SEAOCTO" in ts)
+    assert parents == ["SPECIES_KEESE", "SPECIES_OCTOROK"]
+    assert E.ambiguous_groups == [] and E.cyclic_groups == []
+    # Walking back from a two-parent creature stops instead of picking one.
+    paths = evolution_paths("SPECIES_SEAOCTO", E.forward, {})
+    assert paths == [[("SPECIES_SEAOCTO", 0)]]
+
+
+def _reference_evolutions():
+    """The read-only reference's evolutions.json, READ only (never written:
+    the data is copied into memory and every change below is to the copy)."""
+    sys.path.insert(0, os.path.join(_ROOT, "tests"))
+    import _project_mirror as pm
+    path = os.path.join(str(pm.VANILLA), "src", "data", "evolutions.json")
+    if not os.path.isfile(path):
+        pytest.skip("needs the vanilla FireRed reference tree")
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def test_reference_project_evolutions_are_all_forward():
+    E = classify_evolution_edges(_reference_evolutions())
+    assert E.reverse == [] and E.ambiguous_groups == []
+    assert E.cyclic_groups == []
+    assert sorted(E.forward["SPECIES_EEVEE"]) == [
+        "SPECIES_ESPEON", "SPECIES_FLAREON", "SPECIES_JOLTEON",
+        "SPECIES_UMBREON", "SPECIES_VAPOREON"]
+
+
+def test_reference_project_made_reversible_and_circular_in_memory():
+    """Every real reference line given a devolution item back (the shape a
+    reversible-evolution hack has), plus a cross-family circular
+    transformation and a second route to an existing target. All of it is
+    represented; nothing is ambiguous."""
+    import copy
+    evos = copy.deepcopy(_reference_evolutions())
+    rev_item = ("EVO_ITEM", "ITEM_REVERT_TEST")
+    forward_pairs = set()
+    for src, rows in list(evos.items()):
+        for row in rows or []:
+            tgt = (row or {}).get("targetSpecies")
+            if isinstance(tgt, str) and tgt and tgt != src:
+                forward_pairs.add((src, tgt))
+    for src, tgt in forward_pairs:
+        evos.setdefault(tgt, []).append(_evo(*rev_item, src))
+    # Circular cross-family transformation between two unrelated finals.
+    evos["SPECIES_JOLTEON"].append(
+        _evo("EVO_ITEM", "ITEM_FIRE_STONE", "SPECIES_ARCANINE"))
+    evos.setdefault("SPECIES_ARCANINE", []).append(
+        _evo("EVO_ITEM", "ITEM_THUNDER_STONE", "SPECIES_JOLTEON"))
+    # A second method to an existing target.
+    evos["SPECIES_PIKACHU"].append(_evo("EVO_LEVEL", 40, "SPECIES_RAICHU"))
+
+    E = classify_evolution_edges(evos)
+    assert E.ambiguous_groups == []
+    assert set(E.reverse) == {(t, s) for s, t in forward_pairs}
+    loop = E.in_cyclic_group("SPECIES_JOLTEON")
+    assert loop and "SPECIES_ARCANINE" in loop
+    assert E.forward["SPECIES_PIKACHU"] == ["SPECIES_RAICHU"]
+    assert "SPECIES_ARCANINE" in E.forward["SPECIES_JOLTEON"]
+
+
 def test_the_projects_real_evolution_file_resolves_cleanly():
     # The acid test: the loaded project's actual evolutions.json, with its
     # 180+ devolution edges, must resolve with zero ambiguity and give
-    # Octo a clean forward line.
+    # Octo a clean forward line. Since 2026-12-19 the Fairy family also
+    # holds a deliberate circular transformation (Thunder/Ghost Stone out of
+    # Fairy, Sun Stone back) alongside its Time Shard devolutions: the old
+    # rule demanded ONE signature explain every loop in a family and called
+    # it ambiguous. It must be reported as a circular path, not ambiguity.
     path = os.path.join(_ROOT, "pokefirered", "src", "data",
                         "evolutions.json")
     if not os.path.isfile(path):
@@ -502,6 +658,11 @@ def test_the_projects_real_evolution_file_resolves_cleanly():
     assert E.ambiguous_groups == []
     assert ("SPECIES_OCTOROK", "SPECIES_OCTO") in E.reverse
     assert "SPECIES_OCTO" not in E.forward.get("SPECIES_OCTOROK", [])
+    if "SPECIES_FAIRY" in evos:
+        assert ("SPECIES_STRAYFAIRY", "SPECIES_FAIRY") in E.reverse
+        loop = E.in_cyclic_group("SPECIES_FAIRY")
+        assert loop and {"SPECIES_SPARK", "SPECIES_WISP"} <= loop
+        assert "SPECIES_SPARK" in E.forward.get("SPECIES_FAIRY", [])
 
 
 # ──────────────────────────────────────── persistence ──

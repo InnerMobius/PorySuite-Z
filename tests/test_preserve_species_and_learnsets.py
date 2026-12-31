@@ -906,3 +906,23 @@ def test_a_failed_header_write_blocks_the_destructive_step(monkeypatch):
     w.update_save = _save
     assert MW._save_for_destructive_action(w, "close") is False
     assert warned
+
+
+@needs_vanilla
+def test_a_move_number_too_high_for_the_packed_list_is_refused(learn_project):
+    """FireRed packs level and move number into one value with room for move
+    511. A higher number would spill into the level, so the species keeps its
+    list and Save says why; another species still saves."""
+    _copy(learn_project, "include/constants/pokemon.h")
+    w = _window(learn_project, pokemon_moves={
+        "moves": {"MOVE_LAST_FIT": {"id": 512}, "MOVE_TOO_HIGH": {"id": 513}},
+        "species_moves": _species_moves(learn_project, _SPECIES)})
+    sm = w.source_data.data["pokemon_moves"].data["species_moves"]
+    sm["SPECIES_BULBASAUR"].append(
+        {"move": "MOVE_TOO_HIGH", "method": "LEVEL", "value": 60})
+    sm["SPECIES_CHARMANDER"].append(
+        {"move": "MOVE_LAST_FIT", "method": "LEVEL", "value": 60})
+    MW._write_moves_headers(w)
+    after = _learn_texts(learn_project)["level_up_learnsets.h"]
+    assert "MOVE_TOO_HIGH" not in after and "LEVEL_UP_MOVE(60, MOVE_LAST_FIT)" in after
+    assert any("MOVE_TOO_HIGH" in f and "511" in f for f in w._write_failures)

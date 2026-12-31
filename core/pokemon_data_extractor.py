@@ -947,7 +947,6 @@ class SpeciesDataExtractor(PokemonDataExtractor):
                             "linked": True,
                         }
 
-        required = {"baseHP", "types", "abilities"}
         defaults = {
             "baseHP": 1,
             "types": ["TYPE_NORMAL", "TYPE_NONE"],
@@ -961,7 +960,7 @@ class SpeciesDataExtractor(PokemonDataExtractor):
         defaulted = 0
         for name, info in species.items():
             si = info.get("species_info", {})
-            missing = [f for f in required if f not in si or si[f] is None]
+            missing = [f for f in defaults if f not in si or si[f] is None]
             if missing:
                 for f in missing:
                     val = defaults[f]
@@ -1838,6 +1837,13 @@ class StartersDataExtractor(PokemonDataExtractor):
         return starters
 
 
+def _is_whole_field(entry: str) -> bool:
+    """Whether ``.name = value,`` is complete: its own comma, not one inside
+    the braces of a value that is itself a list or struct."""
+    return (entry.rstrip().endswith(",")
+            and all(entry.count(a) <= entry.count(b) for a, b in ("{}", "()")))
+
+
 class MovesDataExtractor(PokemonDataExtractor):
     """
     A class used to extract moves data from the source files.
@@ -2014,14 +2020,15 @@ class MovesDataExtractor(PokemonDataExtractor):
             # key / value line – may span multiple lines
             if ln.startswith("."):
                 entry = ln
-                while not entry.rstrip().endswith(",") and i < len(lines):
+                while not _is_whole_field(entry) and i < len(lines):
                     extra = _clean_line(lines[i])
                     i += 1
                     entry += " " + extra
 
                 kv = re.match(r"\.(\w+)\s*=\s*(.*),", entry)
                 if kv:
-                    k, v = self.parse_value_by_key(kv.group(1), kv.group(2).strip())
+                    value = re.sub(r",\s*\}", "}", kv.group(2)).strip()
+                    k, v = self.parse_value_by_key(kv.group(1), value)
                     moves["moves"][current][k] = v
 
         desc_lines = _read_header(self.local_util, self.HEADER_DESCS)

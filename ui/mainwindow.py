@@ -599,9 +599,6 @@ QTabBar::tab:hover:!selected {
         # Tab indices
         self.items_tab_index = self.ui.mainTabs.indexOf(self.ui.tab_items)
         self.trainers_tab_index = self.ui.mainTabs.indexOf(self.ui.tab_trainers)
-        self.moves_tab_index = self.ui.tab_pokemon_data.indexOf(
-            self.ui.tab_pokemon_moves
-        )
         self.previous_pokemon_tab = self.ui.tab_pokemon_data.currentIndex()
 
         # Add a global Moves editor main tab
@@ -702,7 +699,6 @@ QTabBar::tab:hover:!selected {
         self.ui_tab.modified.connect(lambda: self.setWindowModified(True))
 
         # Build the 4-tab learnset editor inside the Pokémon "Moves" sub-tab.
-        self.learnset_tab_index = self.moves_tab_index
         self.learnset_methods = ["LEVEL", "TM", "HM", "TUTOR", "EGG"]
         self.learnset_move_options = []
         self.learnset_tmhm_options = []
@@ -774,6 +770,33 @@ QTabBar::tab:hover:!selected {
                             self.cry_tab, "Cry")
         except Exception as _e:
             logging.exception("Failed to build the Cry tab: %s", _e)
+
+        # ── Evo Family tab: the Evolutions editor (first page, unchanged
+        # widgets) followed by the Family Balance Assistant's pages. It takes
+        # the Evolutions tab's place. Family settings are saved by Save.
+        self.family_tab = None
+        try:
+            from ui.family_tab import FamilyTab
+            self.family_tab = FamilyTab(
+                self._species_json_entries,
+                lambda: getattr(self, "source_data", None),
+                before_read=self._flush_species_page_for_json,
+                apply_suggestions=self._apply_family_suggestions,
+                open_species=self._open_species_from_family,
+                describe_move=self._move_tooltip,
+                move_combo=self._family_move_combo)
+            self.family_tab.modified.connect(self._on_family_settings_edited)
+            self.family_tab.eggSpeciesChanged.connect(
+                self._on_egg_species_changed_elsewhere)
+            _tabs = self.ui.tab_pokemon_data
+            _evos = self.ui.tab_pokemon_evos
+            _at = _tabs.indexOf(_evos)
+            _tabs.removeTab(_at)
+            self.family_tab.add_leading_page(_evos, "Evolutions")
+            _tabs.insertTab(_at, self.family_tab, "Evo Family")
+        except Exception as _e:
+            logging.exception("Failed to build the Evo Family tab: %s", _e)
+            self.family_tab = None
 
         # "Normalize this species…" button on the Info (main) tab. Hidden unless
         # the selected species is a multi-form mon that can be collapsed.
@@ -1012,6 +1035,11 @@ QTabBar::tab:hover:!selected {
         except Exception:
             pass
 
+        try:
+            self._build_egg_species_row()
+        except Exception:
+            logging.exception("could not build the Egg species row")
+
         # Install event filters
         self.ui.species_description.installEventFilter(self)
         self.ui.held_item_common.installEventFilter(self)
@@ -1142,6 +1170,13 @@ QTabBar::tab:hover:!selected {
                 lambda t: self._filter_list_widget(self.ui.list_pokedex_regional, t))
         except Exception:
             logging.getLogger(__name__).exception("search box wiring failed")
+        # Export / Import buttons under the species list (the same commands
+        # as Tools > Export / Import Species Data and the list's right-click).
+        try:
+            self._build_species_json_buttons()
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "species JSON buttons could not be added")
         # Drag-to-reorder on either dex list. This used to hang off the
         # internal model's rowsMoved signal, which a dropped row never emits
         # — so neither the reorder nor the dirty marking was reliable. The
@@ -1166,6 +1201,10 @@ QTabBar::tab:hover:!selected {
         self.ui.evo_param.currentTextChanged.connect(self.edit_evolution)
         self.ui.evo_species.lineEdit().editingFinished.connect(
             self._settle_evo_species)
+        # A changed evolution target is checked against the Egg Species
+        # table once it is picked, not on every typed letter.
+        self.ui.evo_species.activated.connect(
+            lambda *_: QTimer.singleShot(0, self._egg_check_pending_target))
 
         # ── Evolution method reference panel ──────────────────────────────────
         self._setup_evo_reference_panel()
@@ -1182,47 +1221,17 @@ QTabBar::tab:hover:!selected {
     def _configure_description_limits(self):
         """Set per-line char limit and editor width based on pokedex_text_fr.h.
 
-        Falls back to 48 if the header is unavailable. Width is computed using
+        Falls back to 42 if the header is unavailable. Width is computed using
         the current font's average character advance assuming monospaced font.
         """
-        import os
-        from collections import Counter
-        limit = 42
+        # One measurement shared with the species JSON import
+        # (core/species_json.py), so neither accepts what the other refuses.
+        from core.species_json import dex_description_line_limit
         try:
             proj = getattr(self, "project_info", {}) or {}
-            root = proj.get("dir")
-            if root:
-                path = os.path.join(root, "src", "data", "pokemon", "pokedex_text_fr.h")
-                if os.path.isfile(path):
-                    counts = Counter()
-                    with open(path, encoding="utf-8") as f:
-                        for raw in f:
-                            s = raw.strip()
-                            if not (s.startswith('"') and '"' in s[1:]):
-                                continue
-                            # extract contents between the first and last quote on the line
-                            try:
-                                start = s.index('"') + 1
-                                end = s.rindex('"')
-                                body = s[start:end]
-                            except ValueError:
-                                continue
-                            # remove trailing \n token from count if present
-                            if body.endswith(r"\n"):
-                                body = body[:-2]
-                            if body:
-                                counts[len(body)] += 1
-                    if counts:
-                        # Use the largest line length that appears at least 20 times.
-                        # "Most common" skews too short because short continuation lines
-                        # outnumber long opening lines; using the max of common lengths
-                        # matches the actual ceiling used in vanilla descriptions.
-                        common = [l for l, c in counts.items() if c >= 20 and 20 <= l <= 64]
-                        if common:
-                            length = max(common)
-                            limit = length
+            limit = dex_description_line_limit(proj.get("dir") or "")
         except Exception:
-            pass
+            limit = 42
         self.description_max_chars_per_line = limit
         try:
             fm = self.ui.species_description.fontMetrics()
@@ -1269,6 +1278,12 @@ QTabBar::tab:hover:!selected {
             self._cry_tab_root = _cry_dir
             self.cry_tab.load(_cry_dir, keep_edits=_same and not getattr(
                 self, "_refresh_discarding", False))
+        if getattr(self, "family_tab", None) is not None:
+            self.family_tab.load(
+                str(self.project_info.get("dir") or ""),
+                keep_edits=not getattr(self, "_refresh_discarding", False))
+        self._load_egg_species(not getattr(self, "_refresh_discarding",
+                                           False))
         # Which multi-form species can be normalized in this project (drives the
         # "Normalize this species…" button on the Info tab).
         self._normalizable_species = set()
@@ -4482,6 +4497,28 @@ QTabBar::tab:hover:!selected {
                     self._write_failures = []
                 self._write_failures.extend(_cry_errs)
 
+        if getattr(self, "family_tab", None) is not None:
+            try:
+                _fam_errs = self.family_tab.flush_to_disk()[1]
+            except Exception as e:
+                logging.exception("family_tab.flush_to_disk failed")
+                _fam_errs = [f"Family settings were not saved: {e}"]
+            if _fam_errs:
+                if getattr(self, "_write_failures", None) is None:
+                    self._write_failures = []
+                self._write_failures.extend(_fam_errs)
+
+        if getattr(self, "_egg_model", None) is not None:
+            try:
+                _egg_errs = self._egg_model.flush()
+            except Exception as e:
+                logging.exception("egg species flush failed")
+                _egg_errs = [f"Egg species were not saved: {e}"]
+            if _egg_errs:
+                if getattr(self, "_write_failures", None) is None:
+                    self._write_failures = []
+                self._write_failures.extend(_egg_errs)
+
         # Flush Wild Encounters tab edits (wild_encounters.json + the
         # time-of-day engine scaffolding). Held in RAM until this Save, like
         # every other tab.
@@ -4608,6 +4645,10 @@ QTabBar::tab:hover:!selected {
 
     def _load_data_impl(self, combined_project_info):
         self.project_info = combined_project_info
+        # Project-related file dialogs start in this project, never in the
+        # application folder (ui/project_file_dialogs.py).
+        from ui.project_file_dialogs import set_current_project
+        set_current_project(self.project_info.get("dir", ""))
         self.setWindowTitle(f"{self.project_info['dir']}[*]")
         self.statusbar_project_label.setText(self.project_info["plugin_identifier"])
         self.statusBar().showMessage(f"Loaded project {self.project_info['name']}")
@@ -4989,12 +5030,11 @@ QTabBar::tab:hover:!selected {
         # cache for header-derived national ordering and cutoff
         self._nat_order_cache: list[str] | None = None
         self._kanto_cutoff_const: str | None = None
-        # Same treatment for the engine limits the evolution editor enforces.
-        # These are per-PROJECT (a different project can define a different
-        # EVOS_PER_MON / MAX_LEVEL), so they must be dropped here with the rest
-        # or opening a second project would validate against the first one's
-        # numbers.
-        self._evos_per_mon_cache: int | None = None
+        # Same treatment for the engine limit the evolution editor enforces.
+        # It is per-PROJECT (a different project can define a different
+        # MAX_LEVEL), so it must be dropped here with the rest or opening a
+        # second project would validate against the first one's number.
+        # (EVOS_PER_MON is read fresh every time: _evos_per_mon.)
         self._max_level_cache: int | None = None
 
         # ── Remove the ability row entirely from each starter form layout ───
@@ -5490,6 +5530,11 @@ QTabBar::tab:hover:!selected {
                            lambda *_: self._edit_form_changes(const))
         else:
             return
+        menu.addSeparator()
+        menu.addAction("Export to JSON…",
+                       lambda *_: self.export_species_json(const))
+        menu.addAction("Import from JSON…",
+                       lambda *_: self.import_species_json())
         menu.exec(tree.viewport().mapToGlobal(pos))
 
     def _set_female_art_ui(self, species_const):
@@ -5765,6 +5810,11 @@ QTabBar::tab:hover:!selected {
                       f"all of its data from the project. It cannot be undone.")
         if QMessageBox.question(self, "Delete Form", prompt) != QMessageBox.StandardButton.Yes:
             return
+        egg_undo = None
+        if not is_linked:
+            egg_undo = self._egg_review_deletion(form_const)
+            if egg_undo is False:
+                return
         try:
             from core.append_species import delete_form, unlink_form
             if is_linked:
@@ -5772,9 +5822,24 @@ QTabBar::tab:hover:!selected {
             else:
                 delete_form(proj, form_const)               # remove the species
         except Exception as e:
+            if egg_undo is not None and egg_undo is not True:
+                # The form is still there: put the Egg Species settings back.
+                self._egg_model.table = egg_undo
+                self._show_egg_species(self._egg_current)
             QMessageBox.critical(self, "Delete Form",
                                  f"Could not remove the form:\n\n{e}")
             return
+        if egg_undo is not None and egg_undo is not True:
+            # The deletion is already on disk, so its Egg Species update is
+            # written now too (otherwise the game would not build).
+            egg_errs = self._egg_model.flush()
+            if egg_errs:
+                if getattr(self, "_write_failures", None) is None:
+                    self._write_failures = []
+                self._write_failures.extend(egg_errs)
+                QMessageBox.warning(self, "Delete Form",
+                                    "\n\n".join(egg_errs))
+            self._show_egg_species(self._egg_current)
         (data.get(base_const, {}).get("forms") or {}).pop(form_const, None)
         base_item = self._find_species_tree_item(base_const)
         if base_item is not None:
@@ -6108,7 +6173,8 @@ in the game.</p>
     def _setup_forms_tab(self):
         """Build the Pokémon 'Forms' sub-tab — Add / Delete / Modernize a form plus
         the inline in-game form-change rules editor — and insert it right after
-        Evolutions. The form dropdown stays in the bar for switching."""
+        the tab holding Evolutions. The form dropdown stays in the bar for
+        switching."""
         from PyQt6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                                       QPushButton, QSplitter, QTextBrowser)
         from PyQt6.QtCore import Qt
@@ -6167,7 +6233,8 @@ in the game.</p>
         save_row.addWidget(self._form_save_btn)
         v.addLayout(save_row)
 
-        idx = (tabs.indexOf(evos) + 1) if evos is not None else tabs.count()
+        host = self._pokemon_subtab_of(evos) if evos is not None else None
+        idx = (tabs.indexOf(host) + 1) if host is not None else tabs.count()
         tabs.insertTab(idx, page, "Forms")
 
         self._form_add_btn.clicked.connect(lambda *_: self._form_bar_add())
@@ -6178,6 +6245,18 @@ in the game.</p>
         # (the panel guards programmatic load() so this only fires on real edits).
         self._form_changes_panel.modified.connect(self._on_form_rules_edited)
         self._form_rules_dirty = False
+
+    def _pokemon_subtab_of(self, widget):
+        """The Pokémon sub-tab page that holds *widget* (the widget itself,
+        or the page it was moved into, such as Evolutions inside Evo
+        Family); None when it is in none of them."""
+        tabs = self.ui.tab_pokemon_data
+        w = widget
+        while w is not None:
+            if tabs.indexOf(w) >= 0:
+                return w
+            w = w.parentWidget()
+        return None
 
     def _on_form_rules_edited(self):
         self._form_rules_dirty = True
@@ -7431,6 +7510,9 @@ in the game.</p>
             logging.exception("graphics_tab_widget.load_species failed")
         if getattr(self, "cry_tab", None) is not None:
             self.cry_tab.load_species(form or species)
+        if getattr(self, "family_tab", None) is not None:
+            self.family_tab.load_species(species)
+        self._show_egg_species(form or species)
         if hasattr(self, "_icon_timer"):
             self._set_icon_animation(icon_pic, species=species)
 
@@ -8567,6 +8649,19 @@ in the game.</p>
         finally:
             self._is_updating_selection = False
 
+    def _open_species_from_family(self, species):
+        """Open *species* as if it were clicked in the species list (the
+        Family tab's findings and Balance Report jump there)."""
+        tree = getattr(self.ui, "tree_pokemon", None)
+        if tree is None or not species:
+            return
+        for i in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(i)
+            if item.text(1) == species:
+                tree.setCurrentItem(item)
+                tree.scrollToItem(item)
+                return
+
     def _select_species_in_tree(self, species):
         """Select the pokemon tree item corresponding to ``species``."""
         if not species:
@@ -8954,6 +9049,7 @@ in the game.</p>
         selected = self.ui.evolutions.selectedItems()
         if (len(selected) != 1 or selected[0].text(0) == "Add New Evolution..."
                 or self._selected_evo_target()):
+            self._egg_check_pending_target()
             return
         with QSignalBlocker(self.ui.evo_species):
             self._show_evo_row_species(selected[0])
@@ -9227,34 +9323,25 @@ in the game.</p>
     })
 
     def _evos_per_mon(self) -> int:
-        """`EVOS_PER_MON` from the project's own header, cached.
+        """`EVOS_PER_MON` from the project's own header, read every time.
 
         Read rather than hardcoded: `gEvolutionTable` is declared
         `[NUM_SPECIES][EVOS_PER_MON]`, so one row too many is an "excess
         elements in array initializer" error on the default build (-Werror,
         pokefirered/Makefile:83) and a silently dropped evolution under
-        MODERN=1. Verified by compiling an 8-row case on 2026-10-29.
+        MODERN=1. Verified by compiling an 8-row case on 2026-10-29. Not
+        cached: Engine Patches → "Evolutions per species" can change it while
+        the project is open.
         """
-        cached = getattr(self, "_evos_per_mon_cache", None)
-        if isinstance(cached, int) and cached > 0:
-            return cached
-        value = 7  # pokefirered's value; only used if the header is unreadable
+        from core import evolution_capacity as ec
+        root = (self.project_info or {}).get("dir")
+        value = None
         try:
-            root = (self.project_info or {}).get("dir")
-            if root:
-                path = os.path.join(root, "include", "constants", "pokemon.h")
-                with open(path, encoding="utf-8", errors="ignore") as fh:
-                    for raw in fh:
-                        line = raw.split("//")[0].strip()
-                        if line.startswith("#define EVOS_PER_MON"):
-                            parts = line.split()
-                            if len(parts) >= 3:
-                                value = int(parts[2], 0)
-                            break
+            value = ec.read_capacity(root) if root else None
         except Exception:
-            logging.exception("Could not read EVOS_PER_MON; using %s", value)
-        self._evos_per_mon_cache = value
-        return value
+            logging.exception("Could not read EVOS_PER_MON")
+        # Stock pokefirered's value, only when the header cannot be read.
+        return value if value else ec.VANILLA_CAPACITY
 
     def _max_level(self) -> int:
         """`MAX_LEVEL` from the project's own header, cached."""
@@ -9434,6 +9521,7 @@ in the game.</p>
         # Half-typed text is no species yet: the row keeps the one it has.
         target = self._selected_evo_target()
         if target:
+            self._egg_note_target_change(item, target)
             item.setText(0, self._evo_species_label(target))
             if hasattr(item, "setData"):
                 item.setData(0, Qt.ItemDataRole.UserRole, target)
@@ -9481,6 +9569,17 @@ in the game.</p>
                 else "Pick the Pokémon it evolves into from the list first.")
             return
         param = self._read_evo_param()
+        me = getattr(self, "_evo_species_shown", "") or ""
+        before = self._egg_tree_rows()
+        if not self._egg_review_evolutions(
+                before, before + [{"targetSpecies": target,
+                                   "method": self.ui.evo_method.currentData(),
+                                   "param": param}],
+                f"You added an evolution: {self._egg_name(me)} → "
+                f"{self._egg_name(target)}. A new evolution can join two "
+                "families into one, or change which Pokémon a family starts "
+                "with."):
+            return
         new_item = QTreeWidgetItem(
             [
                 self._evo_species_label(target),
@@ -9508,7 +9607,23 @@ in the game.</p>
 
     def delete_evolution(self):
         """Remove the selected evolution from the tree."""
-        items = self.ui.evolutions.selectedItems()
+        items = [it for it in self.ui.evolutions.selectedItems()
+                 if it.text(0) != "Add New Evolution..."]
+        if items:
+            me = getattr(self, "_evo_species_shown", "") or ""
+            gone = [self._egg_row_target(it) for it in items]
+            before = self._egg_tree_rows()
+            after = [r for r, it in zip(before, self._egg_tree_items())
+                     if it not in items]
+            if not self._egg_review_evolutions(
+                    before, after,
+                    "You removed the evolution "
+                    + ", ".join(f"{self._egg_name(me)} → {self._egg_name(t)}"
+                                for t in gone)
+                    + ". Removing an evolution can split a family in two, "
+                    "so some Pokémon may no longer be in the family their "
+                    "eggs hatch from."):
+                return
         for item in items:
             index = self.ui.evolutions.indexOfTopLevelItem(item)
             if index != -1:
@@ -9544,8 +9659,7 @@ in the game.</p>
             if self.previous_main_tab == 0:  # Pokedex
                 self._flush_pokedex_panel()
             elif self.previous_main_tab == 1:  # Pokemon
-                learnset_index = getattr(self, "learnset_tab_index", self.moves_tab_index)
-                if self.previous_pokemon_tab == learnset_index:
+                if self._is_learnset_tab(self.previous_pokemon_tab):
                     self.save_species_learnset_table()
                 # Skip if update_save already captured species data before
                 # processEvents could clobber the widgets.
@@ -11137,6 +11251,18 @@ QTabBar::tab:hover:!selected {
             pass
         return False
 
+    def _on_family_settings_edited(self):
+        """Family settings changed: the project has unsaved changes, but no
+        species row is marked — the settings belong to a family, not to the
+        species on screen."""
+        if self._loading_depth > 0:
+            return
+        try:
+            self.setWindowModified(True)
+            self.sectionDirtyChanged.emit("species", True)
+        except Exception:
+            logging.exception("Family settings dirty marking failed")
+
     def _on_species_field_edited(self):
         """Unified dirty handler for every editable field under the Pokemon
         Data tab (Stats, Evolutions, Learnsets, Graphics, Abilities sub-panel).
@@ -11208,6 +11334,284 @@ QTabBar::tab:hover:!selected {
                                            match_value=sp)
             except Exception:
                 pass
+
+    # ── Species data JSON export / import (core/species_json.py) ───────────
+
+    def _build_species_json_buttons(self) -> None:
+        """Add "Export JSON…" / "Import JSON…" under the species list."""
+        vbox = getattr(self.ui, "species_list_vbox", None)
+        if vbox is None:
+            return
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(4)
+        self.species_json_export_btn = QPushButton("Export JSON…")
+        self.species_json_export_btn.setToolTip(
+            "Export species data to a JSON file: the species shown, its "
+            "evolution family, a selection, or the whole roster. Unsaved edits are included.")
+        self.species_json_export_btn.clicked.connect(
+            lambda: self.export_species_json())
+        self.species_json_import_btn = QPushButton("Import JSON…")
+        self.species_json_import_btn.setToolTip(
+            "Import species data from a JSON file. Every change is checked "
+            "and previewed first, and arrives as unsaved edits.")
+        self.species_json_import_btn.clicked.connect(
+            lambda: self.import_species_json())
+        row.addWidget(self.species_json_export_btn, 1)
+        row.addWidget(self.species_json_import_btn, 1)
+        vbox.addLayout(row)
+
+    def _species_json_entries(self) -> list:
+        """The species as the editor's species list shows them (its order,
+        icons, Pokedex numbers, forms under their base), for the JSON
+        dialogs. Anything the list lacks is added after it by name."""
+        from core import species_json as sj
+        from ui.dialogs.species_json_dialog import (
+            SpeciesEntry, entries_from_tree)
+
+        def dex_of(const):
+            v = self.source_data.get_species_data(const, "dex_num")
+            return v if isinstance(v, int) else None
+        tree = getattr(self.ui, "tree_pokemon", None)
+        entries = entries_from_tree(tree, dex_of) if tree is not None else []
+        seen = {e.const for e in entries}
+        names, parents = {}, {}
+        for base, rec in (self.source_data.get_pokemon_data() or {}).items():
+            if not isinstance(rec, dict):
+                continue
+            names[base] = rec.get("name")
+            for fc, frec in (rec.get("forms") or {}).items():
+                if isinstance(frec, dict):
+                    names.setdefault(fc, frec.get("name"))
+                    parents.setdefault(fc, base)
+        for c in sj.species_constants(self.source_data):
+            if c not in seen:
+                entries.append(SpeciesEntry(
+                    c, names.get(c) or c, dex_of(c),
+                    parents.get(c) if parents.get(c) in seen else None))
+                seen.add(c)
+        return entries
+
+    def _flush_species_page_for_json(self) -> None:
+        """Put what the species page and Pokedex panel show into the data,
+        exactly as switching to another species would, so an export sees the
+        user's unsaved edits and an import is not overwritten by stale
+        widgets at the next save."""
+        sp = getattr(self, "previous_selected_species", None)
+        if sp is not None:
+            try:
+                if self.save_species_data(sp, self.previous_selected_form):
+                    self._mark_list_item_dirty(
+                        self.ui.tree_pokemon, True, match_col=1,
+                        match_value=self.previous_selected_form or sp)
+                    self.setWindowModified(True)
+                    self.sectionDirtyChanged.emit("species", True)
+            except Exception:
+                logging.exception("species page flush before JSON failed")
+        try:
+            self._flush_pokedex_panel()
+        except Exception:
+            logging.exception("Pokedex panel flush before JSON failed")
+
+    def _species_json_family(self, const) -> list:
+        """The evolution family of *const* (a species or a form) as the Evo
+        Family tab groups it, unsaved edits included, each member followed by
+        its forms. Empty when it cannot be worked out."""
+        from core.family_config import (FamilyConfig, FamilyConfigStore,
+                                        network_from_manager)
+        try:
+            forms = {base: [f for f in (rec.get("forms") or {})]
+                     for base, rec in
+                     (self.source_data.get_pokemon_data() or {}).items()
+                     if isinstance(rec, dict)}
+            base = const if const in forms else next(
+                (b for b, fs in forms.items() if const in fs), None)
+            config = getattr(getattr(self, "family_tab", None), "_config",
+                             None)
+            if config is None:
+                root = str(self.project_info.get("dir") or "")
+                config = FamilyConfigStore(root).load() or FamilyConfig()
+            fam = network_from_manager(self.source_data,
+                                       config).family_of(base)
+        except Exception:
+            logging.exception("family for the species JSON export failed")
+            return []
+        return list(dict.fromkeys(
+            c for m in (fam.members if fam else [])
+            for c in (m, *forms.get(m, []))))
+
+    def export_species_json(self, preselect=None):
+        """File > Tools: export species data to a JSON file the user picks.
+        Reads only; the project is not changed."""
+        from core import species_json as sj
+        from core.app_info import VERSION
+        from ui.dialogs.species_json_dialog import SpeciesExportDialog
+        from ui import project_file_dialogs
+        if not getattr(self, "source_data", None):
+            QMessageBox.information(self, "Export Species Data",
+                                    "No project is open.")
+            return
+        self._flush_species_page_for_json()
+        entries = self._species_json_entries()
+        current = preselect or getattr(self, "previous_selected_form", None) \
+            or getattr(self, "previous_selected_species", None)
+        family = self._species_json_family(current) if current else []
+        dlg = SpeciesExportDialog(self, entries, current, family)
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return
+        chosen = dlg.selection
+        root = self.project_info.get("dir", "")
+        is_family = bool(chosen) and len(chosen) > 1 and chosen == family
+        first = chosen[0][len("SPECIES_"):].lower() if chosen else ""
+        default = ("species_data.json" if chosen is None else
+                   f"{first}.json" if len(chosen) == 1 else
+                   f"{first}_family.json" if is_family else
+                   "species_selection.json")
+        path = project_file_dialogs.get_save_file_name(
+            self, "Export Species Data", "species_json", default,
+            "Species data (*.json)", root=root)
+        if not path:
+            return
+        try:
+            doc = sj.export_species(
+                self.source_data, root, chosen, app_version=VERSION,
+                family=is_family,
+                project_name=self.project_info.get("name", ""))
+            sj.write_export(doc, path)
+        except Exception as exc:
+            logging.exception("species JSON export failed")
+            QMessageBox.critical(self, "Export Species Data",
+                                 f"The export failed:\n\n{exc}")
+            return
+        QMessageBox.information(
+            self, "Export Species Data",
+            f"Exported {len(doc['species'])} species to:\n{path}\n\n"
+            "The file's format is described in the PorySuite-Z docs "
+            "(SPECIES_JSON_SCHEMA.md).")
+
+    def import_species_json(self):
+        """Import species data from a JSON file: validate everything, show a
+        preview, then put the chosen changes into the editor as UNSAVED edits
+        (File > Save writes them; F5 discards them)."""
+        from core import species_json as sj
+        from ui.dialogs.species_json_dialog import SpeciesImportDialog
+        from ui import project_file_dialogs
+        if not getattr(self, "source_data", None):
+            QMessageBox.information(self, "Import Species Data",
+                                    "No project is open.")
+            return
+        root = self.project_info.get("dir", "")
+        path = project_file_dialogs.get_open_file_name(
+            self, "Import Species Data", "species_json",
+            "Species data (*.json)", root=root)
+        if not path:
+            return
+        try:
+            doc = sj.load_document(path)
+        except sj.ImportFileError as exc:
+            QMessageBox.warning(self, "Import Species Data",
+                                f"The file cannot be imported: {exc}.")
+            return
+        self._flush_species_page_for_json()
+        facts = sj.ProjectFacts(root)
+
+        def _plan(species, groups, allow):
+            return sj.plan_import(self.source_data, root, doc,
+                                  species=species, groups=groups,
+                                  allow_conflicts=allow, facts=facts)
+        dlg = SpeciesImportDialog(self, doc, _plan,
+                                  entries=self._species_json_entries(),
+                                  path=os.path.basename(path))
+        if dlg.exec() != QDialog.DialogCode.Accepted or dlg.plan is None:
+            return
+        plan = dlg.plan
+        try:
+            changed = sj.apply_import(self.source_data, root, plan,
+                                      facts=facts)
+        except Exception as exc:
+            logging.exception("species JSON import failed")
+            QMessageBox.critical(
+                self, "Import Species Data",
+                f"Nothing was imported:\n\n{exc}")
+            return
+        self._after_species_json_import(plan, changed)
+
+    def _apply_family_suggestions(self, doc, species, groups, *,
+                                  title: str = "Normalize family",
+                                  quiet: bool = False) -> bool:
+        """Apply the Evo Family tab's changes (a species JSON document)
+        through the import path: checked like an import, refused whole if
+        anything is wrong, applied as unsaved edits. *quiet* (a single edit
+        made in a table) skips the "applied" message; refusals and errors
+        are always shown."""
+        from core import species_json as sj
+        root = self.project_info.get("dir", "")
+        try:
+            facts = sj.ProjectFacts(root)
+            plan = sj.plan_import(self.source_data, root, doc,
+                                  species=species, groups=groups,
+                                  facts=facts)
+            if not plan.ok:
+                QMessageBox.warning(
+                    self, title,
+                    "Nothing was changed. These changes cannot be "
+                    "applied:\n\n" + "\n".join(
+                        p.text() for p in plan.errors[:12]))
+                return False
+            changed = sj.apply_import(self.source_data, root, plan,
+                                      facts=facts)
+        except Exception as exc:
+            logging.exception("%s failed", title)
+            QMessageBox.critical(self, title,
+                                 f"Nothing was changed:\n\n{exc}")
+            return False
+        self._after_species_json_import(plan, changed, title=title,
+                                        quiet=quiet)
+        return True
+
+    def _after_species_json_import(self, plan, changed,
+                                   title: str = "Import Species Data",
+                                   quiet: bool = False) -> None:
+        """Show an applied import like any other edit: amber rows, section
+        dots, title asterisk, and the open species page reloaded from the
+        data so its widgets do not write old values back at Save."""
+        if not changed:
+            return
+        groups = {g for sp in changed for g in plan.changed_groups(sp)}
+        self.setWindowModified(True)
+        self.sectionDirtyChanged.emit("species", True)
+        if groups & {"pokedex_entry", "pokedex_size", "dex_membership"}:
+            self.sectionDirtyChanged.emit("pokedex", True)
+        if "dex_membership" in groups:
+            try:
+                self._populate_regional_dex_list()
+            except Exception:
+                logging.exception("regional dex list refresh after import "
+                                  "failed")
+        tree = getattr(self.ui, "tree_pokemon", None)
+        if tree is not None:
+            for sp in changed:
+                try:
+                    self._mark_list_item_dirty(tree, True, match_col=1,
+                                               match_value=sp)
+                except Exception:
+                    pass
+        sp = getattr(self, "previous_selected_species", None)
+        if sp is not None:
+            try:
+                self.update_data(sp, self.previous_selected_form)
+                self._refresh_pokedex_display(sp)
+            except Exception:
+                logging.exception("species page reload after import failed")
+        logging.info("Species JSON import applied to %d species: %s",
+                     len(changed), ", ".join(changed))
+        if quiet:
+            return
+        QMessageBox.information(
+            self, title,
+            f"Applied {len(plan.changes)} change(s) to {len(changed)} "
+            "species. They are unsaved edits: File > Save writes them to the "
+            "project, F5 discards them.")
 
     # Amber stylesheet applied to a starter groupbox when it has unsaved edits.
     _STARTER_DIRTY_SS = (
@@ -11569,13 +11973,25 @@ QTabBar::tab:hover:!selected {
             # Extract animation labels and per-move animation mapping from
             # battle_anim_scripts.s so the detail panel can show/edit them.
             anim_labels, move_anims = self._extract_move_animations()
+            # Coming back to the tab keeps animations picked but not saved yet.
+            # (F5 empties the widget first, so it still reverts them.)
+            root = self.project_info.get("dir", "")
+            at_load = getattr(self, "_move_anims_at_load", None) or {}
+            shown = self.ui.moves_widget.get_moves_data()
+            unsaved = {} if getattr(self, "_move_anims_root", None) != root else {
+                mv: shown[mv]["animation"] for mv, was in at_load.items()
+                if shown.get(mv, {}).get("animation") not in (None, "", was)}
+            self._move_anims_root = root
             for mv, anim in move_anims.items():
                 if mv in moves:
-                    moves[mv]["animation"] = anim
+                    moves[mv]["animation"] = unsaved.get(mv, anim)
             # Read from the game's animation script for DISPLAY; the save
             # stores an animation only when the user changed it.
             self._move_anims_at_load = dict(move_anims)
 
+            from core.move_enums import read_move_enums
+            self.ui.moves_widget.set_project_enums(
+                read_move_enums(root))
             self.ui.moves_widget.load_moves(moves, descriptions)
             if anim_labels:
                 self.ui.moves_widget.populate_animations(anim_labels)
@@ -11671,7 +12087,9 @@ QTabBar::tab:hover:!selected {
             pokemon = self.source_data.get_pokemon_data() or {}
             for sp_const in pokemon:
                 resolved = []
-                for i in range(2):
+                stored = self.source_data.get_species_info(
+                    sp_const, "abilities", None) or []
+                for i in range(max(2, len(stored))):
                     try:
                         ab = self.source_data.get_species_ability(sp_const, i)
                     except Exception:
@@ -11680,6 +12098,9 @@ QTabBar::tab:hover:!selected {
                 sp_name = self.source_data.get_species_data(sp_const, "name") or sp_const
                 species_data[sp_const] = {
                     "abilities": resolved,
+                    # Only projects with innates have any.
+                    "innates": self.source_data.get_species_info(
+                        sp_const, "innates", None) or [],
                     "name": sp_name,
                 }
 
@@ -12177,7 +12598,7 @@ QTabBar::tab:hover:!selected {
         previous = getattr(self, "previous_pokemon_tab", -1)
 
         # Save whatever was on the previous sub-tab before switching away.
-        if previous == getattr(self, "learnset_tab_index", self.moves_tab_index):
+        if self._is_learnset_tab(previous):
             self.save_species_learnset_table()
 
         # Always save species stats/info when leaving any sub-tab so edits
@@ -12191,9 +12612,20 @@ QTabBar::tab:hover:!selected {
             except Exception:
                 pass
 
-        if index == getattr(self, "learnset_tab_index", self.moves_tab_index):
+        if self._is_learnset_tab(index):
             self.load_species_learnset_table()
         self.previous_pokemon_tab = index
+
+    def _is_learnset_tab(self, index) -> bool:
+        """True when Pokémon sub-tab *index* is the Moves (learnset) tab.
+
+        Looked up by widget, never by a cached position: sub-tabs are
+        inserted after start-up (Forms goes in after Evolutions), so a
+        position remembered earlier pointed at the wrong tab."""
+        if not isinstance(index, int) or index < 0:
+            return False
+        return (self.ui.tab_pokemon_data.widget(index)
+                is self.ui.tab_pokemon_moves)
 
     def _get_species_moves_table(self):
         """Return the table widget used for per-species learnsets."""
@@ -12367,6 +12799,12 @@ QTabBar::tab:hover:!selected {
             "teaches them in (a newly caught monster keeps the last four "
             "it has reached)."))
         hbox.addStretch()
+        btn_family = QPushButton("Plan the family's level-up moves…")
+        btn_family.setToolTip(
+            "Set up the level-up moves of this Pokémon's whole evolution "
+            "family side by side (Evo Family → Level-up Moves).")
+        btn_family.clicked.connect(self._plan_family_level_up)
+        hbox.addWidget(btn_family)
         hbox.addWidget(self._learnset_clear_button(self._level_up_table, "level-up"))
         vbox.addLayout(hbox)
         self._learnset_tabs.addTab(tab_level, "Level-Up")
@@ -12540,6 +12978,374 @@ QTabBar::tab:hover:!selected {
                            or info.get("description") or "")
         return (self._move_display_name(move),
                 *vanilla_labels().detail(move, info, category, str(description)))
+
+    def _move_tooltip(self, move: str) -> str:
+        """A move's details as hover text: type, category, power, accuracy,
+        PP and effect as this project has them, then when vanilla's species
+        learn it and how vanilla hands it out (its rarity) — the same texts
+        as the learnset tables' details panel."""
+        try:
+            name, here, levels, sources = self._describe_move(move)
+        except Exception:
+            logging.getLogger(__name__).exception("move details failed")
+            return ""
+        parts = [name, here]
+        if levels:
+            parts += ["", "When vanilla's species learn it:", levels]
+        if sources:
+            parts += ["", "How vanilla hands it out:", sources]
+        return "\n".join(p for p in parts if p is not None)
+
+    def _plan_family_level_up(self) -> None:
+        """The Moves tab's way to the family planner."""
+        tabs = self.family_tab.parentWidget()
+        while tabs is not None and not isinstance(tabs, QTabWidget):
+            tabs = tabs.parentWidget()
+        if tabs is not None:
+            here = tabs.currentWidget()
+            tabs.setCurrentWidget(self.family_tab)
+
+            def plan():
+                self.family_tab.plan_level_up()
+                tabs.setCurrentWidget(here)        # back where it was opened
+            QTimer.singleShot(0, plan)
+
+    def _family_move_combo(self, current: str = "MOVE_NONE") -> QComboBox:
+        """An editable, scroll-guarded move dropdown like a learnset row's:
+        every move of the project, typed names committed or refused, and
+        the move notes in its popup when they are available."""
+        combo = QComboBox()
+        combo.setEditable(True)
+        combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
+        self._attach_move_text_commit(combo, mark_modified=False)
+        for m in self.learnset_move_options:
+            combo.addItem(self._move_display_name(m), m)
+        self._select_learnset_move(combo, current)
+        try:
+            from core.move_labels import vanilla_labels
+            from ui.delegates.move_label_delegate import MoveLabelDelegate
+            popup = MoveLabelDelegate(combo, vanilla_labels(),
+                                      self._move_stat_tags)
+            popup.set_moves((self._move_display_name(m), m)
+                            for m in self.learnset_move_options)
+            combo.setItemDelegate(popup)
+            combo.view().setMinimumWidth(popup.popup_width(combo.font()))
+        except (OSError, ValueError):
+            logging.getLogger(__name__).exception("move labels unavailable")
+        combo.currentIndexChanged.connect(
+            lambda *_: combo.setToolTip(
+                self._move_tooltip(combo.currentData() or "")))
+        combo.setToolTip(self._move_tooltip(combo.currentData() or ""))
+        self._guard_wheel(combo)
+        return combo
+
+    # ── Egg Species (optional engine table: core/egg_species.py) ──────────
+    def _build_egg_species_row(self) -> None:
+        """A row in the Breeding box: what this species' eggs hatch as. It
+        is only editable when the project's GetEggSpecies reads an Egg
+        Species table; otherwise it explains what the project does."""
+        from core.egg_species import EggSpeciesModel
+        self._egg_model = EggSpeciesModel()
+        self._egg_root = None
+        self._egg_current = ""
+        box = self.ui.groupBox_gender
+        combo = QComboBox(box)
+        combo.setObjectName("egg_species")
+        # The same species list as the evolution target dropdown.
+        combo.setModel(self.ui.evo_species.model())
+        combo.activated.connect(self._on_egg_species_chosen)
+        self._guard_wheel(combo)
+        btn = QPushButton("Set up…", box)
+        btn.setToolTip(
+            "Give this project an Egg Species table: GetEggSpecies then reads "
+            "one chosen species per Pokémon instead of stepping back through "
+            "the evolution table. You review the starting choices (from the "
+            "Evo Family stages) before anything is written.")
+        btn.clicked.connect(self._open_egg_species_setup)
+        row = QHBoxLayout()
+        row.addWidget(combo, 1)
+        row.addWidget(btn)
+        lbl = QLabel("Egg species:", box)
+        self.ui.formLayout_gender.addRow(lbl, row)
+        self._egg_combo, self._egg_btn, self._egg_lbl = combo, btn, lbl
+        self._show_egg_species("")
+
+    def _load_egg_species(self, keep_edits: bool = True) -> None:
+        """Read the project's table again (project load, F5, after a save).
+        Unsaved edits are kept only after a save that could not write them,
+        in the same project."""
+        model = getattr(self, "_egg_model", None)
+        if model is None:
+            return
+        root = str((self.project_info or {}).get("dir") or "")
+        keep = keep_edits and root == self._egg_root and model.dirty()
+        if not keep:
+            model.load(root)
+        self._egg_root = root
+        if getattr(self, "source_data", None) is not None:
+            from core.egg_species import attach
+            attach(self.source_data, model)
+        self._show_egg_species(self._egg_current)
+
+    def _show_egg_species(self, const: str) -> None:
+        combo = getattr(self, "_egg_combo", None)
+        if combo is None:
+            return
+        from core import egg_species as es
+        model = self._egg_model
+        self._egg_current = const or ""
+        st = model.status
+        with QSignalBlocker(combo):
+            if model.editable and const:
+                target = model.egg_species(const)
+                i = combo.findData(target)
+                combo.setCurrentIndex(i)
+                combo.setPlaceholderText(
+                    "" if i >= 0 else f"{target} (not in this project)")
+            else:
+                combo.setCurrentIndex(-1)
+                combo.setPlaceholderText({
+                    es.NOT_INSTALLED: "Stock rule: from the evolution table",
+                    es.PARTIAL: "Egg Species table unreadable",
+                }.get(st.state, "" if model.editable
+                      else "Decided by this project's own code"))
+        combo.setEnabled(model.editable and bool(const))
+        self._egg_btn.setVisible(st.state == es.NOT_INSTALLED)
+        if model.editable:
+            tip = ("What an egg decided by this Pokémon hatches as (it "
+                   "decides when it is the mother, or when the other parent "
+                   "is the Ditto-like species). Saved with File → Save into "
+                   "src/data/pokemon/egg_species.h. Choosing the Pokémon "
+                   "itself removes its entry: it hatches as itself.\n\n"
+                   "Compatibility, gender, the Ditto rule, incense and egg "
+                   "moves are not affected.")
+        elif st.state == es.NOT_INSTALLED:
+            tip = ("This project uses stock breeding: an egg's species is "
+                   "found by stepping back through the evolution table (any "
+                   "row counts, devolutions included). Nothing needs "
+                   "setting up. To choose it per Pokémon instead, click "
+                   "Set up….")
+        else:
+            tip = st.detail
+        combo.setToolTip(tip)
+        self._egg_lbl.setToolTip(tip)
+
+    def _on_egg_species_chosen(self, index: int) -> None:
+        const = self._egg_current
+        target = self._egg_combo.itemData(index)
+        if not const or not target:
+            return
+        try:
+            changed = self._egg_model.set(const, target)
+        except ValueError as e:
+            QMessageBox.warning(self, "Egg species", str(e))
+            self._show_egg_species(const)
+            return
+        self._egg_combo.setPlaceholderText("")
+        if changed:
+            self._on_species_field_edited()
+
+    def _open_egg_species_setup(self) -> None:
+        from core import egg_species as es
+        from core.family_config import (FamilyConfig, FamilyConfigStore,
+                                        network_from_manager)
+        from ui.dialogs.egg_species_setup_dialog import ask
+        root = str((self.project_info or {}).get("dir") or "")
+        if not root or self.source_data is None:
+            return
+        st = es.status(root)
+        if st.state != es.NOT_INSTALLED:
+            QMessageBox.information(self, "Egg Species table", st.detail)
+            self._load_egg_species()
+            return
+        try:
+            self._flush_species_page_for_json()
+        except Exception:
+            logging.exception("species page flush before egg setup failed")
+        ft = getattr(self, "family_tab", None)
+        config = getattr(ft, "_config", None)
+        if config is None:
+            config = FamilyConfigStore(root).load() or FamilyConfig()
+        net = network_from_manager(self.source_data, config)
+        names = {sp: net.display(sp) for sp in net.species}
+        mapping = ask(self, net, es.starting_mappings(net), names)
+        if mapping is None:
+            return
+        try:
+            summary = es.install(root, mapping, order=net.species)
+        except (es.EggPatchError, OSError) as e:
+            QMessageBox.warning(self, "Egg Species table",
+                                f"Nothing was changed.\n\n{e}")
+            return
+        self.log(summary.splitlines()[0])
+        self._load_egg_species(keep_edits=False)
+        if ft is not None:
+            ft.load(root, keep_edits=True)
+        QMessageBox.information(self, "Egg Species table", summary)
+
+    # ── Egg Species warnings: edits that leave the table out of step ──────
+    def _on_egg_species_changed_elsewhere(self) -> None:
+        """The Evo Family tab's egg warning changed some settings."""
+        self._show_egg_species(getattr(self, "_egg_current", ""))
+        self._on_family_settings_edited()
+
+    def _egg_name(self, const: str) -> str:
+        name = self._evo_species_label(const) if const else ""
+        return (name or const or "?").strip()
+
+    def _egg_tree_items(self) -> list:
+        tree = self.ui.evolutions
+        return [tree.topLevelItem(i) for i in range(tree.topLevelItemCount())
+                if tree.topLevelItem(i).text(0) != "Add New Evolution..."]
+
+    @staticmethod
+    def _egg_row_target(item) -> str:
+        t = item.data(0, Qt.ItemDataRole.UserRole) if hasattr(
+            item, "data") else None
+        return (t if isinstance(t, str) and t.strip()
+                else item.text(0)).strip()
+
+    def _egg_tree_rows(self) -> list:
+        """The evolution rows the Evolutions page shows (unsaved included),
+        only as far as families need them: target and method."""
+        return [{"targetSpecies": self._egg_row_target(it),
+                 "method": it.data(1, Qt.ItemDataRole.UserRole),
+                 "param": it.text(2)} for it in self._egg_tree_items()]
+
+    def _egg_check_context(self):
+        """(model, network, family config, known species) when the open
+        project's engine reads an Egg Species table, else None — a project
+        with stock breeding is never asked anything."""
+        model = getattr(self, "_egg_model", None)
+        if model is None or not model.editable or self.source_data is None:
+            return None
+        from core.family_config import (FamilyConfig, FamilyConfigStore,
+                                        network_from_manager)
+        ft = getattr(self, "family_tab", None)
+        config = getattr(ft, "_config", None)
+        if config is None:
+            root = str((self.project_info or {}).get("dir") or "")
+            config = FamilyConfigStore(root).load() or FamilyConfig()
+        net = network_from_manager(self.source_data, config)
+        data = self.source_data.get_pokemon_data() or {}
+        known = {k for k in data if isinstance(k, str)}
+        for entry in data.values():
+            if isinstance(entry, dict) and isinstance(entry.get("forms"),
+                                                      dict):
+                known.update(k for k in entry["forms"] if isinstance(k, str))
+        return model, net, config, known
+
+    def _egg_review(self, before, after, change_text, net, model, config, *,
+                    cancel_label="Cancel my edit", saved_now=False):
+        from ui.dialogs.egg_species_review_dialog import KEEP, UPDATE, review
+        names = {s: self._egg_name(s) for s in net.species}
+        choice = review(self, before, after, change_text, model, config,
+                        names, lambda s: self._species_list_icon(s, None),
+                        net.species, cancel_label=cancel_label,
+                        saved_now=saved_now)
+        if choice == KEEP and getattr(self, "family_tab", None) is not None:
+            self.family_tab.mark_settings_edited()
+        elif choice == UPDATE:
+            self._show_egg_species(getattr(self, "_egg_current", ""))
+            self._on_species_field_edited()
+        return choice
+
+    def _egg_review_evolutions(self, before_rows, after_rows,
+                               change_text) -> bool:
+        """Ask when changing the shown species' evolution rows from
+        *before_rows* to *after_rows* leaves Egg Species settings out of step
+        with their families. False means the user cancelled the edit."""
+        try:
+            ctx = self._egg_check_context()
+            if ctx is None:
+                return True
+            from core import egg_species as es
+            from ui.dialogs.egg_species_review_dialog import CANCEL
+            model, net, config, known = ctx
+            me = getattr(self, "_evo_species_shown", "") or ""
+            mapping, kept = model.mapping(), config.egg_kept()
+            before = es.egg_issues(es.network_with(
+                net, evolutions={me: before_rows}), mapping, kept, known)
+            after = es.egg_issues(es.network_with(
+                net, evolutions={me: after_rows}), mapping, kept, known)
+            return self._egg_review(before, after, change_text, net, model,
+                                    config) != CANCEL
+        except Exception:
+            logging.exception("Egg Species check of an evolution edit failed")
+            return True
+
+    def _egg_note_target_change(self, item, target: str) -> None:
+        """An existing evolution row's target is changing: remember what it
+        was, to check once the new target is picked."""
+        if self._loading_depth > 0:
+            return
+        old = self._egg_row_target(item)
+        pend = getattr(self, "_egg_pending_target", None)
+        if pend is not None and pend[0] is item:
+            return              # keep the target it had before this edit
+        if target != old:
+            self._egg_pending_target = (item, old, self._egg_tree_rows())
+
+    def _egg_check_pending_target(self) -> None:
+        pend = self.__dict__.pop("_egg_pending_target", None)
+        if pend is None:
+            return
+        item, old, before = pend
+        try:
+            if item not in self._egg_tree_items():
+                return           # another species is shown now
+            new = self._egg_row_target(item)
+        except RuntimeError:
+            return               # the row was deleted
+        if new == old:
+            return
+        me = getattr(self, "_evo_species_shown", "") or ""
+        if self._egg_review_evolutions(
+                before, self._egg_tree_rows(),
+                f"You changed the evolution {self._egg_name(me)} → "
+                f"{self._egg_name(old)} to {self._egg_name(me)} → "
+                f"{self._egg_name(new)}. That can move Pokémon between "
+                "families."):
+            return
+        item.setText(0, self._evo_species_label(old))
+        item.setData(0, Qt.ItemDataRole.UserRole, old)
+        with QSignalBlocker(self.ui.evo_species):
+            self._show_evo_row_species(item)
+
+    def _egg_review_deletion(self, const: str):
+        """Before *const* is deleted: ask about Egg Species settings that
+        name it (the game would not build with them) or whose family it
+        changes. Returns True when there is nothing to ask, False when the
+        user cancelled, else the table as it was before the answer (to put
+        back if the deletion fails)."""
+        try:
+            ctx = self._egg_check_context()
+            if ctx is None:
+                return True
+            import copy
+            from core import egg_species as es
+            from ui.dialogs.egg_species_review_dialog import CANCEL, UPDATE
+            model, net, config, known = ctx
+            mapping, kept = model.mapping(), config.egg_kept()
+            before = es.egg_issues(net, mapping, kept, known)
+            after = es.egg_issues(es.network_with(net, without=[const]),
+                                  mapping, kept, known - {const})
+            if not es.new_issues(before, after):
+                return True
+            undo = copy.deepcopy(model.table)
+            choice = self._egg_review(
+                before, after,
+                f"You are deleting {self._egg_name(const)}. Egg Species "
+                "settings that name it would stop the game building, and "
+                "Pokémon in its family may now belong to a different one.",
+                net, model, config, cancel_label="Cancel the deletion",
+                saved_now=True)
+            if choice == CANCEL:
+                return False
+            return undo if choice == UPDATE else True
+        except Exception:
+            logging.exception("Egg Species check of a deletion failed")
+            return True
 
     def _attach_move_labels(self, table, combo) -> None:
         """Label the dropdown entries of a row, and its Notes cell."""
@@ -13083,7 +13889,8 @@ QTabBar::tab:hover:!selected {
         combo.setCurrentIndex(combo.count() - 1)
         return move_const
 
-    def _attach_move_text_commit(self, combo) -> None:
+    def _attach_move_text_commit(self, combo, mark_modified: bool = True
+                                 ) -> None:
         """Make a typed move name commit, or visibly not stick.
 
         Finding F3. These combos are editable with InsertPolicy.NoInsert, so
@@ -13116,7 +13923,8 @@ QTabBar::tab:hover:!selected {
             if idx >= 0:
                 if idx != combo.currentIndex():
                     combo.setCurrentIndex(idx)
-                    self.setWindowModified(True)
+                    if mark_modified:
+                        self.setWindowModified(True)
                 return
             # No such move — restore what is actually selected.
             current = combo.itemText(combo.currentIndex())
@@ -14416,7 +15224,11 @@ QTabBar::tab:hover:!selected {
             return
         try:
             from ui.custom_widgets.rename_dialog import RenameDialog
-            dlg = RenameDialog(self, prefix="MOVE_", entity_type="Move", show_display=True)
+            from core.move_enums import read_move_enums
+            dlg = RenameDialog(
+                self, prefix="MOVE_", entity_type="Move", show_display=True,
+                display_limit=read_move_enums(
+                    self.project_info.get("dir", "")).name_length)
             dlg.set_old_constant(old_const)
             staged = self._staged_rename_for(dlg, "move", old_const)
             # Pre-populate with the actual in-game name. The Moves editor is
@@ -15168,6 +15980,16 @@ QTabBar::tab:hover:!selected {
             import logging as _lg
             _lg.getLogger(__name__).exception("save_icon_changes failed")
 
+        # 3. Fling powers (only projects that have a table for them)
+        try:
+            ie.save_fling_changes()
+        except Exception as e:
+            msg = f"Fling powers could not be saved: {e}"
+            self._item_save_errors.append(msg)
+            self.logSignal.emit(f"Error saving items: {msg}")
+            import logging as _lg
+            _lg.getLogger(__name__).exception("save_fling_changes failed")
+
         return not self._item_save_errors
 
     def update_save(self, defer_renames: bool = False):
@@ -15265,8 +16087,8 @@ QTabBar::tab:hover:!selected {
                 pass
             # Learnset table (only if on that sub-tab)
             try:
-                learnset_index = getattr(self, "learnset_tab_index", self.moves_tab_index)
-                if self.ui.tab_pokemon_data.currentIndex() == learnset_index:
+                if self._is_learnset_tab(
+                        self.ui.tab_pokemon_data.currentIndex()):
                     self.save_species_learnset_table()
             except Exception:
                 pass
@@ -15503,11 +16325,23 @@ QTabBar::tab:hover:!selected {
                         # clearing it after a failure made the loss permanent.
                         if ok:
                             self.ui.moves_widget.clear_new_moves()
+                            # From here on these are existing moves.
+                            self._move_anims_at_load.update({
+                                c: d.get("animation") or "Move_POUND"
+                                for c, d in new_moves_data.items()})
                 except Exception:
                     logging.exception("New-move header writing failed")
                     self._write_failures.append(
                         "New move headers: an unexpected error stopped the "
                         "write. The new move(s) are still pending.")
+
+                # An existing move given another animation in the Moves tab.
+                self._note_write(
+                    "battle_anim_scripts.s (animation picked in the Moves tab)",
+                    self._write_changed_move_animations(), dlg,
+                    ok_msg="battle_anim_scripts.s: {n} moves use another animation")
+                if hasattr(self, "battle_anim_tab"):
+                    self.battle_anim_tab.reload_move_table()
 
                 # Regenerate the plugin-pipeline headers (trainers.h,
                 # battle_anim_scripts.s, evolutions / constants / starters /
@@ -16125,9 +16959,9 @@ QTabBar::tab:hover:!selected {
         innates written, -1 on error, or -2 when the project has no innate system.
 
         Innates ride on each species' species_info["innates"] (a list of ABILITY_*
-        consts). Only top-level (base) species are emitted — form species live nested
-        under a base and their consts can exceed NUM_SPECIES, which would overflow the
-        C array's [NUM_SPECIES] first dimension."""
+        consts). Alternate forms get no row (the engine uses their base's), and
+        neither does a species numbered past the end of the project's table; one of
+        those that has innates set is reported as not saved."""
         if self._plugin_data_unchanged("species_data"):
             return 0
         from core import innate_patch
@@ -16138,24 +16972,33 @@ QTabBar::tab:hover:!selected {
             sp_data = self.source_data.data["species_data"]
         except Exception:
             return -1
-        # Alternate forms are defined as (NUM_SPECIES + N); emitting one as a designated
-        # initializer would overflow the [NUM_SPECIES] table and break the build. Forms
-        # inherit their base's row at runtime (GetBattlerInnate keys on the base), so skip
-        # them here — robust even if a form const leaked into the top-level species dict.
-        form_consts = innate_patch.form_species_consts(root)
+        no_row = innate_patch.species_without_innate_row(root)
+        dropped = []
         rows = {}
         for species_const, sdata in sp_data.data.items():
             if not species_const.startswith("SPECIES_"):
                 continue
-            if species_const in form_consts or species_const == "SPECIES_EGG":
+            if species_const == "SPECIES_EGG":
                 continue
             info = sdata.get("species_info", {})
             innates = info.get("innates") or []
             clean = [a for a in innates if a and a != "ABILITY_NONE"]
+            if species_const in no_row:
+                if clean:
+                    dropped.append(species_const)
+                continue
             if clean:
                 rows[species_const] = clean
+        if dropped:
+            if getattr(self, "_write_failures", None) is None:
+                self._write_failures = []
+            self._write_failures.append(
+                "innate_abilities.h: innates NOT saved for "
+                + ", ".join(sorted(dropped))
+                + ". The game's innate table has no row for them.")
         slots = innate_patch.get_num_innate_slots(root)
-        text = innate_patch.render_innate_table(rows, slots)
+        text = innate_patch.render_innate_table(
+            rows, slots, innate_patch.table_dimension(root))
         path = os.path.join(root, innate_patch.INNATE_TABLE_REL)
         try:
             write_text_if_changed(path, text)
@@ -16524,9 +17367,11 @@ QTabBar::tab:hover:!selected {
             before += '\n'
 
             # Build new entries
+            from core.move_enums import read_move_enums
+            name_length = read_move_enums(root).name_length
             new_entries = []
             for const, info in sorted(new_moves.items(), key=lambda x: x[1].get("id", 0)):
-                name = (info.get("name") or const.replace("MOVE_", "").replace("_", " "))[:12]  # MOVE_NAME_LENGTH
+                name = (info.get("name") or const.replace("MOVE_", "").replace("_", " "))[:name_length]
                 new_entries.append(f'    [{const}] = _("{name}"),')
 
             insert = "\n".join(new_entries) + "\n"
@@ -16616,53 +17461,56 @@ QTabBar::tab:hover:!selected {
             path = os.path.join(root, "data", "battle_anim_scripts.s")
             if not os.path.isfile(path):
                 return -1
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                lines = f.readlines()
-
-            # Find the end of gBattleAnims_Moves table
-            # The table ends when we hit either:
-            # - A line that starts with a label (not .4byte, not blank, not comment)
-            # - Another global label like gBattleAnims_StatusConditions::
-            # If the last .4byte is a Move_COUNT sentinel, insert BEFORE it
-            # so new move IDs line up correctly (the table is 0-indexed).
-            in_table = False
-            last_4byte_idx = -1
-            sentinel_idx = -1  # Track Move_COUNT sentinel position
-            for i, ln in enumerate(lines):
-                stripped = ln.strip()
-                if "gBattleAnims_Moves" in stripped and "::" in stripped:
-                    in_table = True
-                    continue
-                if in_table:
-                    if stripped.startswith(".4byte"):
-                        last_4byte_idx = i
-                        if "Move_COUNT" in stripped:
-                            sentinel_idx = i
-                    elif stripped and not stripped.startswith("@") and not stripped.startswith("."):
-                        if last_4byte_idx >= 0:
-                            break
-
-            if last_4byte_idx < 0:
+            from core.battle_anim_script import insert_move_anim_rows
+            with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+                text = f.read()
+            text = insert_move_anim_rows(text, [
+                info.get("animation") or "Move_POUND"
+                for _c, info in sorted(new_moves.items(),
+                                       key=lambda x: x[1].get("id", 0))])
+            if text is None:
                 return -1
-
-            # Build new .4byte lines
-            new_entries = []
-            for const, info in sorted(new_moves.items(), key=lambda x: x[1].get("id", 0)):
-                anim = info.get("animation", "Move_POUND")
-                if not anim:
-                    anim = "Move_POUND"
-                new_entries.append(f"\t.4byte {anim}\n")
-
-            # Insert before the Move_COUNT sentinel if present, otherwise
-            # after the last .4byte line.
-            insert_idx = sentinel_idx if sentinel_idx >= 0 else last_4byte_idx + 1
-            for entry in reversed(new_entries):
-                lines.insert(insert_idx, entry)
-
-            write_text_if_changed(path, "".join(lines))
+            with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                f.write(text)
             return len(new_moves)
         except Exception:
+            logging.exception("new move animations")
             return -1
+
+    def _write_changed_move_animations(self) -> int:
+        """Point existing moves at the animation picked for them in the Moves
+        tab. Returns the number of moves changed, or -1 when any could not be
+        (the rest are still written)."""
+        mw = getattr(self.ui, "moves_widget", None)
+        at_load = getattr(self, "_move_anims_at_load", None) or {}
+        if mw is None or not at_load:
+            return 0
+        moves = mw.get_moves_data()
+        # The stored ids count from 1, the table from 0.
+        changes = {
+            int(moves[const]["id"]) - 1: (label, moves[const]["animation"])
+            for const, label in at_load.items()
+            if moves.get(const, {}).get("animation") not in (None, "", label)}
+        if not changes:
+            return 0
+        from core.battle_anim_script import change_move_anim_rows
+        path = os.path.join(self.project_info.get("dir", ""),
+                            "data", "battle_anim_scripts.s")
+        try:
+            with open(path, encoding="utf-8", errors="surrogateescape", newline="") as f:
+                text = f.read()
+            new_text, refused = change_move_anim_rows(text, changes)
+            if new_text != text:
+                with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="") as f:
+                    f.write(new_text)
+        except (OSError, ValueError):
+            logging.exception("changed move animations")
+            return -1
+        for const in list(at_load):
+            number = int(moves.get(const, {}).get("id", 0) or 0) - 1
+            if number in changes and number not in refused:
+                at_load[const] = changes[number][1]
+        return -1 if refused else len(changes)
 
     # ── Direct moves header writer ───────────────────────────────────
     # Bypasses the broken ReadSourceFile/WriteSourceFile pipeline.
@@ -16735,6 +17583,8 @@ QTabBar::tab:hover:!selected {
                     out.append(sp)
             return out
 
+        from core.family_learnsets import point_learnset_at
+
         def _camel(base):
             parts = base.lower().split("_")
             return "".join(p.capitalize() for p in parts if p)
@@ -16764,6 +17614,33 @@ QTabBar::tab:hover:!selected {
                 ptr_pat = re.compile(r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*(s\w+LevelUpLearnset)")
                 sp_to_sym = {m.group(1): m.group(2) for m in ptr_pat.finditer(ptr_text)}
 
+                def _own_symbol(sp):
+                    """A list name nothing in either file uses yet."""
+                    base = f"s{_camel(_species_base(sp))}"
+                    sym, n = f"{base}LevelUpLearnset", 2
+                    while re.search(rf"\b{sym}\b", lvl_text + ptr_text):
+                        sym, n = f"{base}{n}LevelUpLearnset", n + 1
+                    return sym
+
+                def _shared(sp, sym):
+                    """Another species uses the same list, so writing it
+                    would change that one too. A form pointing at its base's
+                    list follows the base on purpose, so it does not count
+                    when the base is edited; nor does the unused
+                    SPECIES_NONE row (vanilla fills it with a real list)."""
+                    others = {o for o, s in sp_to_sym.items()
+                              if s == sym and o not in (sp, "SPECIES_NONE")}
+                    if others:
+                        from core.innate_patch import form_species_consts
+                        forms = form_species_consts(root)
+                        if sp not in forms:
+                            others -= set(forms)
+                    return bool(others)
+
+                from core.move_enums import read_move_enums
+                move_max = read_move_enums(root).learnset_move_max
+                known_moves = pm.data.get("moves") or {}
+
                 for sp in _changed_species({"LEVEL"}):
                     lvl_entries = [e for e in species_moves[sp] if _method(e) == "LEVEL"]
                     if not lvl_entries and not (base_sm and _section(
@@ -16772,14 +17649,19 @@ QTabBar::tab:hover:!selected {
                     sym = sp_to_sym.get(sp)
                     if not lvl_entries and not sym:
                         continue        # no list of its own in the file
-                    if not sym:
-                        base = _species_base(sp)
-                        sym = f"s{_camel(base)}LevelUpLearnset"
-                        # Ensure pointer table references the symbol
-                        def _rep_ptr(m, _sp=sp, _sym=sym):
-                            return f"[{m.group(1)}] = {_sym}" if m.group(1) == _sp else m.group(0)
-                        ptr_text = re.sub(r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*(\w+)", _rep_ptr, ptr_text)
-
+                    # A packed list entry has no room for a higher move
+                    # number: it would spill into the level.
+                    if move_max is not None:
+                        too_high = sorted({
+                            str(e.get("move")) for e in lvl_entries
+                            if int((known_moves.get(e.get("move")) or {})
+                                   .get("id") or 0) - 1 > move_max})
+                        if too_high:
+                            refused.append(
+                                f"{sp} (level-up moves: this project's lists hold "
+                                f"move numbers up to {move_max}, which "
+                                f"{', '.join(too_high)} is above)")
+                            continue
                     # Build new array body
                     body_lines = []
                     for ent in sorted(lvl_entries, key=lambda d: int(d.get("value") or 0)):
@@ -16792,21 +17674,31 @@ QTabBar::tab:hover:!selected {
                         # entry before it looks for the end, so a lone end
                         # marker would send it into the next species' moves.
                         body_lines.insert(0, "    LEVEL_UP_END,")
-                    new_block = (
-                        f"static const u16 {sym}[] = {{{eol}"
-                        + eol.join(body_lines) + f"{eol}}};"
-                    )
                     arr_pat = re.compile(
                         rf"static\s+const\s+(?:struct\s+LevelUpMove|u16)\s+{re.escape(sym)}\[\]\s*=\s*\{{.*?\}};",
                         re.S,
-                    )
-                    found = list(arr_pat.finditer(lvl_text))
+                    ) if sym else None
+                    found = list(arr_pat.finditer(lvl_text)) if sym else []
                     # Two definitions (one per game version) or a conditional
                     # inside the array: rewriting would collapse the versions.
                     if len(found) > 1 or (found and re.search(
                             r"^\s*#", found[0].group(0), re.M)):
                         refused.append(f"{sp} (level-up moves)")
                         continue
+                    if not sym or _shared(sp, sym):
+                        # No list of its own: give it one.
+                        sym = _own_symbol(sp)
+                        new_ptr = point_learnset_at(ptr_text, sp, sym, _ptr_eol)
+                        if new_ptr is None:
+                            refused.append(f"{sp} (level-up moves)")
+                            continue
+                        ptr_text = new_ptr
+                        sp_to_sym[sp] = sym
+                        found = []
+                    new_block = (
+                        f"static const u16 {sym}[] = {{{eol}"
+                        + eol.join(body_lines) + f"{eol}}};"
+                    )
                     if found:
                         m0 = found[0]
                         lvl_text = lvl_text[:m0.start()] + new_block + lvl_text[m0.end():]

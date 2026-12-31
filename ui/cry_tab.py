@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import math
 import os
+from ui import project_file_dialogs as pfd
 from dataclasses import replace
 
 import numpy as np
@@ -18,7 +19,7 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QFontMetrics, QPixmap, QRegion
 from PyQt6.QtWidgets import (
     QAbstractItemView, QBoxLayout, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
-    QFileDialog, QFrame, QGroupBox, QHBoxLayout, QHeaderView,
+    QFrame, QGroupBox, QHBoxLayout, QHeaderView,
     QLabel, QMessageBox, QPushButton, QScrollArea, QSpinBox, QTableWidget,
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
@@ -998,8 +999,8 @@ class CryTab(QWidget):
         return True
 
     def _on_import(self) -> None:
-        path, _ = QFileDialog.getOpenFileName(
-            self, f"Import a cry for {_name(self._species)}", "",
+        path = pfd.get_open_file_name(
+            self, f"Import a cry for {_name(self._species)}", "cry_wav",
             "Wave sound (*.wav)")
         if path:
             self._import_with_options(path)

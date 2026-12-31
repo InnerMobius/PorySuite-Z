@@ -185,7 +185,9 @@ _METHODS = [n for n in MW.__dict__ if "learnset" in n.lower() or "move_label" in
             or n.startswith(("_level_up_", "_egg_", "_tmhm_", "_tutor_"))] + [
     "_refresh_move_notes", "_show_move_notes", "_fit_move_popup", "_describe_move", "_project_move", "_move_stat_tags", "_attach_move_text_commit",
     "_move_display_name", "_guard_wheel", "_UNRESOLVED_MOVE_PREFIX", "_focused_row",
-    "_parse_tutor_move_options", "_note_unresolved_move"]
+    "_parse_tutor_move_options", "_note_unresolved_move",
+    # The Level-Up tab's "Plan the family's level-up moves..." button.
+    "_plan_family_level_up"]
 
 
 def _window(tmp_path):

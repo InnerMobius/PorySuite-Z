@@ -675,6 +675,27 @@ class UnifiedMainWindow(QMainWindow):
         fulldex_action.triggered.connect(self._on_export_fulldex)
         tools_menu.addAction(fulldex_action)
 
+        species_export_action = QAction("Export Species Data (JSON)…", self)
+        species_export_action.setToolTip(
+            "Write species data — stats, types, abilities, evolutions,\n"
+            "learnsets, breeding, Pokédex text — for one species, its\n"
+            "family, a selection or the whole roster to a JSON file, with reference\n"
+            "tables of moves, abilities, items and types. Unsaved edits\n"
+            "are included; the project is not changed.")
+        species_export_action.triggered.connect(
+            lambda: self._species_json("export_species_json"))
+        tools_menu.addAction(species_export_action)
+
+        species_import_action = QAction("Import Species Data (JSON)…", self)
+        species_import_action.setToolTip(
+            "Read a species data JSON file, check every value against this\n"
+            "project, preview the changes and apply the ones you pick to\n"
+            "the Pokémon editor as unsaved edits. File > Save writes them;\n"
+            "F5 discards them.")
+        species_import_action.triggered.connect(
+            lambda: self._species_json("import_species_json"))
+        tools_menu.addAction(species_import_action)
+
         # ONE entry for every repair. Each of these used to have its own menu
         # item, and the list only grows as older bugs get repairs — the menu
         # was turning into a list of repairs with the real tools buried among
@@ -1514,8 +1535,9 @@ class UnifiedMainWindow(QMainWindow):
     #   changed voicegroups / midi.cfg lines are written, a refused save stays pending).
     # Record: BUGS.md: 'PorySuite: owner-authorized music correction pass — three audit regressions
     #   and protection gaps — FIXED 2026-12-04'
-    def _on_save_all(self) -> bool:
-        """Save all dirty editors and emit change signals.
+    def _on_save_all(self, note: str = "") -> bool:
+        """Save all dirty editors and emit change signals. *note* is added to
+        the question, for a caller that knows what the save is about.
 
         Returns True when a caller may safely go on to do something that
         destroys unsaved work — close the window, refresh from disk, switch
@@ -1535,11 +1557,22 @@ class UnifiedMainWindow(QMainWindow):
         declining to write, so nothing was saved and the destructive step must
         not go ahead. Discard is still offered on a fresh attempt.
         """
+        try:
+            family = getattr(self._porysuite_window, "family_tab", None)
+            if not note and family is not None \
+                    and family.has_unsaved_changes():
+                note = ("Family plans and settings (Evo Family tab) are "
+                        "stored as they are: they change no moves in the "
+                        "game.")
+        except Exception:           # only a sentence; saving goes on
+            import logging as _lg
+            _lg.getLogger(__name__).exception("family plan note for Save All")
         ans = QMessageBox.question(
             self, "Save All",
             "Save all changes to disk?\n\n"
             "This will write your edits to the project's C source files, "
-            "assembly files, JSON data, and any other modified files.",
+            "assembly files, JSON data, and any other modified files."
+            + (f"\n\n{note}" if note else ""),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
             QMessageBox.StandardButton.Cancel,
         )
@@ -2452,6 +2485,17 @@ class UnifiedMainWindow(QMainWindow):
                 pass
             self.log_message(f"After-build song check: all {n} checked song(s) are as intended.")
 
+    def _species_json(self, method: str):
+        """Run the Pokemon editor's species JSON export or import."""
+        ps = getattr(self, "_porysuite_window", None)
+        if not self.project_info or ps is None or \
+                getattr(ps, "source_data", None) is None:
+            QMessageBox.information(self, "Species Data (JSON)",
+                                    "The project's species data isn't "
+                                    "loaded yet.")
+            return
+        getattr(ps, method)()
+
     def _on_export_fulldex(self):
         """Export one big PNG of every species — front, back, icon, types.
 
@@ -3018,8 +3062,8 @@ class UnifiedMainWindow(QMainWindow):
             if page_name == "pokemon":
                 # Save current species data
                 if ps.previous_selected_species is not None:
-                    learnset_index = getattr(ps, "learnset_tab_index", ps.moves_tab_index)
-                    if ps.ui.tab_pokemon_data.currentIndex() == learnset_index:
+                    if ps._is_learnset_tab(
+                            ps.ui.tab_pokemon_data.currentIndex()):
                         ps.save_species_learnset_table()
                     ps.save_species_data(
                         ps.previous_selected_species,

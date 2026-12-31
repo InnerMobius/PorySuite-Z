@@ -2700,6 +2700,7 @@ class PokemonMoves(pokemon_data.PokemonMoves):
         # string inside gMoveDescription_Xxx[] = _("...");.  For new moves
         # that don't have a variable yet, add the variable + pointer entry.
         desc_edits = self.data.get("move_descriptions", {})
+        desc_refused: list[str] = []
         if desc_edits:
             descs_c = os.path.join(self.local_util.repo_root(), "src", "move_descriptions.c")
             if os.path.isfile(descs_c):
@@ -2729,7 +2730,9 @@ class PokemonMoves(pokemon_data.PokemonMoves):
                         c_var = ptr_var.get(move) or f"gMoveDescription_{var_name}"
                         pat = _re.compile(
                             r"(" + _re.escape(c_var)
-                            + r"\s*\[\]\s*=\s*_\()\"(?:[^\\\"]|\\.)*\"(\s*\)\s*;)",
+                            # The text may be written as several quoted parts.
+                            + r"\s*\[\]\s*=\s*_\(\s*)\"(?:[^\\\"]|\\.)*\""
+                            r"(?:\s*\"(?:[^\\\"]|\\.)*\")*(\s*\)\s*;)",
                             _re.S,
                         )
                         c_desc = game_quotes(new_desc, descs_c).replace('"', '\\"')
@@ -2740,6 +2743,8 @@ class PokemonMoves(pokemon_data.PokemonMoves):
                         elif c_var not in desc_text:
                             # Variable doesn't exist — new move, needs to be added
                             new_consts.append((move, c_var, c_desc))
+                        elif not pat.search(desc_text):
+                            desc_refused.append(move)
 
                     # Add new description variables + pointer entries
                     if new_consts:
@@ -2779,11 +2784,21 @@ class PokemonMoves(pokemon_data.PokemonMoves):
             self._write_learnsets_to_c()
         finally:
             self.snapshot_c_baseline()
+            for move in desc_refused:       # still to be written
+                self._c_baseline["move_descriptions"].pop(move, None)
+        problems = []
         if refused:
-            raise ValueError(
+            problems.append(
                 "battle_moves.h: these moves were NOT written because a field "
                 "holds a value PorySuite cannot turn into C (the file keeps "
                 "their previous entries): " + "; ".join(refused))
+        if desc_refused:
+            problems.append(
+                "move_descriptions.c: these descriptions were NOT written "
+                "because the file spells them in a way PorySuite cannot change "
+                "safely: " + ", ".join(desc_refused))
+        if problems:
+            raise ValueError("\n".join(problems))
 
     _BATTLE_MOVES_TABLE = r"\bgBattleMoves\s*\["
     _MOVE_SKIP_KEYS = ("id", "description", "name", "animation")

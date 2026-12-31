@@ -325,6 +325,34 @@ def test_an_undecidable_cycle_is_reported_as_such(panel):
     assert "reverse evolution" not in text, "no direction may be invented"
 
 
+def test_a_circular_transformation_is_shown_as_circular(panel):
+    world = _octo_world()
+    # A cross-family transformation loop alongside the devolution
+    # convention: SeaOcto turns into a filler creature and back.
+    world._evos["SPECIES_SEAOCTO"].append(
+        {"method": "EVO_ITEM", "param": "ITEM_THUNDER_STONE",
+         "targetSpecies": "SPECIES_F0"})
+    world._evos["SPECIES_F0"] = [
+        {"method": "EVO_ITEM", "param": "ITEM_SUN_STONE",
+         "targetSpecies": "SPECIES_SEAOCTO"}]
+    # A second, ordinary reversible family is what establishes the
+    # project's devolution convention (a mixed family alone cannot).
+    ts = {"method": "EVO_ITEM", "param": "ITEM_TIME_SHARD"}
+    world._evos["SPECIES_F1"] = [{"method": "EVO_LEVEL", "param": 20,
+                                  "targetSpecies": "SPECIES_F2"}]
+    world._evos["SPECIES_F2"] = [
+        {"method": "EVO_ITEM", "param": "ITEM_FIRE_STONE",
+         "targetSpecies": "SPECIES_F3"},
+        dict(ts, targetSpecies="SPECIES_F1")]
+    world._evos["SPECIES_F3"] = [dict(ts, targetSpecies="SPECIES_F2")]
+    panel.update_context(r"C:\p", world, "SPECIES_SEAOCTO", None)
+    panel.update_stats(dict(OCTO_STATS))
+    text = panel._evo_label.text()
+    assert "circular evolution path" in text
+    assert "could not be determined" not in text
+    assert "SeaOcto 330  →  Octorok" in text and "reverse evolution" in text
+
+
 def test_the_live_cycle_terminates_and_unsaved_edits_count(panel):
     _show_octo(panel)                      # traversal already crossed the
     s = dict(OCTO_STATS)                   # devolution ring

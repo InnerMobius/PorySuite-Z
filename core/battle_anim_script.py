@@ -55,6 +55,8 @@ from typing import Dict, List, Optional
 _SCRIPTS_REL = os.path.join("data", "battle_anim_scripts.s")
 _MOVE_TABLE_LABEL = "gBattleAnims_Moves"
 _MOVE_NAMES_REL = os.path.join("src", "data", "text", "move_names.h")
+_MOVES_H_REL = os.path.join("include", "constants", "moves.h")
+_BATTLE_MOVES_REL = os.path.join("src", "data", "battle_moves.h")
 _SONGS_REL = os.path.join("include", "constants", "songs.h")
 
 
@@ -155,12 +157,19 @@ class Command:
 _LABEL_RE = re.compile(r"^(\w+):\s*$")
 
 
+_BLANK_SEPARATED_RE = re.compile(r"(?<=\w)[ \t]+(?=\w)")
+
+
 def _split_args(s: str) -> List[str]:
     """Split a comma-separated opcode arg list, but NOT on commas INSIDE
     parentheses — so RGB(24, 6, 23) (and any macro with internal commas) stays
     a single arg. A naive split breaks it into "RGB(24", "6", "23)", which both
     mis-counts the args AND loses the colour (it resolves to 0 = black), so e.g.
-    Poison Tail's MetallicShine tinted the user BLACK instead of purple."""
+    Poison Tail's MetallicShine tinted the user BLACK instead of purple.
+
+    The assembler also takes a blank between two arguments as a separator
+    (``choosetwoturnanim HitLeft HitRight``), so that is read the same way."""
+    s = _BLANK_SEPARATED_RE.sub(",", s) if "(" not in s else s
     out: List[str] = []
     depth = 0
     cur: List[str] = []
@@ -250,6 +259,66 @@ def scripts_path(root: str) -> str:
     return os.path.join(root, _SCRIPTS_REL)
 
 
+#: The row after the last move; not a move itself.
+_MOVE_TABLE_SENTINEL = "Move_COUNT"
+_TABLE_ROW_RE = re.compile(r"^([ \t]*\.4byte[ \t]+)(\w+)")
+
+
+def _move_table_rows(lines: List[str]) -> List[tuple]:
+    """``[(line number, script label)]`` for each row of the move table, the
+    sentinel included. *lines* keep their own line endings."""
+    rows: List[tuple] = []
+    in_table = False
+    for i, line in enumerate(lines):
+        body = line.strip()
+        if not in_table:
+            in_table = body.startswith(_MOVE_TABLE_LABEL + ":")
+            continue
+        m = _TABLE_ROW_RE.match(line)
+        if m:
+            rows.append((i, m.group(2)))
+        elif body and rows and body[0] not in ".@#/":
+            break
+    return rows
+
+
+def insert_move_anim_rows(text: str, labels: List[str]) -> Optional[str]:
+    """Add rows for new moves after the last move's row (before the sentinel
+    when the table has one). ``None`` when the table cannot be found."""
+    lines = text.splitlines(keepends=True)
+    rows = _move_table_rows(lines)
+    if not rows:
+        return None
+    last, label = rows[-1]
+    at = last if label == _MOVE_TABLE_SENTINEL else last + 1
+    eol = "\r\n" if lines[last].endswith("\r\n") else "\n"
+    if at == len(lines) and not lines[last].endswith("\n"):
+        lines[last] += eol
+    lines[at:at] = [f"\t.4byte {lb}{eol}" for lb in labels]
+    return "".join(lines)
+
+
+def change_move_anim_rows(text: str, changes: Dict[int, tuple]) -> tuple:
+    """Point existing moves at another script.
+
+    *changes* is ``{move number: (label it had, label it gets)}``. Only the
+    label on that row changes. Returns ``(text, refused move numbers)``: a row
+    that is missing, or no longer holds the label it had, is left alone.
+    """
+    lines = text.splitlines(keepends=True)
+    rows = _move_table_rows(lines)
+    if rows and rows[-1][1] == _MOVE_TABLE_SENTINEL:
+        rows.pop()
+    refused = []
+    for number, (old, new) in sorted(changes.items()):
+        if not 0 <= number < len(rows) or rows[number][1] != old:
+            refused.append(number)
+            continue
+        i = rows[number][0]
+        lines[i] = _TABLE_ROW_RE.sub(lambda m: m.group(1) + new, lines[i], count=1)
+    return "".join(lines), refused
+
+
 def parse_move_anim_table(root: str) -> List[str]:
     """Parse ``gBattleAnims_Moves::`` → ordered list of script labels.
 
@@ -264,13 +333,7 @@ def parse_move_anim_table(root: str) -> List[str]:
             text = f.read()
     except OSError:
         return []
-    # Grab from the label to the first line that isn't a .4byte/blank.
-    m = re.search(_MOVE_TABLE_LABEL + r"::\s*\n((?:\s*\.4byte\s+\w+\s*\n)+)",
-                  text)
-    if not m:
-        return []
-    body = m.group(1)
-    return re.findall(r"\.4byte\s+(\w+)", body)
+    return [label for _i, label in _move_table_rows(text.splitlines())]
 
 
 def _pretty_anim_name(token: str) -> str:
@@ -376,6 +439,45 @@ def move_display_name(label: str, move_names: Dict[str, str]) -> str:
             return " ".join(w.capitalize() for w in raw.split())
         return raw
     return move_label_to_name(label)
+
+
+def move_targets_only_its_user(root: str, label: str) -> bool:
+    """True when every move that plays the script *label* is aimed at its own
+    user (``MOVE_TARGET_USER``).
+
+    The game launches such a move's animation with the user as the target too,
+    so a preview has to do the same. Which moves play the script comes from the
+    project's move animation table, and each one's target from its
+    ``gBattleMoves`` entry. False when any of that cannot be read.
+    """
+    from core.c_initializer import (
+        c_designated_entries, c_table_body)
+
+    def read(rel: str) -> str:
+        with open(os.path.join(root, rel), encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    try:
+        numbers = {int(value, 0): const for const, value in re.findall(
+            r"(?m)^[ \t]*#define[ \t]+(MOVE_\w+)[ \t]+\(?(0[xX][0-9a-fA-F]+|[1-9]\d*|0)\b",
+            read(_MOVES_H_REL))}
+        moves = {numbers.get(i) for i, row in enumerate(parse_move_anim_table(root))
+                 if row == label}
+        text = read(_BATTLE_MOVES_REL)
+    except (OSError, ValueError):
+        return False
+    body = c_table_body(text, r"\bgBattleMoves\s*\[", allow_bare=True)
+    if body is None or not moves or None in moves:
+        return False
+    entries = {e["key"]: e for e in c_designated_entries(text, body)
+               if e["key"] in moves}
+    for const in moves:
+        if const not in entries:
+            return False
+        entry = text[entries[const]["start"]:entries[const]["end"]]
+        if not re.search(r"\.target\s*=\s*MOVE_TARGET_USER\s*[,}]", entry):
+            return False
+    return True
 
 
 def rewrite_script_command(text: str, label: str, cmd_index: int,
@@ -643,7 +745,8 @@ def find_anim_branches(scripts: Dict[str, List[Command]],
 def resolve_timeline(scripts: Dict[str, List[Command]], label: str,
                      inline_calls: bool = True,
                      max_depth: int = 6,
-                     branch_choice: int = 0) -> List[Command]:
+                     branch_choice: int = 0,
+                     jump_taken=None) -> List[Command]:
     """Flatten a script into a linear timeline.
 
     Top-level commands of ``label`` in order.  When ``inline_calls`` is set
@@ -656,9 +759,10 @@ def resolve_timeline(scripts: Dict[str, List[Command]], label: str,
       * ``choosetwoturnanim A,B`` → follow the first branch (A) as a
                                     representative animation, then stop.
 
-    Conditional jumps (``jumpifmoveturn`` / ``jumpargeq`` / ``jumpret*``)
-    are left as fall-through — their guarded label is an alternate path we
-    can't evaluate without the engine, so we show the main line.
+    ``jump_taken(task, jump)`` says whether a ``jumparg*`` command is taken
+    after the ``createvisualtask`` command before it: True, False, or None
+    when it cannot be told. Without an answer the first branch stands for all
+    of them, and other conditional jumps are left as fall-through.
 
     Depth-limited and cycle-guarded so a recursive/looping script can't
     hang.  ``end``/``return`` terminate the current level.  Branch-inlined
@@ -687,6 +791,23 @@ def resolve_timeline(scripts: Dict[str, List[Command]], label: str,
             if c.name == "goto" or c.name.startswith("create"):
                 return True
         return False
+
+    last_task = [None]
+
+    def _asks(c) -> bool:
+        return (c.name.startswith("jumparg") and bool(c.args)
+                and c.args[-1] in scripts)
+
+    def _arg_jump_taken(cmds, i: int) -> bool:
+        """Whether to follow the argument jump at ``cmds[i]``. A jump that is
+        not taken is passed only when something is left to show after it."""
+        if jump_taken is None or last_task[0] is None:
+            return True
+        if jump_taken(last_task[0], cmds[i]) is not False:
+            return True
+        return not (_rest_has_content(cmds, i + 1)
+                    or any(_asks(c) and jump_taken(last_task[0], c)
+                           for c in cmds[i + 1:]))
 
     def _walk(lbl: str, depth: int, seen: frozenset):
         if depth > max_depth or lbl in seen or lbl not in scripts:
@@ -718,13 +839,16 @@ def resolve_timeline(scripts: Dict[str, List[Command]], label: str,
                 pick = cmd.args[min(branch_choice, len(cmd.args) - 1)]
                 _walk(pick, depth + 1, seen2)
                 return  # follow the chosen branch
-            elif (cmd.name.startswith("jumparg")
-                  and cmd.args and cmd.args[-1] in scripts):
+            elif cmd.name == "createvisualtask":
+                last_task[0] = cmd
+            elif _asks(cmd):
                 # ARG-based conditional jump (jumpargeq …): the branch TARGET (its
                 # last arg, a label) holds a VARIANT's real animation — Magnitude's
-                # power tiers, Return's friendship tiers. We can't evaluate the
-                # runtime arg, so follow it as a representative variant; without
-                # this the move resolves to just its selector task + end.
+                # power tiers, Return's friendship tiers. Where the argument is
+                # not known, follow it as a representative variant; without this
+                # the move resolves to just its selector task + end.
+                if not _arg_jump_taken(_cmds, ci):
+                    continue
                 _walk(cmd.args[-1], depth + 1, seen2)
                 return
             elif (cmd.name.startswith("jump") and cmd.name != "jumpifcontest"

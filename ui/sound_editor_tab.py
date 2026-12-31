@@ -22,6 +22,8 @@ from __future__ import annotations
 import logging
 import os
 import threading
+
+from ui import project_file_dialogs as pfd
 from typing import Optional
 
 from PyQt6.QtCore import Qt, pyqtSignal, QTimer
@@ -1080,7 +1082,7 @@ class SoundEditorTab(QWidget):
 
     def _export_song(self, entry):
         """Export a song's .s file to a user-chosen location."""
-        from PyQt6.QtWidgets import QFileDialog, QMessageBox
+        from PyQt6.QtWidgets import QMessageBox
         import shutil
 
         midi_dir = os.path.join(self._project_root, "sound", "songs", "midi")
@@ -1091,10 +1093,11 @@ class SoundEditorTab(QWidget):
                                 f"Song file not found:\n{s_file}")
             return
 
-        dest, _ = QFileDialog.getSaveFileName(
-            self, "Export Song .s File",
+        dest = pfd.get_save_file_name(
+            self, "Export Song .s File", "song_s_export",
             f"{entry.label}.s",
-            "Assembly Files (*.s);;All Files (*)")
+            "Assembly Files (*.s);;All Files (*)",
+            root=self._project_root or None)
         if not dest:
             return
 

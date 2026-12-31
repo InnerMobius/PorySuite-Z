@@ -6,7 +6,7 @@ via ``GetBattlerInnate()`` — but the accessor ships as a stub returning
 source and wires the accessor to it:
 
 * ``src/data/innate_abilities.h`` — a per-species ``gSpeciesInnates`` table
-  (``[NUM_SPECIES][NUM_INNATE_SLOTS]``). PorySuite's species codegen (re)writes the
+  (one row per species, ``NUM_INNATE_SLOTS`` wide; see ``table_dimension``). PorySuite's species codegen (re)writes the
   CONTENT of this file; the installer only lays a valid empty default so the build
   works before the user assigns anything.
 * ``GetBattlerInnate()`` is rewritten to read the battler's LIVE species' row (so
@@ -74,11 +74,12 @@ _TABLE_HEADER = (
 )
 
 
-def render_innate_table(rows, slots=None):
+def render_innate_table(rows, slots=None, dim="NUM_SPECIES"):
     """Render the full innate_abilities.h text. *rows* maps a SPECIES_* constant name
     (str) -> list of ABILITY_* names (str). *slots* is the project's NUM_INNATE_SLOTS,
     used as a hard ceiling so a mis-sized row can never overflow the C array's
-    [NUM_INNATE_SLOTS] dimension; falls back to _MAX_SLOTS_HINT when unknown. Empty /
+    [NUM_INNATE_SLOTS] dimension; falls back to _MAX_SLOTS_HINT when unknown. *dim* is
+    the number of species rows (see table_dimension). Empty /
     all-NONE rows are omitted (the table default covers them). An empty table renders a
     valid ``{0}``. The array is ``static const`` (internal linkage) so this header can
     only ever have one definition — it is #included in exactly one TU (battle_util.c)."""
@@ -103,7 +104,7 @@ def render_innate_table(rows, slots=None):
         init = "{0}"
     return (_TABLE_HEADER
             + "static const u16 " + INNATE_ARRAY
-            + "[NUM_SPECIES][NUM_INNATE_SLOTS] =\n" + init + ";\n")
+            + "[" + dim + "][NUM_INNATE_SLOTS] =\n" + init + ";\n")
 
 
 # Fallback slot ceiling when the project's real NUM_INNATE_SLOTS wasn't supplied.
@@ -114,20 +115,57 @@ _re_form_const = re.compile(r"#define\s+(SPECIES_\w+)\s+\(\s*NUM_SPECIES\s*\+", 
 
 
 def form_species_consts(project_root):
-    """Set of SPECIES_* consts that are ALTERNATE FORMS — those defined as
-    ``(NUM_SPECIES + N)`` in species.h, so their numeric id is >= NUM_SPECIES.
-
-    The innate codegen must skip these: the table is sized ``[NUM_SPECIES]``, so a
-    ``[SPECIES_FORM] = {...}`` designated initializer for a form id would overflow the
-    array and break the build. Forms don't need a row anyway — GetBattlerInnate keys on
-    the BASE species, so a form inherits its base's row at runtime. Keyed on the
-    DEFINITION rather than on extractor form-relocation, so a relocation miss on an
-    unusual project can never leak a form const into the table."""
+    """Set of SPECIES_* consts defined as ``(NUM_SPECIES + N)`` in species.h, so
+    their numeric id is >= NUM_SPECIES: alternate forms, and species a project
+    added after the originals."""
     sp = os.path.join(project_root, "include", "constants", "species.h")
     try:
         return set(_re_form_const.findall(_read(sp)))
     except Exception:
         return set()
+
+
+# The accessor's own row check: `species >= X)` right before it returns no ability.
+_re_accessor_limit = re.compile(
+    r"species\s*>=\s*(NUM_TOTAL_SPECIES|(?:NELEMS|ARRAY_COUNT)\s*\(\s*"
+    + INNATE_ARRAY + r"\s*\))")
+
+
+def table_dimension(project_root):
+    """How many species rows the innate table gets, as C text.
+
+    NUM_TOTAL_SPECIES when the project has it and its accessor reads that far, so
+    species added after NUM_SPECIES have a row too; NUM_SPECIES otherwise."""
+    try:
+        species = _read(os.path.join(project_root, "include", "constants", "species.h"))
+        battle = _read(os.path.join(project_root, "src", "battle_util.c"))
+    except Exception:
+        return "NUM_SPECIES"
+    if re.search(r"^[ \t]*#define[ \t]+NUM_TOTAL_SPECIES\b", species, re.M) \
+            and _re_accessor_limit.search(battle):
+        return "NUM_TOTAL_SPECIES"
+    return "NUM_SPECIES"
+
+
+def species_without_innate_row(project_root):
+    """Species the innate table cannot hold a row for.
+
+    A table that covers every species leaves out only alternate forms, which use
+    their base species' row. A table that ends at NUM_SPECIES also leaves out
+    every species numbered after it: a row for one would not compile."""
+    if table_dimension(project_root) == "NUM_SPECIES":
+        return form_species_consts(project_root)
+    forms = set()
+    try:
+        text = _read(os.path.join(project_root, "src", "data", "pokemon",
+                                  "form_species_tables.h"))
+    except Exception:
+        return forms
+    for body in re.findall(r"\w+\s*\[\s*\]\s*=\s*\{(.*?)\};", text, re.S):
+        members = [s for s in re.findall(r"\bSPECIES_\w+", body)
+                   if s != "SPECIES_END"]
+        forms.update(members[1:])
+    return forms
 
 
 def get_num_innate_slots(project_root, default=3):
@@ -171,8 +209,8 @@ _ACCESSOR_HOOKED = (
     + INNATE_TABLE_INCLUDE + "\n\n"
     "// Innate abilities accessor (ability port): the battler's innate at *slot*. Innates\n"
     "// are intrinsic to the mon, so we key on its BASE species (formSpeciesIdTable[0]) —\n"
-    "// every alternate-form id here is >= NUM_SPECIES, so keying on the live form would\n"
-    "// find no row and the mon would lose all innates whenever it morphed. Keying on the\n"
+    "// an alternate form has no row of its own, so keying on the live form would\n"
+    "// find none and the mon would lose all innates whenever it morphed. Keying on the\n"
     "// base makes forms inherit the base's innates. ABILITY_NONE for an empty / out-of-\n"
     "// range slot; routed through BattlerHasAbility so innates apply everywhere.\n"
     "u16 GetBattlerInnate(u8 battler, u32 slot)\n"
@@ -181,7 +219,7 @@ _ACCESSOR_HOOKED = (
     "    const u16 *forms = gSpeciesInfo[species].formSpeciesIdTable;\n"
     "    if (forms != NULL)\n"
     "        species = forms[0];   // innates live on the base form; forms inherit them\n"
-    "    if (slot >= NUM_INNATE_SLOTS || species >= NUM_SPECIES)\n"
+    "    if (slot >= NUM_INNATE_SLOTS || species >= NELEMS(" + INNATE_ARRAY + "))\n"
     "        return ABILITY_NONE;\n"
     "    return " + INNATE_ARRAY + "[species][slot];\n"
     "}\n")
@@ -204,7 +242,16 @@ def _wire_accessor(project_root):
         return False
     text = _read(bu)
     if INNATE_ARRAY in text:      # already wired
-        return False
+        # An earlier install stopped at NUM_SPECIES, which left species added
+        # after it without innates. Read as far as the table goes instead.
+        old = ("    if (slot >= NUM_INNATE_SLOTS || species >= NUM_SPECIES)\n"
+               "        return ABILITY_NONE;\n"
+               "    return " + INNATE_ARRAY + "[species][slot];\n")
+        if text.count(old) != 1:
+            return False
+        new = old.replace("species >= NUM_SPECIES",
+                          "species >= NELEMS(" + INNATE_ARRAY + ")")
+        return _write_if_changed(bu, text.replace(old, new))
     if _STUB_ANCHOR not in text:
         _log.warning("innate patch: GetBattlerInnate stub not found in the expected "
                      "shape — accessor NOT wired (innates stay inert).")

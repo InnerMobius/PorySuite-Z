@@ -541,3 +541,57 @@ class TestReal:
         # Display name for Move_POUND resolves via the project's gMoveNames.
         disp = mod.move_display_name("Move_POUND", names)
         assert disp.lower() == "pound"
+
+
+def test_arguments_separated_by_a_blank_are_read_like_the_assembler_does():
+    """The assembler accepts ``op A B`` as well as ``op A, B``. Read as one
+    argument, a two-way animation resolved to nothing and its preview was empty."""
+    scripts = mod.parse_scripts_text(
+        "Move_X:\n\tdelay 1\n\tchoosetwoturnanim HitLeft HitRight\n"
+        "HitLeft:\n\tplaysewithpan SE_M_CUT SOUND_PAN_TARGET\n\tend\n"
+        "HitRight:\n\tdelay 2\n\tend\n")
+    assert mod.find_anim_branches(scripts, "Move_X") == ["HitLeft", "HitRight"]
+    line = mod.resolve_timeline(scripts, "Move_X", branch_choice=0)
+    assert [c.name for c in line if c.name in ("delay", "playsewithpan")] == ["delay", "playsewithpan"]
+    assert scripts["HitLeft"][0].args == ["SE_M_CUT", "SOUND_PAN_TARGET"]
+    # spaces around an operator or inside a macro call do not separate
+    assert mod._split_args("A | B, RGB(1, 2, 3), C - 1") == ["A | B", "RGB(1, 2, 3)", "C - 1"]
+
+
+# ───────────────────────────────────────────── who a move is aimed at ──
+
+def _target_project(tmp_path, *, moves_h=None):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "include" / "constants").mkdir(parents=True)
+    (tmp_path / "src" / "data").mkdir(parents=True)
+    (tmp_path / "data" / "battle_anim_scripts.s").write_text(
+        "gBattleAnims_Moves::\n"
+        "\t.4byte Move_NONE\n\t.4byte Move_HIT\n\t.4byte Move_GUARD\n"
+        "\t.4byte Move_SHARED\n\t.4byte Move_SHARED\n", encoding="utf-8")
+    (tmp_path / "include" / "constants" / "moves.h").write_text(
+        moves_h or "#define MOVE_NONE 0\n#define MOVE_HIT 1\n#define MOVE_GUARD 0x2\n"
+        "#define MOVE_ONE 3\n#define MOVE_TWO 4\n#define MOVES_COUNT 5\n",
+        encoding="utf-8")
+    (tmp_path / "src" / "data" / "battle_moves.h").write_text(
+        "const struct BattleMove gBattleMoves[MOVES_COUNT] =\n{\n"
+        "    [MOVE_HIT] = { .target = MOVE_TARGET_SELECTED, },\n"
+        "    [MOVE_GUARD] = { .target = MOVE_TARGET_USER, },\n"
+        "    [MOVE_ONE] = { .target = MOVE_TARGET_USER },\n"
+        "    [MOVE_TWO] = { .target = MOVE_TARGET_USER_OR_SELECTED, },\n"
+        "};\n", encoding="utf-8")
+    return str(tmp_path)
+
+
+def test_a_move_aimed_at_its_user_is_recognised(tmp_path):
+    root = _target_project(tmp_path)
+    aimed = [label for label in ("Move_NONE", "Move_HIT", "Move_GUARD",
+                                 "Move_SHARED", "Move_ABSENT")
+             if mod.move_targets_only_its_user(root, label)]
+    assert aimed == ["Move_GUARD"]
+
+
+def test_a_project_without_readable_targets_is_left_alone(tmp_path):
+    root = _target_project(
+        tmp_path, moves_h="enum Move { MOVE_NONE, MOVE_HIT, MOVE_GUARD };\n")
+    assert not mod.move_targets_only_its_user(root, "Move_GUARD")
+    assert not mod.move_targets_only_its_user(str(tmp_path / "none"), "Move_GUARD")

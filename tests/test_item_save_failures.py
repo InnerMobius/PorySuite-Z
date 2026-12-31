@@ -50,7 +50,9 @@ pytestmark = pytest.mark.skipif(not _QT, reason="PyQt6 not available")
 # ── a stand-in carrying the REAL method ─────────────────────────────────────
 
 class _Editor:
-    def __init__(self, icons_ok=True, icon_raises=False):
+    def __init__(self, icons_ok=True, icon_raises=False,
+                 fling_raises=False):
+        self._fling_raises = fling_raises
         self._icons_ok = icons_ok
         self._icon_raises = icon_raises
         self.icon_calls = 0
@@ -64,6 +66,10 @@ class _Editor:
 
     def has_icon_changes(self):
         return True
+
+    def save_fling_changes(self):
+        if self._fling_raises:
+            raise OSError("the table is read-only")
 
 
 def _stand(flush_raises=None, **kw):
@@ -87,6 +93,12 @@ def _stand(flush_raises=None, **kw):
                 raise flush_raises
 
     return Stand()
+
+
+def test_a_failed_fling_write_is_reported():
+    s = _stand(fling_raises=True)
+    assert s._flush_items_for_save() is False
+    assert "Fling" in s._item_save_errors[0]
 
 
 # ── 1. the method exists and both paths use it ──────────────────────────────

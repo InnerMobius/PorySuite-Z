@@ -49,17 +49,19 @@ if not _log.handlers:
         pass
 
 from PyQt6.QtCore import Qt, QObject, QEvent, QTimer, QSize, pyqtSignal
-from PyQt6.QtGui import QColor, QImage, QPixmap, qRgb, qRgba
+from PyQt6.QtGui import QColor, QImage, QPainter, QPixmap, qRgb, qRgba
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QLineEdit, QPushButton,
     QGroupBox, QScrollArea, QGridLayout, QFrame, QSplitter, QSizePolicy,
     QTabWidget, QMessageBox, QFileDialog, QListWidget, QListWidgetItem,
     QComboBox, QSpinBox, QDialog, QDialogButtonBox, QFormLayout, QSlider,
-    QToolButton, QStackedWidget,
+    QToolButton, QStackedWidget, QCheckBox,
 )
 
+from core.battle_anim_assets import parse_backgrounds
 from core.battle_anim_data import (
     parse_battle_anim_sprites, parse_anim_frame_sizes, parse_template_tags,
+    parse_template_palette_tags,
     parse_template_callbacks, classify_anim_callbacks,
     MOTION_STATIC_TARGET, MOTION_STATIC_ATTACKER, MOTION_ON_MON_POS,
     MOTION_AT_TARGET, MOTION_AT_ATTACKER,
@@ -69,13 +71,17 @@ from core.battle_anim_data import (
 from core.battle_anim_script import (
     parse_move_anim_table, parse_anim_scripts, resolve_timeline,
     find_anim_branches, parse_named_anim_table,
-    parse_move_names, move_display_name, parse_sound_effects,
+    parse_move_names, move_display_name, move_targets_only_its_user,
+    parse_sound_effects,
     rewrite_script_command, format_command,
     insert_script_command, delete_script_command, move_script_command,
     parse_createsprite, format_createsprite, CreateSpriteCmd,
     parse_createvisualtask, format_createvisualtask,
     KIND_SOUND, KIND_SPRITE, KIND_TASK, KIND_DELAY, KIND_GFX, KIND_CONTROL,
 )
+from core.battle_anim_usage import (
+    CATEGORY_TO_LIST as _USE_CATEGORY_TO_LIST, project_sprite_usage,
+    project_unused_explainer, usage_summary)
 from core.battle_anim_vm import (
     AnimSim, AnimContext, Battler, spawn as vm_spawn, is_ported as vm_is_ported,
     new_sprite as vm_new_sprite, setup_static as vm_setup_static,
@@ -87,6 +93,10 @@ from core.battle_anim_tasks import (
 from core.sprite_render import load_sprite_pixmap, mon_sheet_frame
 from core.sprite_palette_bus import get_bus as _get_palette_bus, CAT_BATTLE_ANIM
 from core.overworld_palette_io import write_palette_pair
+from ui.battle_anim_assets_ui import (
+    AddBackgroundDialog, AddSpriteDialog, AddTemplateDialog, BackgroundsPanel,
+    TemplatesPanel,
+)
 from ui.draggable_palette_row import DraggablePaletteRow
 from ui.palette_utils import read_jasc_pal, clamp_to_gba
 
@@ -253,9 +263,12 @@ class BattleAnimTab(QWidget):
         self._move_names: Dict[str, str] = {}               # MOVE_CONST -> project name
         self._move_current: Optional[str] = None            # selected script label
         self._scripts_text: str = ""                        # raw battle_anim_scripts.s
+        self._scripts_on_disk: str = ""                     # the file as last read or written
+        self._scripts_eol = "\n"                            # its line ending
         self._scripts_dirty: bool = False                   # unsaved timeline edits?
         self._sound_effects: List[str] = []                 # SE_* constants for picker
         self._template_tags: Dict[str, str] = {}            # template symbol -> ANIM_TAG
+        self._template_pal_tags: Dict[str, str] = {}        # template symbol -> its colours' ANIM_TAG
         self._tpl_callbacks: Dict[str, str] = {}            # template symbol -> callback symbol
         self._callback_arch: Dict[str, str] = {}            # callback symbol -> MOTION_*
         # Reference-mon provider (set by the host once species data is loaded):
@@ -270,6 +283,11 @@ class BattleAnimTab(QWidget):
         # the move table + gMoveNames separately.
         self._anim_tables: Dict[str, list] = {}
         self._anim_entries: list = []                       # current category's (display, label) entries
+        # Sprite tag -> [AnimUse] of every animation that uses it, for the
+        # Sprites sub-tab's "Used by" list.  Built on first need, dropped
+        # whenever the scripts or templates it was read from change.
+        self._sprite_usage: Optional[Dict[str, list]] = None
+        self._unused_explainer = None   # says why a sprite has no uses (lazy)
 
         # Composite-preview / layer-scrubber state (Move Animations tab).
         self._layer_frames: List[QPixmap] = []              # frames of selected layer sprite
@@ -294,8 +312,10 @@ class BattleAnimTab(QWidget):
         self._anim_sim = None          # core.battle_anim_vm.AnimSim during playback
         self._mon_task_sim = None      # core.battle_anim_tasks.MonTaskSim (mon shake/sway/squeeze)
         self._wait_visual = False      # blocking on waitforvisualfinish?
-        self._play_frame_cache: Dict[str, List[QPixmap]] = {}  # pre-baked at start
-        self._play_flip_cache: Dict[str, List[QPixmap]] = {}   # H-flipped frames, baked once
+        # Both keyed by (sheet's tag, tag whose colours it is drawn in).
+        self._play_frame_cache: Dict[tuple, List[QPixmap]] = {}  # pre-baked at start
+        self._play_flip_cache: Dict[tuple, List[QPixmap]] = {}   # H-flipped frames, baked once
+        self._task_results: dict = {}    # what script tasks answer, see _is_arg_jump_taken
         self._play_direction = "player"  # "player" = player attacks; "enemy" = enemy attacks
         self._play_timer = QTimer(self)
         # 60 fps render. _play_step advances sim-frames by ELAPSED TIME (not 1/tick),
@@ -322,6 +342,7 @@ class BattleAnimTab(QWidget):
         self._bg_indexed = None            # indexed anim-BG QImage (for re-colour)
         self._bg_pal_pixcache: dict = {}   # palette-state -> recoloured QPixmap
         self._engine_bg_pix = None         # assembled anim-BG QPixmap for this move
+        self._engine_bg_from_task = False  # it was loaded by a task, not by fadetobg
         self._bg_id_map = None             # BG id -> (img,pal,tilemap) paths (lazy)
         self._bg_pix_cache: dict = {}      # BG id -> assembled QPixmap (cache)
 
@@ -349,10 +370,19 @@ class BattleAnimTab(QWidget):
         outer.addWidget(self._subtabs)
         self._subtabs.addTab(self._build_sprites_tab(), "Sprites")
         self._subtabs.addTab(self._build_move_anim_tab(), "Move Animations")
+        self._templates_panel = TemplatesPanel(self._template_pixmap)
+        self._templates_panel.add_requested.connect(self._add_template)
+        self._subtabs.addTab(self._templates_panel, "Sprite Templates")
+        self._backgrounds_panel = BackgroundsPanel(self._load_bg_pixmap)
+        self._backgrounds_panel.add_requested.connect(self._add_background)
+        self._subtabs.addTab(self._backgrounds_panel, "Backgrounds")
         # Stop whole-move playback when the user leaves the Move Animations
         # sub-tab, so the timer never runs against a hidden / stale view.
         self._subtabs.currentChanged.connect(
             lambda _i: self._stop_play_move())
+        # Back on Sprites: timeline edits made meanwhile show in "Used by".
+        self._subtabs.currentChanged.connect(
+            lambda i: self._on_sprites_subtab_shown() if i == 0 else None)
 
     def _build_move_anim_tab(self) -> QWidget:
         page = QWidget()
@@ -580,9 +610,17 @@ class BattleAnimTab(QWidget):
         self._search.setPlaceholderText("Search battle-anim sprites…")
         self._search.textChanged.connect(lambda _t: self._rebuild_grid())
         lv.addWidget(self._search)
+        count_row = QHBoxLayout()
         self._count_lbl = QLabel("")
         self._count_lbl.setStyleSheet("color: #888; font-size: 10px;")
-        lv.addWidget(self._count_lbl)
+        count_row.addWidget(self._count_lbl, 1)
+        # View filter only: hides sprites no animation uses (empty "Used by").
+        self._hide_unused_cb = QCheckBox("Hide unused")
+        self._hide_unused_cb.setToolTip(
+            "Hide sprites that no move or other battle animation uses")
+        self._hide_unused_cb.toggled.connect(lambda _c: self._rebuild_grid())
+        count_row.addWidget(self._hide_unused_cb)
+        lv.addLayout(count_row)
 
         self._grid_scroll = QScrollArea()
         self._grid_scroll.setWidgetResizable(True)
@@ -600,6 +638,13 @@ class BattleAnimTab(QWidget):
         lv.addWidget(self._grid_scroll, 1)
         self._grid_scroll.viewport().installEventFilter(
             _GridResizeFilter(self))
+        self._add_sprite_btn = QPushButton("Add Sprite…")
+        self._add_sprite_btn.setToolTip(
+            "Add a new sprite from a picture, or an existing picture with a\n"
+            "new palette. A sprite template then puts it into a move.")
+        self._add_sprite_btn.clicked.connect(self._add_sprite)
+        self._add_sprite_btn.setEnabled(False)
+        lv.addWidget(self._add_sprite_btn)
         splitter.addWidget(left)
 
         # ── CENTER: battle-scene preview + sheet + frame info ──
@@ -688,7 +733,24 @@ class BattleAnimTab(QWidget):
             btn_row.addWidget(b)
         pf.addLayout(btn_row)
         rv.addWidget(self._pal_frame)
-        rv.addStretch(1)
+
+        # Every animation that shows the selected sprite (view only).
+        used_box = QGroupBox("Used by")
+        uv = QVBoxLayout(used_box)
+        self._used_lbl = QLabel("Select a sprite to see which moves use it")
+        self._used_lbl.setStyleSheet("color: #aaa; font-size: 11px;")
+        self._used_lbl.setWordWrap(True)
+        uv.addWidget(self._used_lbl)
+        self._used_list = QListWidget()
+        self._used_list.setStyleSheet(
+            "QListWidget { background: #191919; border: none; }"
+            "QListWidget::item:selected { background: #1565c0; }")
+        self._used_list.setToolTip(
+            "Moves and other battle animations whose script shows this "
+            "sprite.\nDouble-click one to open it in Move Animations.")
+        self._used_list.itemDoubleClicked.connect(self._open_used_anim)
+        uv.addWidget(self._used_list, 1)
+        rv.addWidget(used_box, 1)
         splitter.addWidget(right)
 
         splitter.setSizes([300, 420, 300])
@@ -702,10 +764,12 @@ class BattleAnimTab(QWidget):
         self._grid_refresh_timer.stop()
         self._frame_timer.stop()
         self._project_root = project_root
+        self._anim_engine = None       # each project may carry its own engine
+        self._anim_engine_failed = False
         self._macro_sigs = None        # re-parse opcode signatures for this project
+        self._task_results.clear()
         self._argconst_cache = None    # re-parse arg #define constants for this project
-        from core.battle_anim_bg import clear_caches as _clear_bg_caches
-        _clear_bg_caches()             # re-read BG task bodies + INCBINs from disk
+        self._forget_backgrounds()
         # Cry moves play the selected mon's cry from sound/.../cries/<slug>.wav —
         # make sure the shared cry player knows this project (the Pokemon tab
         # sets it too, but the user may reach Battle Anims first).
@@ -738,35 +802,13 @@ class BattleAnimTab(QWidget):
         self._frame_idx = 0
         self._move_current = None
         self._branch_choice = 0
+        self._sprite_usage = None
+        self._unused_explainer = None
         if hasattr(self, "_variant_row"):
             self._variant_row.setVisible(False)
 
         # Parse model.
-        try:
-            sprites = parse_battle_anim_sprites(project_root)
-        except Exception:
-            sprites = []
-        self._sprites = {s.tag: s for s in sprites}
-        self._order = [s.tag for s in sorted(
-            sprites, key=lambda s: (s.display_name.lower(), s.tag))]
-
-        # Exact per-frame sizes resolved from sprite templates (OAM).
-        try:
-            self._frame_sizes = parse_anim_frame_sizes(project_root)
-        except Exception:
-            self._frame_sizes = {}
-
-        # Group sprites that SHARE an image (same gfx symbol = same PNG).
-        # Replacing the image of one hits them all; the detail panel
-        # surfaces the group + lets the user hop between them.
-        groups: Dict[str, List[str]] = defaultdict(list)
-        for s in sprites:
-            groups[s.gfx_symbol].append(s.tag)
-        # Sort each group's tags by display name for stable hop links.
-        self._gfx_groups = {
-            g: sorted(tags, key=lambda t: self._sprites[t].display_name.lower())
-            for g, tags in groups.items()
-        }
+        self._parse_sprites()
 
         # Parse move-animation table + scripts + the project's move names,
         # and hold the raw script file text for in-place edits.
@@ -787,7 +829,9 @@ class BattleAnimTab(QWidget):
             self._move_names = parse_move_names(project_root)
             self._sound_effects = parse_sound_effects(project_root)
             self._scripts_text = self._read_scripts_text(project_root)
+            self._scripts_on_disk = self._scripts_text
             self._template_tags = parse_template_tags(project_root)
+            self._template_pal_tags = parse_template_palette_tags(project_root)
             self._tpl_callbacks = parse_template_callbacks(project_root)
             self._callback_arch = classify_anim_callbacks(project_root)
             # Substitute doll asset paths/pixmaps are project-specific — re-parse
@@ -806,7 +850,9 @@ class BattleAnimTab(QWidget):
         except Exception:
             self._move_table, self._scripts, self._move_names = [], {}, {}
             self._sound_effects, self._scripts_text = [], ""
+            self._scripts_on_disk = ""
             self._template_tags = {}
+            self._template_pal_tags = {}
             self._tpl_callbacks = {}
             self._callback_arch = {}
             self._anim_tables = {}
@@ -824,6 +870,7 @@ class BattleAnimTab(QWidget):
         self._info_lbl.setText("")
         self._shared_lbl.setVisible(False)
         self._shared_lbl.clear()
+        self._show_sprite_usage(None)
         self._frame_lbl.setText("Select a sprite")
         self._preview.set_anim_pixmap(None)
         for b in (self._imp_png_btn, self._imp_manual_btn, self._imp_pal_btn,
@@ -835,6 +882,9 @@ class BattleAnimTab(QWidget):
             self._rebuild_grid()
         finally:
             self._loading = False
+
+        self._backgrounds_panel.load(project_root)
+        self._templates_panel.load(project_root)
 
         # Reset + rebuild the Move Animations sub-tab.
         self._stop_play_move()
@@ -870,6 +920,118 @@ class BattleAnimTab(QWidget):
         # preview so real battle sprites sit behind the animation.
         self._populate_ref_combos()
 
+    def _parse_sprites(self):
+        """Read the project's sprites, their frame sizes and shared pictures."""
+        root = self._project_root or ""
+        try:
+            sprites = parse_battle_anim_sprites(root)
+        except Exception:
+            sprites = []
+        self._sprites = {s.tag: s for s in sprites}
+        self._order = [s.tag for s in sorted(
+            sprites, key=lambda s: (s.display_name.lower(), s.tag))]
+
+        # Exact per-frame sizes resolved from sprite templates (OAM).
+        try:
+            self._frame_sizes = parse_anim_frame_sizes(root)
+        except Exception:
+            self._frame_sizes = {}
+
+        # Group sprites that SHARE an image (same gfx symbol = same PNG).
+        # Replacing the image of one hits them all; the detail panel
+        # surfaces the group + lets the user hop between them.
+        groups: Dict[str, List[str]] = defaultdict(list)
+        for s in sprites:
+            groups[s.gfx_symbol].append(s.tag)
+        # Sort each group's tags by display name for stable hop links.
+        self._gfx_groups = {
+            g: sorted(tags, key=lambda t: self._sprites[t].display_name.lower())
+            for g, tags in groups.items()
+        }
+        self._add_sprite_btn.setEnabled(bool(sprites))
+
+    def _forget_backgrounds(self):
+        """Drop everything read about backgrounds, so it is read again."""
+        from core.battle_anim_bg import clear_caches
+        clear_caches()
+        self._bg_id_map = None
+        self._bg_pix_cache.clear()
+
+    # ── adding art ───────────────────────────────────────────────────
+    # New art is written at once (see core/battle_anim_assets.py). What the tab
+    # shows is then read again, but unsaved palette and timeline edits stay.
+
+    def _add_sprite(self):
+        dlg = AddSpriteDialog(self._project_root, self._sprite_tags(),
+                              self._current or "", self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._take_new_art()
+            self._select_sprite_by_tag(dlg.plan.name)
+
+    def _add_background(self, current: str):
+        dlg = AddBackgroundDialog(
+            self._project_root, list(parse_backgrounds(self._project_root)),
+            current, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._take_new_art()
+            self._backgrounds_panel.load(self._project_root, dlg.plan.name)
+
+    def _add_template(self, current: str):
+        dlg = AddTemplateDialog(self._project_root, self._sprite_tags(),
+                                current, self)
+        if dlg.exec() == QDialog.DialogCode.Accepted:
+            self._take_new_art()
+            self._templates_panel.load(self._project_root, dlg.plan.name)
+
+    def _sprite_tags(self) -> List[str]:
+        return sorted(self._sprites)
+
+    def _take_new_art(self):
+        root = self._project_root
+        self._parse_sprites()
+        self._tag_by_value = self._parse_tag_values(root)
+        self._template_tags = parse_template_tags(root)
+        self._template_pal_tags = parse_template_palette_tags(root)
+        self._tpl_callbacks = parse_template_callbacks(root)
+        self._sprite_usage = None          # new templates can name sprites
+        self._unused_explainer = None
+        self._anim_engine = None           # it learns new templates on loading
+        self._anim_engine_failed = False
+        self._forget_backgrounds()
+        self._backgrounds_panel.load(root, self._backgrounds_panel.current())
+        self._templates_panel.load(root, self._templates_panel.current())
+        self._loading = True
+        try:
+            self._rebuild_grid()
+        finally:
+            self._loading = False
+
+    def _template_pixmap(self, tile_tag: str,
+                         palette_tag: str) -> Optional[QPixmap]:
+        """A template's picture in its own colours, whole sheet."""
+        sprite = self._sprites.get(tile_tag)
+        if sprite is None or not sprite.png_exists:
+            return None
+        return load_sprite_pixmap(
+            sprite.png_path, self._colours_for(tile_tag, palette_tag))
+
+    def _colours_for(self, tile_tag: str, palette_tag: str) -> List[Color]:
+        """The palette a template draws the sheet *tile_tag* in: that of
+        *palette_tag*, or the sheet's own when that is no sheet of this project."""
+        return self._palette_for(
+            self._sprites.get(palette_tag) or self._sprites[tile_tag])
+
+    def _bake_play_frames(self, tile_tag: str, palette_tag: str):
+        """Slice a sheet once per playback and per set of colours. Returns the
+        key its frames are cached under."""
+        key = (tile_tag, palette_tag if palette_tag in self._sprites else tile_tag)
+        if key not in self._play_frame_cache:
+            sprite = self._sprites.get(tile_tag)
+            self._play_frame_cache[key] = (
+                self._slice_frames(sprite, self._colours_for(*key))
+                if sprite and sprite.png_exists else []) or []
+        return key
+
     # ── grid ─────────────────────────────────────────────────────────
 
     def _rebuild_grid(self):
@@ -887,7 +1049,14 @@ class BattleAnimTab(QWidget):
             tags = [t for t in tags
                     if needle in self._sprites[t].display_name.lower()
                     or needle in t.lower()]
-        self._count_lbl.setText(f"{len(tags)} sprites")
+        hidden = 0
+        if self._hide_unused_cb.isChecked():
+            usage = self._usage_index()
+            kept = [t for t in tags if usage.get(t)]
+            hidden = len(tags) - len(kept)
+            tags = kept
+        self._count_lbl.setText(f"{len(tags)} sprites" + (
+            f"  ({hidden} unused hidden)" if hidden else ""))
 
         col_count = max(1, (self._grid_scroll.viewport().width() - 20)
                         // (_CARD_W + 6))
@@ -946,10 +1115,12 @@ class BattleAnimTab(QWidget):
         card is guaranteed present, then scrolling to + highlighting it."""
         if tag not in self._sprites:
             return
-        if self._search.text():
+        if self._search.text() or (self._hide_unused_cb.isChecked()
+                                   and not self._usage_index().get(tag)):
             self._loading = True
             try:
                 self._search.clear()
+                self._hide_unused_cb.setChecked(False)
             finally:
                 self._loading = False
             self._rebuild_grid()
@@ -1003,6 +1174,8 @@ class BattleAnimTab(QWidget):
             self._shared_lbl.clear()
             self._shared_lbl.setVisible(False)
 
+        self._show_sprite_usage(tag)
+
         # Sheet view.
         if sprite.png_exists:
             sheet = load_sprite_pixmap(sprite.png_path, pal)
@@ -1053,6 +1226,83 @@ class BattleAnimTab(QWidget):
             return
         self._frame_idx = (self._frame_idx + 1) % len(self._frames)
         self._preview.set_anim_pixmap(self._frames[self._frame_idx])
+
+    # ── "Used by": which animations show a sprite (view only) ─────────
+
+    def _usage_index(self) -> Dict[str, list]:
+        """Sprite tag -> animations that use it, read from the scripts as the
+        tab holds them (unsaved timeline edits included).  Reads only."""
+        if self._sprite_usage is None:
+            try:
+                self._sprite_usage = project_sprite_usage(
+                    self._project_root or "", self._scripts,
+                    self._scripts_text, self._move_table, self._move_names,
+                    self._anim_tables, self._template_tags,
+                    self._template_pal_tags)
+            except Exception:
+                _log.exception("could not work out which animations use "
+                               "which sprite")
+                self._sprite_usage = {}
+        return self._sprite_usage
+
+    def _on_sprites_subtab_shown(self):
+        """Back on Sprites: timeline edits may have changed which sprites
+        are used, so refresh the list and (when filtering) the grid."""
+        if self._hide_unused_cb.isChecked():
+            self._rebuild_grid()
+        self._show_sprite_usage(self._current)
+
+    def _show_sprite_usage(self, tag: Optional[str]):
+        """Fill the "Used by" list for *tag* (None = nothing selected).
+        Showing it changes nothing: no dirty marker, no file."""
+        self._used_list.clear()
+        if not tag or tag not in self._sprites:
+            self._used_lbl.setText("Select a sprite to see which moves use it")
+            return
+        uses = self._usage_index().get(tag, [])
+        text = usage_summary(uses)
+        if not uses:
+            text += "\n\n" + " ".join(self._why_unused(tag))
+        self._used_lbl.setText(text)
+        for use in uses:
+            item = QListWidgetItem(use.text)
+            item.setData(Qt.ItemDataRole.UserRole, (use.category, use.label))
+            item.setToolTip(use.label)
+            self._used_list.addItem(item)
+
+    def _why_unused(self, tag: str) -> List[str]:
+        """Where the project still names a sprite no animation uses, so an
+        empty list can be trusted.  Reads only."""
+        try:
+            if self._unused_explainer is None:
+                self._unused_explainer = project_unused_explainer(
+                    self._project_root or "", self._scripts,
+                    self._scripts_text, self._template_tags,
+                    self._template_pal_tags)
+            return self._unused_explainer.reasons(tag)
+        except Exception:
+            _log.exception("could not work out why %s is unused", tag)
+            return []
+
+    def _open_used_anim(self, item: QListWidgetItem):
+        """Open the double-clicked animation in the Move Animations sub-tab."""
+        data = item.data(Qt.ItemDataRole.UserRole) if item else None
+        if not data:
+            return
+        category, label = data
+        list_name = _USE_CATEGORY_TO_LIST.get(category, "Moves")
+        self._subtabs.setCurrentIndex(1)
+        idx = self._anim_cat_combo.findText(list_name)
+        if idx >= 0 and idx != self._anim_cat_combo.currentIndex():
+            self._anim_cat_combo.setCurrentIndex(idx)   # rebuilds the list
+        if self._move_search.text():
+            self._move_search.clear()                   # rebuilds the list
+        for i in range(self._move_list.count()):
+            it = self._move_list.item(i)
+            if it.data(Qt.ItemDataRole.UserRole) == label:
+                self._move_list.setCurrentItem(it)
+                self._move_list.scrollToItem(it)
+                return
 
     # ── palette resolution + frame slicing ───────────────────────────
 
@@ -1105,6 +1355,24 @@ class BattleAnimTab(QWidget):
             if cols * rows >= 1:
                 return [sheet.copy(c * fw, r * fh, fw, fh)
                         for r in range(rows) for c in range(cols)]
+        # A sheet stored in another shape than the frame (a 16x32 ring kept as a
+        # 32x16 picture): the hardware only sees a row of tiles, so lay the
+        # sheet's tiles out again in the frame's shape.
+        if (fw > 0 and fh > 0 and not (w | h | fw | fh) % 8
+                and w * h >= fw * fh):
+            tiles = [(x, y) for y in range(0, h, 8) for x in range(0, w, 8)]
+            per, wide = fw * fh // 64, fw // 8
+            frames = []
+            for first in range(0, len(tiles) - per + 1, per):
+                pix = QPixmap(fw, fh)
+                pix.fill(Qt.GlobalColor.transparent)
+                painter = QPainter(pix)
+                for i, (x, y) in enumerate(tiles[first:first + per]):
+                    painter.drawPixmap(i % wide * 8, i // wide * 8,
+                                       sheet, x, y, 8, 8)
+                painter.end()
+                frames.append(pix)
+            return frames
         # Fallback: approximate square-frame inference (tag had no
         # resolvable template, or the sheet doesn't divide evenly).
         if w > h and w % h == 0:
@@ -1392,6 +1660,24 @@ class BattleAnimTab(QWidget):
         self._stop_play_move()
         self._populate_timeline(self._move_current)
 
+    def _is_arg_jump_taken(self, task, jump):
+        """Ask the engine which way ``jumpargeq INDEX, VALUE, LABEL`` goes after
+        ``task`` (a createvisualtask command). None when that cannot be told."""
+        engine = self._get_anim_engine()
+        if (engine is None or jump.name != "jumpargeq" or len(jump.args) != 3
+                or not task.args):
+            return None
+        index, value = (self._eval_arg_expr(a) for a in jump.args[:2])
+        if index is None or value is None:
+            return None
+        key = (id(engine), tuple(task.args), index, self._play_direction)
+        if key not in self._task_results:
+            self._task_results[key] = engine.task_result(
+                task.args[0], [self._arg_val(a) for a in task.args[2:]], index,
+                attacker_is_player=(self._play_direction == "player"))
+        result = self._task_results[key]
+        return None if result is None else result == value
+
     def _populate_timeline(self, label: str, select_own_idx: Optional[int] = None):
         """Resolve the move's script into a flat timeline and render it as
         an icon-tagged, colour-coded, depth-indented command list.
@@ -1404,7 +1690,8 @@ class BattleAnimTab(QWidget):
         self._timeline.blockSignals(True)
         self._timeline.clear()
         timeline = resolve_timeline(self._scripts, label, inline_calls=True,
-                                    branch_choice=self._branch_choice)
+                                    branch_choice=self._branch_choice,
+                                    jump_taken=self._is_arg_jump_taken)
         self._cur_timeline = timeline
         name = move_display_name(label, self._move_names)
         n_sound = sum(1 for c in timeline if c.kind == KIND_SOUND)
@@ -1640,18 +1927,12 @@ class BattleAnimTab(QWidget):
         self._tl_edit()
 
     def _edit_delay_dialog(self, cmd) -> Optional[str]:
-        cur = 0
-        if cmd.args:
-            try:
-                cur = int(cmd.args[0], 0)
-            except ValueError:
-                cur = 0
         dlg = QDialog(self)
         dlg.setWindowTitle("Edit Delay")
         form = QFormLayout(dlg)
         spin = QSpinBox()
         spin.setRange(0, 255)
-        spin.setValue(max(0, min(255, cur)))
+        self._show_number(spin, cmd.args[0] if cmd.args else "0")
         spin.setSuffix(" frames")
         spin.wheelEvent = lambda e: e.ignore()
         form.addRow("Wait:", spin)
@@ -1662,7 +1943,7 @@ class BattleAnimTab(QWidget):
         form.addRow(bb)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return None
-        return format_command(cmd.name, [str(spin.value())])
+        return format_command(cmd.name, [self._number_text(spin)])
 
     def _parse_macro_signatures(self) -> Dict[str, List[str]]:
         """{opcode: [param, …]} parsed from the project's battle-anim macro
@@ -1800,16 +2081,39 @@ class BattleAnimTab(QWidget):
         if not os.path.isfile(path):
             return ""
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
-                return f.read()
+            # Bytes that are not UTF-8 and CRLF line endings survive an edit.
+            with open(path, encoding="utf-8", errors="surrogateescape",
+                      newline="") as f:
+                raw = f.read()
         except OSError:
             return ""
+        self._scripts_eol = "\r\n" if "\r\n" in raw else "\n"
+        return raw.replace("\r\n", "\n")
+
+    def reload_move_table(self):
+        """Take in move table rows another tab has just written to the script
+        file. Unsaved timeline edits here are kept, and Save then refuses to
+        write them over the newer file."""
+        if not self._project_root or self._scripts_dirty:
+            return
+        from core.battle_anim_script import scripts_path
+        if not os.path.isfile(scripts_path(self._project_root)):
+            return
+        self._scripts_text = self._read_scripts_text(self._project_root)
+        self._scripts_on_disk = self._scripts_text
+        self._move_table = parse_move_anim_table(self._project_root)
+        self._move_names = parse_move_names(self._project_root)
+        self._reparse_scripts_from_text()
+        self._refresh_anim_entries()
+        self._rebuild_move_list()
 
     def _reparse_scripts_from_text(self):
         """Re-derive the in-memory script model from the (edited) .s text
         so the timeline + move list reflect edits without touching disk."""
         from core.battle_anim_script import parse_scripts_text
         self._scripts = parse_scripts_text(self._scripts_text)
+        self._sprite_usage = None
+        self._unused_explainer = None
 
     # ── whole-move playback ───────────────────────────────────────────
     # Walks the resolved timeline by delay counts at 60 fps (1 tick ≈ 1 GBA
@@ -1831,14 +2135,59 @@ class BattleAnimTab(QWidget):
         if self._anim_engine_failed:
             return None
         try:
-            from core.battle_anim_engine import AnimEngine
-            self._anim_engine = AnimEngine()
-            _log.debug("native anim engine loaded")
+            from core.battle_anim_engine import load_engine
+            self._anim_engine = load_engine(self._project_root)
+            _log.debug("native anim engine loaded: %s", self._anim_engine.wasm_path)
             return self._anim_engine
         except Exception as e:
             _log.warning("native anim engine unavailable (%s) — using VM fallback", e)
             self._anim_engine_failed = True
             return None
+
+    def _show_engine_gaps(self, engine, ops):
+        """Say which of the move's effects the preview cannot draw, so a missing
+        effect is not mistaken for a broken script."""
+        notes = []
+        if engine.project_engine_error:
+            notes.append("This project's own preview engine could not start "
+                         "(%s), so the built-in one is used."
+                         % engine.project_engine_error)
+        gaps = engine.unsupported(ops)
+        if gaps:
+            notes.append(
+                "Not shown in this preview: " + ", ".join(gaps[:6])
+                + (" and %d more" % (len(gaps) - 6) if len(gaps) > 6 else "")
+                + ". The preview engine does not include them; the script is "
+                  "unaffected and the game plays them if they exist in its code.")
+        if notes:
+            self._move_prev_lbl.setText("  ".join(notes))
+
+    def _anim_has_one_battler(self) -> bool:
+        """Is the selected animation's target the mon that plays it?"""
+        category = self._anim_cat_combo.currentText()
+        if category == "Status Conditions":
+            return True
+        return category == "Moves" and move_targets_only_its_user(
+            self._project_root, self._move_current)
+
+    @staticmethod
+    def _sound_task_ops(func, args) -> list:
+        """What a SoundTask_* means to the preview, whichever command starts it
+        (createvisualtask or createsoundtask). It draws nothing, but:
+          • a cry (PlayDoubleCry / PlayCryHighPitch / …) plays the selected
+            mon's cry (every cry move plays the ATTACKER's);
+          • WaitForCry PAUSES the script for the cry; a representative delay
+            keeps the animation's timing;
+          • a task given a sound effect first plays it, once."""
+        if not func.startswith("SoundTask_"):
+            return []
+        if "WaitForCry" in func:
+            return [{"op": "delay", "frames": 40}]
+        if "Cry" in func:
+            return [{"op": "sound", "se": "__CRY__"}]
+        if args and ("PlaySE" in func or str(args[0]).strip().startswith("SE_")):
+            return [{"op": "sound", "se": str(args[0]).strip()}]
+        return []
 
     def _build_engine_ops(self, timeline) -> list:
         """Convert the resolved timeline into the engine's op list (the same
@@ -1858,20 +2207,9 @@ class BattleAnimTab(QWidget):
                     args = [self._arg_val(a) for a in vt.args]
                     ops.append({"op": "createvisualtask", "func": vt.addr,
                                 "args": args})
-                    # Sound tasks (createvisualtask SoundTask_*) have no VISUAL in
-                    # the engine, but several still matter to the preview:
-                    #   • cry play (PlayDoubleCry / PlayCryHighPitch / …) → play the
-                    #     selected mon's cry (every cry move plays the ATTACKER's).
-                    #   • WaitForCry → the script PAUSES for the cry to finish; emit a
-                    #     representative delay so the animation's timing holds.
-                    #   • PlaySE#WithPanning → play that SE (its arg0).
-                    if vt.addr.startswith("SoundTask_"):
-                        if "WaitForCry" in vt.addr:
-                            ops.append({"op": "delay", "frames": 40})
-                        elif "Cry" in vt.addr:
-                            ops.append({"op": "sound", "se": "__CRY__"})
-                        elif "PlaySE" in vt.addr and vt.args:
-                            ops.append({"op": "sound", "se": str(vt.args[0])})
+                    ops.extend(self._sound_task_ops(vt.addr, vt.args))
+            elif c.name == "createsoundtask" and c.args:
+                ops.extend(self._sound_task_ops(c.args[0], c.args[1:]))
             elif c.name in ("monbg", "monbg_static") and c.args:
                 # Copy a battler's mon to a BG layer (Acid Armor / Dragon Dance /
                 # Mimic / wall moves). The engine sets gBattle_BGn_X + bgCopy so a
@@ -1880,6 +2218,14 @@ class BattleAnimTab(QWidget):
                       "ANIM_ATK_PARTNER": 2, "ANIM_DEF_PARTNER": 3}
                 ops.append({"op": "monbg",
                             "arg": _m.get(str(c.args[0]).strip(), 0)})
+            elif c.name in ("loadspritegfx", "unloadspritegfx") and c.args:
+                tag = self._arg_val(c.args[0])
+                if tag:
+                    ops.append({"op": ("loadgfx" if c.name == "loadspritegfx"
+                                       else "unloadgfx"), "tag": tag})
+            elif c.name == "setarg" and len(c.args) >= 2:
+                ops.append({"op": "setarg", "index": self._int_or(c.args[0]),
+                            "value": self._arg_val(c.args[1])})
             elif c.name == "delay":
                 ops.append({"op": "delay",
                             "frames": self._int_or(c.args[0]) if c.args else 1})
@@ -2221,12 +2567,13 @@ class BattleAnimTab(QWidget):
         return out
 
     def _anim_bg_scroll_layer(self):
-        """The per-frame (x,y) scroll list the anim background actually RIDES — the
-        BG layer that MOVES most across the move (Surf rides BG1; Seismic Toss /
-        Cosmic Power ride BG3 via AnimTask_MoveSeismicTossBg / the cosmic task;
-        palette-only bgs like psychic move on no layer → fall back to BG1's static
-        value). Engine-driven: picks the animating layer, no per-move/layer table.
-        Cached per play."""
+        """The per-frame (x,y) scroll list the anim background actually RIDES.
+        A script's fadetobg / changebg always draws on BG3 (LoadMoveBg), so BG1 and
+        BG2 say nothing about it: monbg parks a mon copy there and moves them. A
+        background a TASK loads can use any layer (Surf rides BG1): take the one
+        that MOVES most across the move. Cached per play."""
+        if not self._engine_bg_from_task and getattr(self, "_engine_bg3scroll", None):
+            return self._engine_bg3scroll
         cached = getattr(self, "_anim_bg_layer_cache", None)
         if cached is not None:
             return cached
@@ -2396,9 +2743,9 @@ class BattleAnimTab(QWidget):
         (for split-PNG sprites: ice, spark, mud_sand, …). ``tile_num`` is the
         frame's start tile (the engine's frame-relative tileNum); the OAM
         (shape,size) gives the frame's tile dimensions. Slot 0 is transparent.
-        Cached per (tag, tile, shape, size, flip)."""
+        Cached per (tag, tile, shape, size, flip, colours)."""
         key = (sprite.tag, int(tile_num), int(shape), int(size),
-               bool(hflip), bool(vflip))
+               bool(hflip), bool(vflip), tuple(map(tuple, palette or [])))
         cached = self._tiles_frame_cache.get(key)
         if cached is not None:
             return cached or None
@@ -2939,6 +3286,9 @@ class BattleAnimTab(QWidget):
                     if not tag:                       # task-spawned → map by tileTag
                         tag = getattr(self, "_tag_by_value", {}).get(
                             s.get("tileTag", -1), "")
+                    pal_tag = (self._template_pal_tags.get(name, "") if name
+                               else "") or getattr(self, "_tag_by_value", {}).get(
+                                   s.get("paletteTag", -1), "")
                     # Multi-OAM SUBSPRITE (frozen ice cube = 4 pieces): assemble
                     # every piece from the sprite's .4bpp at (tileNum + tileOffset)
                     # with the piece's own shape/size, placed at the piece's offset
@@ -2948,8 +3298,7 @@ class BattleAnimTab(QWidget):
                     if subs and tag:
                         sprite = self._sprites.get(tag)
                         if sprite is not None:
-                            pal = (self._palettes.get(tag)
-                                   or self._palette_for(sprite))
+                            pal = self._colours_for(tag, pal_tag)
                             rx, ry = s["x"] + s["x2"], s["y"] + s["y2"]
                             cf = s.get("blendCoeff", 0)
                             col = s.get("blendColor", 0)
@@ -2974,13 +3323,14 @@ class BattleAnimTab(QWidget):
                             if a < 16:
                                 painter.setOpacity(1.0)
                         continue
-                    frames = self._play_frame_cache.get(tag)
+                    look = self._bake_play_frames(tag, pal_tag)
+                    frames = self._play_frame_cache[look]
                     if frames:
                         fw, fh = self._frame_sizes.get(tag, (0, 0))
                         tpf = max(1, (fw // 8) * (fh // 8)) if (fw and fh) else 1
                         fi = s["tileNum"] // tpf
                         fi = max(0, min(fi, len(frames) - 1))
-                        pix = self._play_frame_pix(tag, fi, bool(s["hFlip"]),
+                        pix = self._play_frame_pix(look, fi, bool(s["hFlip"]),
                                                    bool(s["vFlip"]))
                     else:
                         # No PNG sheet — render from the combined .4bpp tile stream.
@@ -2990,7 +3340,7 @@ class BattleAnimTab(QWidget):
                         sprite = self._sprites.get(tag)
                         if sprite is None:
                             continue
-                        pal = self._palettes.get(tag) or self._palette_for(sprite)
+                        pal = self._colours_for(tag, pal_tag)
                         pix = self._render_4bpp_frame(
                             sprite, pal, s["tileNum"], s["shape"], s["size"],
                             bool(s["hFlip"]), bool(s["vFlip"]))
@@ -3074,13 +3424,9 @@ class BattleAnimTab(QWidget):
                 cs = parse_createsprite(cmd)
                 if cs:
                     tag = self._template_tags.get(cs.template, "")
-                    if tag and tag not in self._play_frame_cache:
-                        sprite = self._sprites.get(tag)
-                        if sprite and sprite.png_exists:
-                            frames = self._slice_frames(
-                                sprite, self._palette_for(sprite))
-                            if frames:
-                                self._play_frame_cache[tag] = frames
+                    if tag:
+                        self._bake_play_frames(
+                            tag, self._template_pal_tags.get(cs.template, ""))
         _log.debug("PLAY '%s': %d createsprite rows, frame-cache tags=%s",
                    self._move_current,
                    sum(1 for c in timeline if c.name == "createsprite"),
@@ -3136,6 +3482,7 @@ class BattleAnimTab(QWidget):
             self._engine_monfx = []         # (mosaic 0-15, swapped) per frame — Transform
             self._xform_pix_cache = {}      # morph-target pixmap per side, per play
             bg_id = self._detect_move_bg(timeline)
+            self._engine_bg_from_task = bool(bg_id and bg_id.startswith("task:"))
             self._engine_bg_pix = None      # assembled AFTER play (BG size known)
             self._bg_indexed = None
             self._bg_pal_pixcache = {}
@@ -3149,6 +3496,7 @@ class BattleAnimTab(QWidget):
                                        if bg_id else (None, None))
             try:
                 ops = self._build_engine_ops(timeline)
+                self._show_engine_gaps(engine, ops)
                 self._engine_frames = engine.play_timeline(
                     ops, attacker_is_player=(self._play_direction == "player"),
                     sounds_out=self._engine_sounds,
@@ -3168,10 +3516,9 @@ class BattleAnimTab(QWidget):
                     # avoids mis-painting BG backdrops like Curse's black bg.)
                     # Status-condition anims target a SINGLE battler (the affected
                     # mon = attacker = target, per LaunchStatusAnimation), so their
-                    # effects land on the selected mon, not the opposite one.
-                    single_battler=(getattr(self, "_anim_cat_combo", None) is not None
-                                    and self._anim_cat_combo.currentText()
-                                    == "Status Conditions"))
+                    # effects land on the selected mon, not the opposite one. A
+                    # move aimed at its own user is launched the same way.
+                    single_battler=self._anim_has_one_battler())
             except Exception:
                 _log.exception("engine play_timeline failed; falling back to VM")
                 self._engine_frames = []
@@ -3590,7 +3937,9 @@ class BattleAnimTab(QWidget):
         if not tag:
             _log.debug("spawn SKIP: %s has no ANIM_TAG", cs.template)
             return
-        if tag not in self._play_frame_cache:
+        tag = self._bake_play_frames(
+            tag, self._template_pal_tags.get(cs.template, ""))
+        if not self._play_frame_cache[tag]:
             _log.debug("spawn SKIP: %s tag=%s NOT in frame cache (no png?)",
                        cs.template, tag)
             return
@@ -3652,7 +4001,7 @@ class BattleAnimTab(QWidget):
         from PyQt6.QtGui import QTransform
         return pix.transformed(QTransform().scale(-1, 1))
 
-    def _play_frame_pix(self, tag: str, idx: int, hflip: bool, vflip: bool):
+    def _play_frame_pix(self, tag: tuple, idx: int, hflip: bool, vflip: bool):
         """Return the cached frame pixmap for a tag, mirrored horizontally
         and/or vertically as requested.  Each (tag, hflip, vflip) variant is
         baked ONCE and cached — re-creating ~25 ``transformed()`` pixmaps
@@ -3664,7 +4013,7 @@ class BattleAnimTab(QWidget):
         idx = max(0, min(idx, len(frames) - 1))
         if not hflip and not vflip:
             return frames[idx]
-        key = (tag, hflip, vflip)
+        key = tag + (hflip, vflip)
         fc = self._play_flip_cache.get(key)
         if fc is None:
             from PyQt6.QtGui import QTransform
@@ -3717,6 +4066,29 @@ class BattleAnimTab(QWidget):
                                            P.CANVAS_H // 2)
 
     # ── layered composite preview ─────────────────────────────────────
+
+    @staticmethod
+    def _show_number(spin: QSpinBox, text: str) -> None:
+        """Show a command's number exactly. A value outside the box's range
+        widens it; a name or expression is shown as it is written."""
+        text = str(text).strip()
+        try:
+            value = int(text, 0)
+        except ValueError:
+            spin.setMinimum(spin.minimum() - 1)
+            spin.setSpecialValueText(text)
+            value = spin.minimum()
+        spin.setRange(min(spin.minimum(), value), max(spin.maximum(), value))
+        spin.setValue(value)
+        spin.setProperty("source_text", text)
+        spin.setProperty("source_value", value)
+
+    @staticmethod
+    def _number_text(spin: QSpinBox) -> str:
+        """What to write for *spin*: the original text while it is unchanged."""
+        if spin.property("source_value") == spin.value():
+            return spin.property("source_text")
+        return str(spin.value())
 
     @staticmethod
     def _int_or(s, default=0):
@@ -3831,8 +4203,18 @@ class BattleAnimTab(QWidget):
         import os, re
         cm = dict(_ANIM_ARG_CONSTS)
         root = self._project_root or ""
-        for rel in ("include/constants/battle.h",
-                    "include/constants/battle_anim.h"):
+        headers = ["include/constants/battle.h",
+                   "include/constants/battle_anim.h"]
+        try:      # and whatever else the project's own scripts include
+            with open(os.path.join(root, "data", "battle_anim_scripts.s"),
+                      encoding="utf-8", errors="replace") as fh:
+                for name in re.findall(r'^\s*#include\s+"(constants/[\w./]+)"',
+                                       fh.read(), re.MULTILINE):
+                    if "include/" + name not in headers:
+                        headers.append("include/" + name)
+        except OSError:
+            pass
+        for rel in headers:
             try:
                 txt = open(os.path.join(root, *rel.split("/")),
                            encoding="utf-8", errors="replace").read()
@@ -3891,9 +4273,16 @@ class BattleAnimTab(QWidget):
     def _on_direction_changed(self):
         """Player/Enemy direction toggle: rebuild the composite + restart playback."""
         self._play_direction = "player" if self._dir_player_rb.isChecked() else "enemy"
-        if self._playing:
-            # Restart so the pre-baked positions use the new direction.
+        was_playing = self._playing
+        if was_playing:
             self._stop_play_move()
+        if self._move_current:
+            # A script may take another branch for the other side.
+            row = self._timeline.currentRow()
+            self._populate_timeline(self._move_current)
+            self._timeline.setCurrentRow(min(row, self._timeline.count() - 1))
+        if was_playing:
+            # Restart so the pre-baked positions use the new direction.
             self._start_play_move()
         else:
             self._update_move_composite()
@@ -3995,18 +4384,12 @@ class BattleAnimTab(QWidget):
         pos = (tgt[0] + xdir * (arg(0) + ex), tgt[1] + arg(1) + ey)
         return (MOTION_UNKNOWN, pos, pos, 0, True, False)
 
-    def _first_frame_for_tag(self, tag: str) -> Optional[QPixmap]:
+    def _frame_for_tag(self, tag: str, palette_tag: str,
+                       idx: int = 0) -> Optional[QPixmap]:
         sprite = self._sprites.get(tag)
         if not sprite or not sprite.png_exists:
             return None
-        frames = self._slice_frames(sprite, self._palette_for(sprite))
-        return frames[0] if frames else None
-
-    def _frame_for_tag(self, tag: str, idx: int) -> Optional[QPixmap]:
-        sprite = self._sprites.get(tag)
-        if not sprite or not sprite.png_exists:
-            return None
-        frames = self._slice_frames(sprite, self._palette_for(sprite))
+        frames = self._slice_frames(sprite, self._colours_for(tag, palette_tag))
         if not frames:
             return None
         return frames[max(0, min(idx, len(frames) - 1))]
@@ -4221,7 +4604,6 @@ class BattleAnimTab(QWidget):
         place), layered by subpriority.  Invisible utility sprites (palette
         fades, mon-movers) are skipped; visual tasks are counted in the
         caption since they animate the mon directly and aren't drawn here."""
-        from PyQt6.QtGui import QPainter
         timeline = self._cur_timeline
         through = self._timeline.currentRow()
         if through < 0:
@@ -4239,15 +4621,16 @@ class BattleAnimTab(QWidget):
             if not cs:
                 continue
             tag = self._template_tags.get(cs.template, "")
+            pal_tag = self._template_pal_tags.get(cs.template, "")
             arch, start, end, dur, vis, flip = self._layer_geometry(cs)
             if not vis:
                 n_hidden += 1
                 continue
             # Selected row uses the scrubbed frame; others frame 0.
             if i == through and tag and tag == self._layer_tag:
-                pix = self._frame_for_tag(tag, self._layer_idx)
+                pix = self._frame_for_tag(tag, pal_tag, self._layer_idx)
             else:
-                pix = self._first_frame_for_tag(tag)
+                pix = self._frame_for_tag(tag, pal_tag)
             if pix is None:
                 continue
             pix = self._apply_flip(pix, flip)
@@ -4467,7 +4850,7 @@ class BattleAnimTab(QWidget):
             args = [a.strip() for a in cs_args.text().split(",") if a.strip()]
             return format_createsprite(CreateSpriteCmd(
                 template=tpl, battler=cs_battler.currentText().strip(),
-                subpriority=str(cs_subpri.value()), args=args))
+                subpriority=self._number_text(cs_subpri), args=args))
         add_panel("createsprite", cs_w, cs_get)
 
         # — loadspritegfx / unloadspritegfx (shared tag picker) —
@@ -4508,7 +4891,7 @@ class BattleAnimTab(QWidget):
             from core.battle_anim_script import CreateVisualTaskCmd
             args = [a.strip() for a in vt_args.text().split(",") if a.strip()]
             return format_createvisualtask(CreateVisualTaskCmd(
-                addr=addr, priority=str(vt_pri.value()), args=args))
+                addr=addr, priority=self._number_text(vt_pri), args=args))
         add_panel("createvisualtask", vt_w, vt_get)
 
         # — no-field control opcodes —
@@ -4568,12 +4951,10 @@ class BattleAnimTab(QWidget):
                         cs_tpl.setCurrentIndex(i)
                     else:
                         cs_tpl.setEditText(cs.template)
-                    j = cs_battler.findText(cs.battler)
-                    if j >= 0:
-                        cs_battler.setCurrentIndex(j)
-                    else:
-                        cs_battler.setEditText(cs.battler)
-                    cs_subpri.setValue(self._int_or(cs.subpriority, 2))
+                    if cs_battler.findText(cs.battler) < 0:
+                        cs_battler.addItem(cs.battler)   # the project's own
+                    cs_battler.setCurrentText(cs.battler)
+                    self._show_number(cs_subpri, cs.subpriority)
                     cs_args.setText(", ".join(cs.args))
             elif op in ("loadspritegfx", "unloadspritegfx"):
                 combo = lg_combo if op == "loadspritegfx" else ug_combo
@@ -4587,7 +4968,7 @@ class BattleAnimTab(QWidget):
                 t = parse_createvisualtask(cmd)
                 if t:
                     vt_addr.setText(t.addr)
-                    vt_pri.setValue(self._int_or(t.priority, 2))
+                    self._show_number(vt_pri, t.priority)
                     vt_args.setText(", ".join(t.args))
             elif op == "delay":
                 pass  # handled by the dedicated dialog on accept
@@ -4650,8 +5031,19 @@ class BattleAnimTab(QWidget):
             try:
                 from core.battle_anim_script import scripts_path
                 path = scripts_path(self._project_root)
-                with open(path, "w", encoding="utf-8", newline="\n") as f:
+                if self._read_scripts_text(self._project_root) != self._scripts_on_disk:
+                    # This writes the whole file, so it would undo whatever
+                    # changed the file since it was read.
+                    raise RuntimeError(
+                        "the file was changed by something else since it was "
+                        "loaded, so it was left alone. Your timeline edits are "
+                        "kept here but not saved; press F5 to load the newer "
+                        "file, then make them again")
+                with open(path, "w", encoding="utf-8",
+                          errors="surrogateescape",
+                          newline=self._scripts_eol) as f:
                     f.write(self._scripts_text)
+                self._scripts_on_disk = self._scripts_text
                 self._scripts_dirty = False
                 # Clear per-move amber markers + refresh the live header.
                 self._dirty_moves.clear()

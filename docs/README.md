@@ -82,13 +82,15 @@ National and Regional Dex editors. Add, remove, and reorder entries. Each entry 
 
 ### Moves
 
-Searchable and filterable move list. Detail editor includes: display name, power, accuracy, PP, type (color-coded), category (Physical/Special/Status with Gen 3 auto-calculation), target, effect description with per-line character limits (42 chars x 3 lines), and move flags.
+Searchable and filterable move list. Detail editor includes: display name, power, accuracy, PP, type (color-coded), category (Physical/Special/Status with Gen 3 auto-calculation), target, effect description with per-line character limits (42 chars x 3 lines), and move flags. The flags, targets, effects and name length offered are the ones your project defines, and a project that gives each move its own category gets a category dropdown. Changing a move's animation here is saved to the project's animation table.
 
 ![Moves](moves.png)
 
 ### Items
 
 Searchable item list with a detail editor for each entry: constant name, display name, price, pocket type, item type, hold effect, field/battle use functions, description, and auto-resolved icon previews. Includes an **editable icon picker** -- change which sprite an item displays by picking from a dropdown of all available icons with thumbnails. Changes are saved to `item_icon_table.h`. An **"Open Icon in Folder"** button opens the current icon's PNG in your OS file manager for easy editing.
+
+If the project has the move Fling and keeps a throw power for each item in a source table, a **Fling Power** box appears under the hold effect. Projects without such a table do not see it.
 
 The **Rename…** button renames the selected item in one step: its in-game name, its constant, or both. The dialog opens showing the current name and constant, and only the box you edit changes — fixing a name's capitalisation (`POTION` to `Potion`) leaves the constant alone. A constant rename is staged and applied to every reference in the project on Save, and the item keeps its place in the item table; until then the list shows the old constant, and opening Rename on the item again lets you cancel the staged rename without losing other unsaved edits. Pokémon, moves, abilities and trainers are renamed the same way.
 
@@ -101,7 +103,8 @@ Searchable ability browser with detail panel:
 - Display name (12-char limit with counter), constant name (read-only, renamed via Rename button), description (52-char limit with overflow highlighting)
 - **Visual Battle Effect Editor** -- Pick a category (Status Immunity, Contact Status, Type Absorb, Weather, Stat Boost, Intimidate, Contact Recoil, Pinch Type Boost, Type Immunity, Weather Recovery, Type Trap, Crit Prevention) and configure parameters. Shows live C code preview. Writes real C code to the correct source files on save.
 - **Visual Field Effect Editor** -- Pick a category (Encounter Rate, Type Encounters, Pickup, Guaranteed Escape, Faster Hatching, Nature Sync, Gender Attract) and configure parameters.
-- Species usage table with double-click cross-navigation to Pokemon tab
+- Both effect boxes also show which routines of your project use the ability, or say that none does. A constant with a name and description but no code behind it has no effect in the game, and this is where you see that.
+- Species usage table (primary, secondary and, on projects that have them, innate slots) with double-click cross-navigation to Pokemon tab
 - Add, duplicate, rename, and delete abilities
 
 ![Abilities](abilities.png)
@@ -143,15 +146,21 @@ Browse and edit the engine's in-world feedback sprites (exclamation marks, music
 
 ### Battle Animations
 
-Editor for the GBA battle move/effect animations, with two sub-tabs:
+Editor for the GBA battle move/effect animations, with four sub-tabs:
 
 **Sprites:**
 - Browse every battle-animation sprite (the effect graphics moves draw — beams, orbs, impacts, status icons) in a searchable thumbnail grid.
 - Frame preview plus the same drag-to-reorder 16-swatch palette editor used across the app (drop on the leftmost slot to choose the transparent index; the sprite is reindexed on save). Import/export, amber dirty markers, and every edit routed through the shared sprite-palette bus so other tabs stay in sync.
 
+- **Add** brings in a new sprite sheet from a PNG, with its own palette or an existing one.
+
+**Sprite Templates** and **Backgrounds:**
+- See what the project has, and add your own. A template joins a sprite sheet with frames, scaling and a movement from the project's code; a background can be a whole picture, tiles with a map, or a recolour of an existing one.
+- Every Add window lists the files it will change before anything is written. Existing entries are never moved or renumbered.
+
 **Move Animations:**
 - Pick any move and see its animation **script timeline** -- the real `createsprite` / sound / `delay` / task / background opcodes the engine runs, decoded into a readable, **editable** list. Add, insert, delete, and reorder commands, with per-opcode edit dialogs (a sprite-picker for `createsprite`, a sound picker for SFX, generic fields for the rest).
-- **Frame-accurate preview** -- rather than approximating, PorySuite-Z runs the *actual* pokefirered battle-animation engine (compiled to WebAssembly and driven by the project's own sprite and palette data) and renders its OAM output frame by frame. A scrubber steps through the animation and the layered composite shows every active sprite at the selected frame. Covers move animations plus the status / general / special tables, on-mon effects (Dig, Fly, Bulk Up, Acid Armor's distortion, Role Play's silhouette), and full-screen background moves (Surf). If the WebAssembly runtime isn't installed the tab degrades gracefully -- the Setup Wizard offers to add it.
+- **Frame-accurate preview** -- rather than approximating, PorySuite-Z runs the *actual* pokefirered battle-animation engine (compiled to WebAssembly and driven by the project's own sprite and palette data) and renders its OAM output frame by frame. A scrubber steps through the animation and the layered composite shows every active sprite at the selected frame. Covers move animations plus the status / general / special tables, on-mon effects (Dig, Fly, Bulk Up, Acid Armor's distortion, Role Play's silhouette), and full-screen background moves (Surf). Effects a project adds in its own C code are named under the preview when it cannot draw them; `enginehost/build_wasm.sh PROJECT_DIR --install` (needs wasi-sdk) builds a preview engine for that project. If its animation code calls the project's own battle functions, put stand-ins for them in a `.c` file in the project's `porysuite_anim_engine` folder first. If the WebAssembly runtime isn't installed the tab degrades gracefully -- the Setup Wizard offers to add it.
 
 ### Credits
 

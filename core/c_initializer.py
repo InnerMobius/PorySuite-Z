@@ -286,6 +286,60 @@ def c_struct_fields(text: str, open_idx: int, close_idx: int) -> dict:
     return out
 
 
+def _c_struct_spans(text: str) -> list[tuple[int, int]]:
+    """Spans of the ``{...}`` elements of the list initializer *text*."""
+    out = []
+    i, close = 1, c_matching_brace(text, 0)
+    while i < close:
+        j = _c_skip_noncode(text, i)
+        if j == i and text[i] == "{":
+            j = c_matching_brace(text, i) + 1
+            out.append((i, j))
+        i = max(j, i + 1)
+    return out
+
+
+def _c_merge_struct_list(old: str, new: str) -> str:
+    """*new* written over *old*, both ``{ {.a = 1}, {.b = 2} }``: an element
+    that says the same keeps its bytes, and comments between and inside the
+    elements stay. Any other kind of value is simply *new*."""
+    if not (old.startswith("{") and new.startswith("{")):
+        return new
+    olds, news = _c_struct_spans(old), _c_struct_spans(new)
+
+    def members(text, span):
+        fields = c_struct_fields(text, span[0], span[1] - 1)
+        return {n: " ".join(text[f[1]:f[2]].split()) for n, f in fields.items()}
+
+    was, now = [members(old, s) for s in olds], [members(new, s) for s in news]
+    if not olds or not news or not all(was) or not all(now):
+        return new
+    edits = []
+    for (s, e), a, b, (ns, ne) in zip(olds, was, now, news):
+        if a == b:
+            continue
+        if "//" in old[s:e] or "/*" in old[s:e]:
+            head = "[_] = "
+            changed = {n: v for n, v in b.items() if a.get(n) != v}
+            text = c_patch_struct(head + old[s:e], changed, set(a) - set(b))[len(head):]
+        else:
+            text = new[ns:ne]
+        edits.append((s, e, text))
+    for s, e in olds[len(news):]:
+        if old[e:e + 1] == ",":
+            e += 1
+        edits.append((*c_line_span(old, s, e), ""))
+    if len(news) > len(olds):
+        s, e = olds[-1]
+        line = old.rfind("\n", 0, s) + 1
+        gap = old[line - 1:s] if line and not old[line:s].strip() else " "
+        more = ("," + gap).join(new[a:b] for a, b in news[len(olds):])
+        edits.append((e, e, "," + gap + more))
+    for s, e, text in sorted(edits, key=lambda x: (x[0], x[1]), reverse=True):
+        old = old[:s] + text + old[e:]
+    return old
+
+
 def c_patch_struct(entry: str, set_fields: dict, drop=()) -> str:
     """Patch the struct initializer inside one table entry text
     (``[KEY] = { ... },``): values in ``set_fields`` replace the existing
@@ -302,7 +356,8 @@ def c_patch_struct(entry: str, set_fields: dict, drop=()) -> str:
         if name in fields:
             _s, vs, ve, _e = fields[name]
             if entry[vs:ve] != str(value):
-                edits.append((vs, ve, str(value)))
+                value = _c_merge_struct_list(entry[vs:ve], str(value))
+                edits.append((vs, ve, _c_newlines(value, nl)))
     for name in drop:
         if name in fields and name not in set_fields:
             s, e = c_line_span(entry, fields[name][0], fields[name][3])
@@ -324,7 +379,8 @@ def c_patch_struct(entry: str, set_fields: dict, drop=()) -> str:
         else:
             indent = "        "
         line_start = entry.rfind("\n", 0, close_idx) + 1
-        block = "".join(f"{indent}.{n} = {set_fields[n]},{nl}" for n in missing)
+        block = "".join(
+            f"{indent}.{n} = {_c_newlines(str(set_fields[n]), nl)},{nl}" for n in missing)
         if entry[line_start:close_idx].strip():
             edits.append((close_idx, close_idx, nl + block))
         else:

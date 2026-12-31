@@ -266,6 +266,7 @@ _TEMPLATE_RE = re.compile(
     r"struct\s+SpriteTemplate\s+(?P<name>\w+)\s*=\s*\{(?P<body>.*?)\};",
     re.DOTALL)
 _TPL_TILETAG_RE = re.compile(r"\.tileTag\s*=\s*(ANIM_TAG_\w+)")
+_TPL_PALTAG_RE = re.compile(r"\.paletteTag\s*=\s*(ANIM_TAG_\w+)")
 _TPL_OAM_RE = re.compile(r"\.oam\s*=\s*&?(\w+)")
 
 
@@ -323,12 +324,24 @@ def parse_template_tags(project_root: str) -> Dict[str, str]:
     can show the right image for each layer.  Templates whose tileTag is
     not an ANIM_TAG (or has none) are omitted.  Never raises.
     """
+    return _parse_template_tag_field(project_root, _TPL_TILETAG_RE)
+
+
+def parse_template_palette_tags(project_root: str) -> Dict[str, str]:
+    """Map ``{template_symbol: ANIM_TAG_*}`` for the ``.paletteTag``: the sheet
+    whose colours the template is drawn in, usually but not always the sheet
+    its shape comes from.  Never raises.
+    """
+    return _parse_template_tag_field(project_root, _TPL_PALTAG_RE)
+
+
+def _parse_template_tag_field(project_root: str, field_re) -> Dict[str, str]:
     out: Dict[str, str] = {}
     for text in _battle_anim_source_texts(project_root):
         for m in _TEMPLATE_RE.finditer(text):
-            tt = _TPL_TILETAG_RE.search(m.group("body"))
-            if tt:
-                out[m.group("name")] = tt.group(1)
+            tag = field_re.search(m.group("body"))
+            if tag:
+                out[m.group("name")] = tag.group(1)
     return out
 
 

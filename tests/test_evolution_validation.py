@@ -221,7 +221,14 @@ def test_dropdown_restore_uses_find_data(src):
 
 
 def test_limits_are_read_from_the_project_headers(src):
-    assert "#define EVOS_PER_MON" in src, "EVOS_PER_MON must be parsed, not hardcoded"
+    # EVOS_PER_MON is read by core/evolution_capacity.py (behaviour tested in
+    # test_evolution_capacity.py); the window must ask it, never hardcode it.
+    m = re.search(r"\n    def _evos_per_mon\(.*?(?=\n    def )", src, re.S)
+    assert m and "read_capacity(" in m.group(0), (
+        "EVOS_PER_MON must be parsed, not hardcoded")
+    from core import evolution_capacity as ec
+    assert ec.CONSTANT == "EVOS_PER_MON" and ec._DEFINE.search(
+        "#define EVOS_PER_MON 9") is not None
     assert "#define MAX_LEVEL" in src, "MAX_LEVEL must be parsed, not hardcoded"
     assert "def _evos_per_mon" in src
     assert "def _max_level" in src

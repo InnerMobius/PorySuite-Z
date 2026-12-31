@@ -22,6 +22,7 @@ Cards with unsaved edits show an amber border + dot, same as the front tab.
 from __future__ import annotations
 
 import os
+from ui import project_file_dialogs as pfd
 from typing import Dict, List, Optional, Tuple
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
@@ -713,8 +714,9 @@ class TrainerBackSpriteTab(QWidget):
         colors = self._palettes.get(self._current)
         if not colors:
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save .pal", f"{self._current.lower()}.pal", "JASC Palette (*.pal)")
+        path = pfd.get_save_file_name(
+            self, "Save .pal", "trainer_back_pal", f"{self._current.lower()}.pal",
+            "JASC Palette (*.pal)")
         if path:
             write_jasc_pal(path, colors, merge=False)
 

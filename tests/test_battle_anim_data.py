@@ -306,3 +306,15 @@ def test_parse_anim_frame_sizes_resolves_via_template(tmp_path):
     (tmp_path / "src").mkdir(exist_ok=True)
     sizes = mod.parse_anim_frame_sizes(str(tmp_path))
     assert sizes.get("ANIM_TAG_FOO") == (64, 64)
+
+
+def test_a_template_may_take_its_colours_from_another_sheet(tmp_path):
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "battle_anim_rock.c").write_text(
+        "const struct SpriteTemplate gSnowSlideTemplate =\n{\n"
+        "    .tileTag = ANIM_TAG_ROCKS,\n"
+        "    .paletteTag = ANIM_TAG_ICE_CHUNK,\n};\n", encoding="utf-8")
+    root = str(tmp_path)
+    assert mod.parse_template_tags(root) == {"gSnowSlideTemplate": "ANIM_TAG_ROCKS"}
+    assert mod.parse_template_palette_tags(root) == {
+        "gSnowSlideTemplate": "ANIM_TAG_ICE_CHUNK"}

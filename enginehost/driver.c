@@ -123,6 +123,9 @@ struct Snap {
                           * (Swords Dance blade). -1 = not a BG-copied mon. */
     int isDoll;          /* 1 → this mon's graphic was swapped to the substitute doll
                           * (the renderer draws the project's doll PNG over it). */
+    int paletteTag;      /* sprite->template->paletteTag, or -1. A template may
+                          * draw one sheet in another sheet's colours. Added last:
+                          * the host reads engines built without it. */
 };
 static struct Snap sSnap[MAX_SPRITES];
 
@@ -150,7 +153,9 @@ void engine_reset(int attackerIsPlayer, int singleBattler)
     gBattleTypeFlags = 0;
     gBattlersCount = 2;
     gBattlerPositions[0] = 0; gBattlerPositions[1] = 1;
-    gBattlerPositions[2] = 2; gBattlerPositions[3] = 3;
+    /* A single battle has no partners. 0xFF is how the game marks that, and
+     * effects aimed at a partner check it before drawing. */
+    gBattlerPositions[2] = 0xFF; gBattlerPositions[3] = 0xFF;
     gBattlerPartyIndexes[0] = 0; gBattlerPartyIndexes[1] = 0;
 
     /* Player mon at (72,80), enemy at (176,40). Attacker = player or enemy. */
@@ -214,6 +219,66 @@ void engine_set_arg(int i, int value)
         gBattleAnimArgs[i] = (s16)value;
 }
 
+/* What a task left behind for the script's next jump. INT_MIN: no such argument. */
+__attribute__((export_name("engine_get_arg")))
+int engine_get_arg(int i)
+{
+    return (i >= 0 && i < ANIM_ARGS_COUNT) ? gBattleAnimArgs[i] : (-2147483647 - 1);
+}
+
+/* loadspritegfx / unloadspritegfx, palette half only: a script loads a sheet
+ * and then recolours it (AnimTask_BlendParticle) before the first sprite
+ * exists, and the recolour finds its slot by tag. */
+__attribute__((export_name("engine_load_palette")))
+void engine_load_palette(int tag)
+{
+    if (IndexOfSpritePaletteTag((u16)tag) == 0xFF)
+        AllocSpritePalette((u16)tag);
+}
+
+__attribute__((export_name("engine_free_palette")))
+void engine_free_palette(int tag)
+{
+    u8 slot = IndexOfSpritePaletteTag((u16)tag);
+    if (slot != 0xFF)
+        gHostPalBlendCoeff[slot + 16] = 0;   /* a reload brings its own colours */
+    FreeSpritePaletteByTag((u16)tag);
+}
+
+/* Templates the project gained after this engine was built. The host fills them
+ * in (engine_template_addr) from templates the engine does have, with frame
+ * tables of its own in the scratch buffer; their indices follow gHostTemplates'. */
+#define HOST_EXTRA_TEMPLATES 512
+static struct SpriteTemplate sExtraTemplates[HOST_EXTRA_TEMPLATES];
+static u32 sScratch[0x4000];
+
+static const struct SpriteTemplate *HostTemplate(int index)
+{
+    if (index < 0 || index >= gHostTemplateCount + HOST_EXTRA_TEMPLATES)
+        return NULL;
+    if (index < gHostTemplateCount)
+        return gHostTemplates[index];
+    return &sExtraTemplates[index - gHostTemplateCount];
+}
+
+__attribute__((export_name("engine_template_addr")))
+int engine_template_addr(int index)
+{
+    return (int)HostTemplate(index);
+}
+
+__attribute__((export_name("engine_scratch_addr")))
+int engine_scratch_addr(void)
+{
+    return (int)sScratch;
+}
+
+__attribute__((export_name("engine_scratch_size")))
+int engine_scratch_size(void)
+{
+    return sizeof(sScratch);
+}
+
 /* Mirrors Cmd_createsprite: position at the target's coords, run the template's
  * callback every frame. battler selects attacker/target subpriority anchor. */
 __attribute__((export_name("engine_create_sprite")))
@@ -221,7 +286,8 @@ int engine_create_sprite(int tplIndex, int battler, int subpriority)
 {
     u8 id, b;
     int off, sub;
-    if (tplIndex < 0 || tplIndex >= gHostTemplateCount)
+    const struct SpriteTemplate *tpl = HostTemplate(tplIndex);
+    if (tpl == NULL || tpl->callback == NULL)
         return -1;
     /* Decode the createsprite subpriority_offset EXACTLY like Cmd_createsprite:
      * the script's 0..127 value is BIASED — >=64 → +(v-64), else → -v — then
@@ -243,20 +309,17 @@ int engine_create_sprite(int tplIndex, int battler, int subpriority)
      * where AnimProtect reads the tag), so a post-create registration is too
      * late. A registered slot keeps the index valid; the renderer still draws
      * the project palette. */
-    {
-        const struct SpriteTemplate *tpl = gHostTemplates[tplIndex];
-        if (tpl->paletteTag != TAG_NONE
-                && IndexOfSpritePaletteTag(tpl->paletteTag) == 0xFF)
-            AllocSpritePalette(tpl->paletteTag);
-    }
+    if (tpl->paletteTag != TAG_NONE
+            && IndexOfSpritePaletteTag(tpl->paletteTag) == 0xFF)
+        AllocSpritePalette(tpl->paletteTag);
     id = CreateSpriteAndAnimate(
-        gHostTemplates[tplIndex],
+        tpl,
         GetBattlerSpriteCoord(gBattleAnimTarget, BATTLER_COORD_X_2),
         GetBattlerSpriteCoord(gBattleAnimTarget, BATTLER_COORD_Y_PIC_OFFSET),
         (u8)sub);
     if (id < MAX_SPRITES)
     {
-        u8 pal = IndexOfSpritePaletteTag(gHostTemplates[tplIndex]->paletteTag);
+        u8 pal = IndexOfSpritePaletteTag(tpl->paletteTag);
         sSpriteTpl[id] = tplIndex;
         if (pal != 0xFF)
             gSprites[id].oam.paletteNum = pal;
@@ -353,6 +416,7 @@ int engine_snapshot(void)
         o->templateIndex = sSpriteTpl[i];
         o->isMon = sIsMonSprite(i);
         o->tileTag = s->template ? (int)s->template->tileTag : -1;
+        o->paletteTag = s->template ? (int)s->template->paletteTag : -1;
         /* A clone is a copy of the mon's dummy template that is NOT one of the
          * two battler holders (CloneBattlerSpriteWithBlend → Double Team etc.). */
         o->isClone = (s->template == &sMonTemplate && o->isMon < 0) ? 1 : 0;

@@ -125,3 +125,73 @@ def test_template_clashing_with_vanilla_case_is_refused(project):
         aet.apply_battle_effect(project, "status_immunity", "ABILITY_LIMBER",
                                 {"status": "Poison"})
     assert _digest(project) == before
+
+
+def test_an_ability_used_only_as_an_innate_counts_as_used(monkeypatch):
+    """The usage list is also what Delete checks, so an innate that is not in
+    it could be deleted while species still carry it."""
+    tab = atw.AbilitiesTabWidget()
+    data = {c: {"id": i, "name": c[8:], "display_name": c[8:].title(),
+                "description": "Some words."}
+            for i, c in enumerate(["ABILITY_LEVITATE", "ABILITY_LIMBER"], 1)}
+    tab.load_abilities(data, {
+        "SPECIES_ZUBAT": {"name": "Zubat", "innates": ["ABILITY_LEVITATE"],
+                          "abilities": ["ABILITY_NONE", "ABILITY_NONE"]},
+        "SPECIES_DITTO": {"name": "Ditto",
+                          "abilities": ["ABILITY_LIMBER", "ABILITY_LIMBER"]},
+    }, project_root="")
+    assert tab._get_species_usage("ABILITY_LEVITATE") == [
+        ("Zubat", "Innate", "SPECIES_ZUBAT")]
+    told = []
+    monkeypatch.setattr(QMessageBox, "warning",
+                        staticmethod(lambda *a, **k: told.append(a[2])))
+    monkeypatch.setattr(QMessageBox, "question", staticmethod(
+        lambda *a, **k: pytest.fail("offered to delete an ability in use")))
+    for row in range(tab._list.count()):
+        tab._list.setCurrentRow(row)
+        if tab._current_ability == "ABILITY_LEVITATE":
+            break
+    assert "1 innate" in tab._detail.lbl_usage_count.text()
+    assert "11/" in tab._detail.lbl_desc_counter.text()     # counted on load
+    assert not tab._dirty                                   # looking is not editing
+    tab._on_delete()
+    assert told and "Zubat" in told[0] and "ABILITY_LEVITATE" in tab._abilities_data
+
+
+def test_snow_and_unlisted_weathers_are_shown_as_they_are(project):
+    """A project with its own snow, and one weather the tool has no name for."""
+    root = os.path.join(project, "")
+    os.makedirs(root + "include/constants")
+    os.makedirs(root + "data")
+    with open(root + "include/constants/battle.h", "w") as f:
+        f.write("#define B_WEATHER_HAIL (1 << 7)\n#define B_WEATHER_SNOW (1 << 8)\n")
+    with open(root + "data/battle_scripts_1.s", "w") as f:
+        f.write("BattleScript_SnowWarningActivates::\n"
+                "\tprintstring STRINGID_ITSNOWS\n\tend3\n")
+    with open(root + "src/battle_util.c", "a") as f:
+        f.write("""
+void Extra(void)
+{
+    switch (gLastUsedAbility)
+    {
+    case ABILITY_SNOW_WARNING:
+        BattleScriptPushCursorAndCallback(BattleScript_SnowWarningActivates);
+        break;
+    }
+}
+""")
+    before = _digest(project)
+    tab = _tab(project, ["ABILITY_SNOW_WARNING", "ABILITY_DRIZZLE"])
+
+    def weathers():
+        combo = tab._detail._battle_param_combos["weather"]
+        return combo.currentText(), [combo.itemText(i) for i in range(combo.count())]
+
+    _select(tab, "ABILITY_SNOW_WARNING")
+    assert weathers() == ("Snow", ["Rain", "Sandstorm", "Sun", "Snow"])
+    _select(tab, "ABILITY_DRIZZLE")
+    assert weathers()[0] == "Rain"
+    tab._detail._rebuild_battle_params("weather_speed", {"weather": "B_WEATHER_ODD"})
+    assert weathers()[0] == "B_WEATHER_ODD"
+    tab.apply_effect_changes()
+    assert _digest(project) == before

@@ -116,7 +116,10 @@ def test_every_spec_is_drawable():
         assert spec.kind in (ep.MANUAL, ep.ONE_WAY, ep.AUTO), spec.key
         assert spec.title and spec.explanation, spec.key
         if spec.kind == ep.AUTO:
-            assert spec.install is None and spec.remove is None, spec.key
+            # A feature installs it, so the window never offers Install.
+            # It may offer Remove (the window shows it once installed).
+            assert spec.install is None, spec.key
+            assert spec.opens_dialog is None, spec.key
             assert spec.managed_by, spec.key
         else:
             assert spec.install is not None or spec.opens_dialog, spec.key

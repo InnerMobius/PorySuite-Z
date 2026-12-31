@@ -435,6 +435,32 @@ class PokedexOrdersVanillaSmokeTest(unittest.TestCase):
             with open(orders_path, encoding="utf-8") as f:
                 self.assertEqual(f.read(), after)
 
+    @unittest.skipUnless(os.path.isdir(_VANILLA_ROOT),
+                         "vanilla reference tree not present")
+    def test_model_placeholders_add_nothing(self):
+        """The save hands over every dex constant, including the leftover
+        Unown letters FireRed has no dex entry for. An unedited save must not
+        add them to the size arrays."""
+        po = _load_pokedex_orders_module()
+        with tempfile.TemporaryDirectory() as root:
+            for rel in self.REL_FILES:
+                dst = os.path.join(root, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy(os.path.join(_VANILLA_ROOT, rel), dst)
+            orders_path = os.path.join(root, self.REL_FILES[0])
+            with open(orders_path, "rb") as f:
+                before = f.read()
+            sizes = po.parse_dex_entry_sizes(root)
+            consts = po.parse_national_dex_enum(root)
+            natdex = [dict(dex_constant=c, **sizes.get(
+                c, {"height": 0, "weight": 0})) for c in consts]
+            self.assertTrue([c for c in consts if c not in sizes],
+                            "this tree has no placeholder to test with")
+            self.assertEqual(
+                po.regenerate_pokedex_orders(root, natdex=natdex), 3)
+            with open(orders_path, "rb") as f:
+                self.assertEqual(f.read(), before)
+
 
 if __name__ == "__main__":
     unittest.main()

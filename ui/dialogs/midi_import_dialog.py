@@ -24,6 +24,7 @@ Multi-step wizard:
 from __future__ import annotations
 
 import os
+from ui import project_file_dialogs as pfd
 import re
 from typing import Optional
 
@@ -31,7 +32,7 @@ from PyQt6.QtCore import Qt, QSettings, QThread, pyqtSignal
 from PyQt6.QtGui import QFont, QColor
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QLineEdit, QComboBox, QGroupBox, QFormLayout, QFileDialog,
+    QLineEdit, QComboBox, QGroupBox, QFormLayout,
     QTreeWidget, QTreeWidgetItem, QHeaderView, QSpinBox,
     QCheckBox, QProgressBar, QMessageBox, QFrame, QSizePolicy,
     QStackedWidget, QWidget, QTextEdit, QRadioButton, QButtonGroup,
@@ -1364,8 +1365,8 @@ class MidiImportDialog(QDialog):
     # ═══════════════════════════════════════════════════════════════════════
 
     def _browse_midi(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select MIDI File", "",
+        path = pfd.get_open_file_name(
+            self, "Select MIDI File", "midi_import",
             "MIDI Files (*.mid *.midi);;All Files (*)",
         )
         if not path:

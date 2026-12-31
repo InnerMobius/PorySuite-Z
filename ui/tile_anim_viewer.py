@@ -20,6 +20,7 @@ Uses core/tileset_anim_data.py to parse/write animation definitions.
 from __future__ import annotations
 
 import os
+from ui import project_file_dialogs as pfd
 import shutil
 from typing import Dict, List, Optional, Tuple
 
@@ -744,8 +745,8 @@ class _AddAnimDialog(QDialog):
         layout.addWidget(buttons)
 
     def _pick_pngs(self):
-        paths, _ = QFileDialog.getOpenFileNames(
-            self, "Select Frame Images", "",
+        paths = pfd.get_open_file_names(
+            self, "Select Frame Images", "tile_anim_frames",
             "Images (*.png *.bmp);;PNG Images (*.png);;BMP Images (*.bmp)")
         if paths:
             self._png_paths = sorted(paths)

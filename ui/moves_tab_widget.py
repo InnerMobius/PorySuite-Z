@@ -17,11 +17,14 @@ from PyQt6.QtWidgets import (
     QGroupBox, QHBoxLayout, QLabel, QLineEdit,
     QListWidget, QListWidgetItem, QMessageBox,
     QPushButton, QScrollArea, QSizePolicy,
-    QSpinBox, QSplitter, QVBoxLayout, QWidget,
+    QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from ui.dex_description_edit import DexDescriptionEdit
+from ui.move_extra_fields import MoveExtraFields
 
+
+from core.move_enums import MoveEnums, VANILLA_MOVE_NAME_LENGTH
 
 # ── known constants (imported from single source of truth) ────────────────────
 from ui.constants import (
@@ -34,7 +37,9 @@ from ui.constants import (
 
 # _PHYSICAL_TYPES, _SPECIAL_TYPES, _TYPE_COLORS imported from ui.constants
 
-MOVE_NAME_LENGTH = 12  # FireRed max in-game move name length
+def _category_label(const: str) -> str:
+    """DAMAGE_CATEGORY_PHYSICAL -> Physical."""
+    return const.rsplit("CATEGORY_", 1)[-1].replace("_", " ").title()
 
 
 def _gen3_category(move_type: str, power: int) -> str:
@@ -231,7 +236,8 @@ def _card(title: str) -> tuple[QGroupBox, QFormLayout]:
 class NewMoveDialog(QDialog):
     """Dialog for entering a new move's display name and constant."""
 
-    def __init__(self, parent=None, existing_constants: set | None = None):
+    def __init__(self, parent=None, existing_constants: set | None = None,
+                 name_length: int = VANILLA_MOVE_NAME_LENGTH):
         super().__init__(parent)
         self._existing = existing_constants or set()
         self._auto_sync = True
@@ -246,21 +252,21 @@ class NewMoveDialog(QDialog):
 
         # Display name
         self.display_edit = QLineEdit()
-        self.display_edit.setMaxLength(MOVE_NAME_LENGTH)
+        self.display_edit.setMaxLength(name_length)
         self.display_edit.setPlaceholderText("e.g. Shadow Rush")
         self.display_edit.setToolTip(
-            f"The in-game move name (max {MOVE_NAME_LENGTH} characters).\n"
+            f"The in-game move name (max {name_length} characters).\n"
             "The constant below auto-derives from this."
         )
-        counter = QLabel(f"0/{MOVE_NAME_LENGTH}")
+        counter = QLabel(f"0/{name_length}")
         counter.setStyleSheet("color: #888888; font-size: 10px; font-family: 'Courier New';")
 
         def _update_counter(text):
             n = len(text)
-            counter.setText(f"{n}/{MOVE_NAME_LENGTH}")
+            counter.setText(f"{n}/{name_length}")
             counter.setStyleSheet(
                 "color: #cc3333; font-size: 10px; font-family: 'Courier New';"
-                if n >= MOVE_NAME_LENGTH else
+                if n >= name_length else
                 "color: #888888; font-size: 10px; font-family: 'Courier New';"
             )
 
@@ -353,6 +359,23 @@ class NewMoveDialog(QDialog):
 
 # ── MoveDetailPanel ───────────────────────────────────────────────────────────
 
+_CATEGORY_HINT_BY_TYPE = (
+    "Auto-calculated from Type. In Gen 3, all Fire/Water/etc moves are Special; "
+    "Fighting/Normal/etc are Physical.")
+_CATEGORY_HINT_PER_MOVE = (
+    "This project gives every move its own category, whatever its type.")
+
+# Plain-English summaries for the flags every FireRed project has.
+_FLAG_HINTS: dict[str, str] = {
+    "FLAG_MAKES_CONTACT": "The user physically touches the target. Triggers abilities like Static and Rough Skin.",
+    "FLAG_PROTECT_AFFECTED": "This move is blocked if the target uses Protect or Detect.",
+    "FLAG_MAGIC_COAT_AFFECTED": "If the target used Magic Coat, this move bounces back at you.",
+    "FLAG_SNATCH_AFFECTED": "If an opponent used Snatch, they steal this move's effect for themselves.",
+    "FLAG_MIRROR_MOVE_AFFECTED": "This move can be copied by a Pokemon that uses Mirror Move.",
+    "FLAG_KINGS_ROCK_AFFECTED": "If the user holds a King's Rock, this move has a chance to make the target flinch.",
+}
+
+
 class MoveDetailPanel(QWidget):
     """Right-hand scrollable detail panel for a single move."""
 
@@ -362,11 +385,17 @@ class MoveDetailPanel(QWidget):
         super().__init__(parent)
         self._loading = False
         self._current_move: str | None = None
+        self._per_move_category = False      # set by set_project_enums
+        self._project_effects: list[str] = []
+        self._notes: dict[str, str] = {}    # the project's comments, by constant
         # (data, description) as last loaded into the fields; None when no
         # move is shown.
         self._shown: tuple | None = None
         self._build_ui()
-        # Prevent scroll-wheel from changing combos/spins unless clicked
+        self._guard_scrolling()
+
+    def _guard_scrolling(self):
+        """Prevent scroll-wheel from changing combos/spins unless clicked."""
         try:
             from ui.custom_widgets.scroll_guard import install_scroll_guard_recursive
             install_scroll_guard_recursive(self)
@@ -507,9 +536,11 @@ class MoveDetailPanel(QWidget):
         for t in TYPE_CHOICES:
             self.f_type.addItem(t)
         cls_form.addRow(_lbl("Type"), self.f_type)
-        cls_form.addRow(QLabel(), _hint("The elemental type (Fire, Water, etc). Also determines Physical vs Special in Gen 3."))
+        cls_form.addRow(QLabel(), _hint("The elemental type (Fire, Water, etc)."))
 
-        # Gen 3 category (derived from type + power, read-only informational)
+        # Damage category. FireRed derives it from the type, so there it is only
+        # shown. A project whose moves each carry their own category gets a
+        # dropdown instead (see set_project_enums).
         self.f_category = QLabel("—")
         self.f_category.setStyleSheet(_CATEGORY_SS["—"])
         self.f_category.setToolTip(
@@ -518,8 +549,19 @@ class MoveDetailPanel(QWidget):
             "(Special types: Fire Water Grass Electric Psychic Ice Dragon Dark)\n"
             "Status = power is 0"
         )
-        cls_form.addRow(_lbl("Category"), self.f_category)
-        cls_form.addRow(QLabel(), _hint("Auto-calculated from Type. In Gen 3, all Fire/Water/etc moves are Special; Fighting/Normal/etc are Physical."))
+        self.f_category_combo = QComboBox()
+        self.f_category_combo.setEditable(False)
+        self.f_category_combo.setToolTip(
+            "Which stats the move uses: Physical (Attack / Defense),\n"
+            "Special (Sp. Atk / Sp. Def) or Status (no damage).")
+        self._category_stack = QStackedWidget()
+        self._category_stack.addWidget(self.f_category)
+        self._category_stack.addWidget(self.f_category_combo)
+        self._category_stack.setSizePolicy(
+            QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        cls_form.addRow(_lbl("Category"), self._category_stack)
+        self._category_hint = _hint(_CATEGORY_HINT_BY_TYPE)
+        cls_form.addRow(QLabel(), self._category_hint)
 
         # Effect — proper dropdown (battle behavior, NOT animation)
         self.f_effect = QComboBox()
@@ -569,27 +611,25 @@ class MoveDetailPanel(QWidget):
         flags_card, flags_form = _card("Flags")
         flags_form.addRow(_hint("Check the boxes that apply to this move. Each flag changes how the move behaves."))
 
-        # Plain-English summaries for each flag
-        _FLAG_HINTS: dict[str, str] = {
-            "FLAG_MAKES_CONTACT": "The user physically touches the target. Triggers abilities like Static and Rough Skin.",
-            "FLAG_PROTECT_AFFECTED": "This move is blocked if the target uses Protect or Detect.",
-            "FLAG_MAGIC_COAT_AFFECTED": "If the target used Magic Coat, this move bounces back at you.",
-            "FLAG_SNATCH_AFFECTED": "If an opponent used Snatch, they steal this move's effect for themselves.",
-            "FLAG_MIRROR_MOVE_AFFECTED": "This move can be copied by a Pokemon that uses Mirror Move.",
-            "FLAG_KINGS_ROCK_AFFECTED": "If the user holds a King's Rock, this move has a chance to make the target flinch.",
-        }
-
+        self._flags_form = flags_form
         self._flag_checks: dict[str, QCheckBox] = {}
-        for flag, tip in ALL_FLAGS:
-            label = flag.replace("FLAG_", "").replace("_", " ").title()
-            cb = QCheckBox(label)
-            cb.setToolTip(f"{flag}\n{tip}")
-            self._flag_checks[flag] = cb
-            flags_form.addRow(cb)
-            hint_text = _FLAG_HINTS.get(flag, tip)
-            flags_form.addRow(QLabel(), _hint(hint_text))
+        self._flag_rows: list[QWidget] = []
+        self._build_flag_rows(ALL_FLAGS)
 
         root.addWidget(flags_card)
+
+        # ── Fields this project added to every move ────────────────────────
+        self._extra_card = QGroupBox("Project fields")
+        self._extra_card.setStyleSheet(_CARD_SS)
+        extra_layout = QVBoxLayout(self._extra_card)
+        extra_layout.setContentsMargins(10, 18, 10, 10)
+        extra_layout.addWidget(_hint(
+            "What this project's moves can do beyond FireRed's own fields. "
+            "An empty box means 0."))
+        self._extra = MoveExtraFields()
+        extra_layout.addWidget(self._extra)
+        self._extra_card.hide()
+        root.addWidget(self._extra_card)
 
         # ── Description card ───────────────────────────────────────────────
         desc_card, desc_form = _card("Description")
@@ -619,10 +659,63 @@ class MoveDetailPanel(QWidget):
         self.f_power.valueChanged.connect(self._update_category)
         self.f_effect.currentIndexChanged.connect(self._emit)
         self.f_target.currentIndexChanged.connect(self._emit)
+        self.f_category_combo.currentIndexChanged.connect(self._emit)
         self.f_animation.currentIndexChanged.connect(self._emit)
         self.f_description.textChanged.connect(self._emit)
-        for cb in self._flag_checks.values():
+        self._extra.changed.connect(self._emit)
+
+    def _build_flag_rows(self, flags: list[tuple[str, str]]) -> None:
+        """One checkbox (and hint) per flag, replacing the present ones."""
+        for w in self._flag_rows:
+            self._flags_form.removeRow(w)
+        self._flag_rows.clear()
+        self._flag_checks.clear()
+        for flag, tip in flags:
+            cb = QCheckBox(flag.replace("FLAG_", "").replace("_", " ").title())
+            cb.setToolTip(f"{flag}\n{tip}" if tip else flag)
             cb.stateChanged.connect(self._emit)
+            self._flag_checks[flag] = cb
+            self._flags_form.addRow(cb)
+            self._flag_rows.append(cb)
+            hint_text = _FLAG_HINTS.get(flag, tip)
+            if hint_text:
+                hint = _hint(hint_text)
+                self._flags_form.addRow(QLabel(), hint)
+                self._flag_rows.append(hint)
+
+    def set_project_enums(self, enums: MoveEnums) -> None:
+        """Offer the flags, targets and categories the open project defines.
+        A list the project's headers did not give keeps the FireRed one."""
+        self._loading = True
+        try:
+            known = dict(ALL_FLAGS)
+            names = enums.flags or list(known)
+            self._build_flag_rows(
+                [(f, known.get(f, "") or enums.notes.get(f, "")) for f in names])
+            labels = {val: display for display, val in TARGET_CHOICES}
+            self.f_target.clear()
+            for val in (enums.targets or list(labels)):
+                self.f_target.addItem(labels.get(
+                    val, val.replace("MOVE_TARGET_", "").replace("_", " ").capitalize()), val)
+                if enums.notes.get(val):
+                    self.f_target.setItemData(
+                        self.f_target.count() - 1, enums.notes[val],
+                        Qt.ItemDataRole.ToolTipRole)
+            self._per_move_category = bool(enums.categories)
+            self.f_category_combo.clear()
+            for const in enums.categories:
+                self.f_category_combo.addItem(_category_label(const), const)
+            self._category_stack.setCurrentWidget(
+                self.f_category_combo if enums.categories else self.f_category)
+            self._category_hint.setText(
+                _CATEGORY_HINT_PER_MOVE if enums.categories else _CATEGORY_HINT_BY_TYPE)
+            self._project_effects = list(enums.effects)
+            self._notes = dict(enums.notes)
+            self._extra.set_fields(enums.extra_fields)
+            self._extra_card.setVisible(bool(enums.extra_fields))
+            self._guard_scrolling()
+        finally:
+            self._loading = False
 
     def _emit(self, *_):
         if not self._loading:
@@ -631,6 +724,12 @@ class MoveDetailPanel(QWidget):
     def _update_pp_max(self, val: int):
         max_pp = int(val * 8 / 5)  # PP × 1.6 rounded down
         self._pp_max_lbl.setText(f"Max with PP Up ×3: {max_pp}")
+
+    def category_text(self, data: dict) -> str:
+        """The move's category as the project decides it."""
+        if self._per_move_category:
+            return _category_label(str(data.get("category") or "")) or "—"
+        return _gen3_category(str(data.get("type", "")), int(data.get("power", 0) or 0))
 
     def _update_category(self, *_):
         move_type = self.f_type.currentText()
@@ -643,21 +742,24 @@ class MoveDetailPanel(QWidget):
 
     def populate_effects(self, extra_effects: list[str]) -> None:
         """
-        Ensure the Effect combo has all known effects.
-        Starts from the hardcoded EFFECT_CHOICES and merges any extras from data.
+        Offer every effect the project defines (FireRed's list when its headers
+        gave none), plus any a move already uses.
         """
         current = self.f_effect.currentText()
-        all_effects = sorted(set(EFFECT_CHOICES) | {e for e in extra_effects if e})
+        all_effects = sorted(set(self._project_effects or EFFECT_CHOICES) | {e for e in extra_effects if e})
         self.f_effect.blockSignals(True)
         self.f_effect.clear()
         for e in all_effects:
             self.f_effect.addItem(e)
-        self.f_effect.blockSignals(False)
+            if self._notes.get(e):
+                self.f_effect.setItemData(self.f_effect.count() - 1, self._notes[e],
+                                          Qt.ItemDataRole.ToolTipRole)
         # Restore selection
         if current:
             idx = self.f_effect.findText(current)
             if idx >= 0:
                 self.f_effect.setCurrentIndex(idx)
+        self.f_effect.blockSignals(False)
 
     def populate_animations(self, anim_labels: list[str]) -> None:
         """Populate the Animation dropdown with labels from battle_anim_scripts.s."""
@@ -666,11 +768,11 @@ class MoveDetailPanel(QWidget):
         self.f_animation.clear()
         for label in anim_labels:
             self.f_animation.addItem(label)
-        self.f_animation.blockSignals(False)
         if current:
             idx = self.f_animation.findText(current)
             if idx >= 0:
                 self.f_animation.setCurrentIndex(idx)
+        self.f_animation.blockSignals(False)
 
     def load(self, move: str, data: dict, description: str = "") -> None:
         """Populate all fields from move constant + data dict."""
@@ -735,6 +837,16 @@ class MoveDetailPanel(QWidget):
                 idx = self.f_target.count() - 1
             self.f_target.setCurrentIndex(idx)
 
+            # Category (only in a project that stores one per move). A value the
+            # list lacks, or no value at all, is shown as such.
+            if self._per_move_category:
+                cat = str(data.get("category") or "")
+                idx = self.f_category_combo.findData(cat)
+                if idx < 0:
+                    self.f_category_combo.addItem(_category_label(cat) or "(not set)", cat)
+                    idx = self.f_category_combo.count() - 1
+                self.f_category_combo.setCurrentIndex(idx)
+
             # Animation
             anim = str(data.get("animation", ""))
             if anim:
@@ -752,6 +864,8 @@ class MoveDetailPanel(QWidget):
             active = {f.strip() for f in flags_str.split("|") if f.strip()}
             for flag, cb in self._flag_checks.items():
                 cb.setChecked(flag in active)
+
+            self._extra.load(data)
 
             # Description — stored with literal \n, show as real newlines
             self.f_description.setPlainText(description.replace("\\n", "\n") if description else "")
@@ -784,6 +898,9 @@ class MoveDetailPanel(QWidget):
             "flags":                 flags_str,
             "animation":             self.f_animation.currentText(),
         }
+        if self._per_move_category:
+            data["category"] = self.f_category_combo.currentData() or ""
+        data.update(self._extra.values())
         # Convert real newlines → literal \n for storage
         desc = self.f_description.toPlainText().replace("\n", "\\n")
         return self._current_move or "", data, desc
@@ -809,6 +926,7 @@ class MoveDetailPanel(QWidget):
                 self.f_animation.setCurrentIndex(0)
             for cb in self._flag_checks.values():
                 cb.setChecked(False)
+            self._extra.load({})
             self.f_description.clear()
             self.f_category.setText("—")
             self.f_category.setStyleSheet(_CATEGORY_SS["—"])
@@ -835,6 +953,7 @@ class MovesTabWidget(QWidget):
         self._move_descriptions: dict = {}   # const → description string
         self._new_moves: set = set()         # constants added this session
         self._current_move: str | None = None
+        self._enums = MoveEnums()
         # ``_dirty`` tracks the detail panel — set on field edit, cleared by
         # ``save_current``. ``_any_edit_since_load`` is the broader "should
         # the save pipeline run?" flag — set on any edit that mutates
@@ -947,6 +1066,7 @@ class MovesTabWidget(QWidget):
         `moves`        — {MOVE_CONSTANT: {id, effect, power, …}}
         `descriptions` — {MOVE_CONSTANT: description_string}
         """
+        self._release_current_move()
         self._moves_data = moves
         self._move_descriptions = descriptions
         # Fresh load — clear edit tracking so phantom signal-fires during
@@ -954,7 +1074,7 @@ class MovesTabWidget(QWidget):
         self._dirty = False
         self._any_edit_since_load = False
 
-        # Collect extra effect constants from data and merge with hardcoded list
+        # The project's effects, plus any a move uses that its headers lack
         extra_effects = list({v.get("effect", "") for v in moves.values() if v.get("effect")})
         self._detail.populate_effects(extra_effects)
 
@@ -963,22 +1083,33 @@ class MovesTabWidget(QWidget):
         if self._list.count():
             self._list.setCurrentRow(0)
 
+    def _release_current_move(self) -> None:
+        """Let go of the move on screen before its fields are rebuilt or its
+        data is replaced. Otherwise the emptied fields (every flag box
+        unticked) are taken for edits and written over the move."""
+        self._current_move = None
+        self._dirty = False
+        self._detail.clear()
+
+    def set_project_enums(self, enums: MoveEnums) -> None:
+        """Take the open project's move name length, flags, targets, effects
+        and categories. Call before load_moves."""
+        self._release_current_move()
+        self._enums = enums
+        self._detail.set_project_enums(enums)
+
     def populate_animations(self, anim_labels: list[str]) -> None:
         """Pass animation labels through to the detail panel."""
         self._detail.populate_animations(anim_labels)
 
     @staticmethod
-    def _merge_flags(original, edited) -> str:
+    def _merge_flags(original, edited, shown=None) -> str:
         """Combine the user's checkbox choices with the flags no checkbox shows.
 
-        The engine defines fourteen move flags (`FLAG_*` in
-        `include/constants/pokemon.h`); the editor shows six. The detail
-        panel's `collect()` can only rebuild the field from the six it has, so
-        before this merge, editing ANY property of a move — power, PP,
-        accuracy — silently dropped the other eight. Measured on this
-        project's own data: 58 of 355 moves carry at least one of them, and
-        MOVE_FIRE_PUNCH lost FLAG_PUNCHING_MOVE, which is what Iron Fist
-        checks.
+        *shown* is the set of flags that have a checkbox (FireRed's six when
+        not given). The detail panel's `collect()` can only rebuild the field
+        from those, so before this merge, editing ANY property of a move
+        silently dropped every other flag the move carried.
 
         The invariant: an unrelated edit preserves every previously loaded
         flag unless the user explicitly changes it through a control that
@@ -996,7 +1127,8 @@ class MovesTabWidget(QWidget):
                         if p.strip() and p.strip() != "0"]
             return [str(p).strip() for p in value if str(p).strip()]
 
-        representable = {f for f, _tip in ALL_FLAGS}
+        representable = ({f for f, _tip in ALL_FLAGS} if shown is None
+                         else set(shown))
         original_flags = _split(original)
         edited_flags = _split(edited)
         # Everything the UI cannot show is carried through untouched, in its
@@ -1025,7 +1157,8 @@ class MovesTabWidget(QWidget):
                     if k not in shown_data or shown_data[k] != v}
             if "flags" in data:
                 data["flags"] = self._merge_flags(
-                    existing.get("flags"), data.get("flags"))
+                    existing.get("flags"), data.get("flags"),
+                    shown=self._detail._flag_checks)
             existing.update(data)
             self._moves_data[move] = existing
             if shown is None or desc != shown_desc:
@@ -1060,7 +1193,8 @@ class MovesTabWidget(QWidget):
 
     def _on_add_move(self) -> None:
         existing = set(self._moves_data.keys())
-        dlg = NewMoveDialog(self, existing_constants=existing)
+        dlg = NewMoveDialog(self, existing_constants=existing,
+                            name_length=self._enums.name_length)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
@@ -1086,6 +1220,11 @@ class MovesTabWidget(QWidget):
             "flags":                 "0",
             "animation":             default_anim,
         }
+        if self._enums.categories:
+            # A new move has no power yet, so it starts as a status move.
+            self._moves_data[const]["category"] = next(
+                (c for c in self._enums.categories if c.endswith("_STATUS")),
+                self._enums.categories[0])
         self._move_descriptions[const] = ""
         self._new_moves.add(const)
 
@@ -1107,7 +1246,8 @@ class MovesTabWidget(QWidget):
         source_desc = self._move_descriptions.get(source_const, "")
 
         existing = set(self._moves_data.keys())
-        dlg = NewMoveDialog(self, existing_constants=existing)
+        dlg = NewMoveDialog(self, existing_constants=existing,
+                            name_length=self._enums.name_length)
         if dlg.exec() != QDialog.DialogCode.Accepted:
             return
 
@@ -1173,7 +1313,7 @@ class MovesTabWidget(QWidget):
             # Tooltip with quick stats
             short_type = move_type.replace("TYPE_", "")
             pwr_str = str(power) if power else "—"
-            cat = _gen3_category(move_type, power)
+            cat = self._detail.category_text(data)
             tip = (
                 f"<b>{display_name}</b><br>"
                 f"Type: {short_type}  |  Category: {cat}<br>"

@@ -23,6 +23,9 @@ from PyQt6.QtWidgets import (
     QTextEdit, QVBoxLayout, QWidget,
 )
 
+from core.ability_code_usage import (
+    AI, BATTLE, FIELD, ability_uses, describe_uses,
+)
 from ui.dex_description_edit import DexDescriptionEdit
 
 # ── Constants ────────────────────────────────────────────────────────────────
@@ -58,23 +61,16 @@ def _compose_template_notes(tmpl, params: dict) -> str:
     if getattr(tmpl, "id", "") == "weather_switchin":
         from core.ability_effect_templates import WEATHER_CHOICES
         weather = params.get("weather")
-        if isinstance(weather, dict):
-            script = weather.get("script", "")
-        elif isinstance(weather, str):
-            script = ""
-            for display, info in WEATHER_CHOICES:
-                if display == weather:
-                    script = info.get("script", "")
-                    break
-        else:
-            script = ""
-        if script == "BattleScript_SnowWarningActivates":
+        if isinstance(weather, str):
+            weather = dict(WEATHER_CHOICES).get(weather)
+        if weather == dict(WEATHER_CHOICES)["Hail"]:
             parts.append(
                 "✓ You picked Hail — on Save, the tool will append "
                 "BattleScript_SnowWarningActivates to "
                 "data/battle_scripts_1.s AND add the matching extern "
                 "declaration to include/battle_scripts.h (idempotent — "
-                "safe to Save multiple times).  Nothing else to do."
+                "safe to Save multiple times).  It announces hail and "
+                "plays the hail animation.  Nothing else to do."
             )
 
     # stat_double with STAT_SPEED — the injection site doesn't own speed.
@@ -572,15 +568,6 @@ _BATTLE_CATEGORIES: dict[str, str] = {
     "ABILITY_STENCH": "On Contact: 10% chance to flinch (Gen 5+)",
 }
 
-# Extended categories for user-created abilities (Pixilate family etc.)
-# These get added if any project defines them
-_EXTENDED_BATTLE_CATEGORIES: dict[str, str] = {
-    "type_change_boost": "Converts moves of one type to another + power boost",
-    "intimidate_dual": "Lowers two of the opponent's stats on switch-in",
-    "switchin_field_effect": "Sets a field condition (Trick Room/Tailwind) on switch-in",
-    "multi_type_resist": "Halves damage from two specific types",
-}
-
 _FIELD_EFFECTS: dict[str, str] = {
     "ABILITY_STENCH": "Field: Reduces wild encounter rate",
     "ABILITY_ILLUMINATE": "Field: Increases wild encounter rate",
@@ -593,6 +580,39 @@ _FIELD_EFFECTS: dict[str, str] = {
     "ABILITY_MAGNET_PULL": "Field: Increases Steel-type encounter rate",
     "ABILITY_STATIC": "Field: Increases Electric-type encounter rate",
 }
+
+
+def _describe_battle_code(project_root: str, const: str,
+                          has_template: bool) -> str:
+    """What the project's own battle code does with an ability, in words: the
+    routines that ask for it, or that none does. A name and a description do
+    not make an ability work, so nothing is claimed beyond the code."""
+    if not project_root or const == "ABILITY_NONE":
+        return ""
+    uses = ability_uses(project_root, const)
+    battle = describe_uses(uses, BATTLE)
+    ai = describe_uses(uses, AI, limit=3)
+    if battle:
+        text = ("Battle code that uses this ability:\n" if has_template else
+                "This project handles this ability in its own code (there is "
+                "no editable template for it):\n") + battle
+    elif has_template:
+        return ""
+    else:
+        text = ("No battle code in this project uses this ability, so it "
+                "has no effect in battle.")
+    if ai:
+        text += "\nThe opponent's decisions consider it in:\n" + ai
+    return text
+
+
+def _describe_field_code(project_root: str, const: str,
+                         has_template: bool) -> str:
+    if not project_root or const == "ABILITY_NONE" or has_template:
+        return ""
+    field = describe_uses(ability_uses(project_root, const), FIELD)
+    return ("Code outside battle that uses this ability:\n" + field
+            if field else "")
 
 
 # ── AbilityDetailPanel ───────────────────────────────────────────────────────
@@ -868,7 +888,8 @@ class AbilityDetailPanel(QWidget):
              project_root: str = ""):
         """
         Populate the panel with one ability's data.
-        species_usage: list of (species_display_name, "Primary"|"Secondary", species_const)
+        species_usage: list of (species_display_name,
+        "Primary"|"Secondary"|"Innate", species_const)
         """
         self._loading = True
         self._current_const = const
@@ -881,9 +902,7 @@ class AbilityDetailPanel(QWidget):
             self._update_name_counter()
 
             desc = data.get("description", "")
-            self.edit_desc.blockSignals(True)
-            self.edit_desc.setPlainText(desc)
-            self.edit_desc.blockSignals(False)
+            self.edit_desc.setPlainText(desc)   # its counter follows
 
             # ── Detect and load battle/field effects ───────────────────────
             # Pass the ability's own data dict in: if the user has edited this
@@ -897,11 +916,14 @@ class AbilityDetailPanel(QWidget):
             # Species usage table
             self.tbl_species.setRowCount(len(species_usage))
             self._species_constants = []
-            primary = sum(1 for _, s, _ in species_usage if s == "Primary")
-            secondary = len(species_usage) - primary
+            slots = [s for _, s, _ in species_usage]
+            split = (f"{slots.count('Primary')} primary, "
+                     f"{slots.count('Secondary')} secondary")
+            if "Innate" in slots:
+                split += f", {slots.count('Innate')} innate"
             self.lbl_usage_count.setText(
-                f"Used by {len(species_usage)} species "
-                f"({primary} primary, {secondary} secondary)"
+                f"Used by {len({c for *_, c in species_usage})} species "
+                f"({split})"
             )
             if not species_usage:
                 self.lbl_usage_count.setStyleSheet(
@@ -1040,13 +1062,9 @@ class AbilityDetailPanel(QWidget):
             self.cmb_battle_template.setCurrentIndex(0)
             self._clear_param_combos(self._battle_params_layout,
                                      self._battle_param_combos)
-            # Fallback: show known effect from hardcoded category
-            known = _BATTLE_CATEGORIES.get(const)
-            if known:
-                self.lbl_battle_known.setText(
-                    f"Detected: {known}\n(No editable template — "
-                    f"effect is implemented as inline C code)")
-                self.lbl_battle_known.setVisible(True)
+        text = _describe_battle_code(project_root, const, bool(battle_result))
+        self.lbl_battle_known.setText(text)
+        self.lbl_battle_known.setVisible(bool(text))
         self.cmb_battle_template.blockSignals(False)
         self._update_battle_preview()
 
@@ -1081,13 +1099,9 @@ class AbilityDetailPanel(QWidget):
             self.cmb_field_template.setCurrentIndex(0)
             self._clear_param_combos(self._field_params_layout,
                                      self._field_param_combos)
-            # Fallback: show known field effect
-            known = _FIELD_EFFECTS.get(const)
-            if known:
-                self.lbl_field_known.setText(
-                    f"Detected: {known}\n(No editable template — "
-                    f"effect is implemented as inline C code)")
-                self.lbl_field_known.setVisible(True)
+        text = _describe_field_code(project_root, const, bool(field_result))
+        self.lbl_field_known.setText(text)
+        self.lbl_field_known.setVisible(bool(text))
         self.cmb_field_template.blockSignals(False)
         self._update_field_preview()
         # What the effect editors showed straight after loading. The
@@ -1115,7 +1129,8 @@ class AbilityDetailPanel(QWidget):
     def _rebuild_battle_params(self, template_id: str,
                                current_params: dict = None):
         """Rebuild the parameter widgets for a battle effect template."""
-        from core.ability_effect_templates import BATTLE_TEMPLATE_MAP
+        from core.ability_effect_templates import (
+            BATTLE_TEMPLATE_MAP, param_choices)
         self._clear_param_combos(self._battle_params_layout,
                                  self._battle_param_combos)
         tmpl = BATTLE_TEMPLATE_MAP.get(template_id)
@@ -1126,7 +1141,7 @@ class AbilityDetailPanel(QWidget):
         for param in tmpl.params:
             cmb = QComboBox()
             cmb.wheelEvent = lambda e: e.ignore()
-            for display, value in param.choices:
+            for display, value in param_choices(param, self._project_root):
                 cmb.addItem(display, value)
             # Select current value
             cur_val = current_params.get(param.id)
@@ -1141,6 +1156,9 @@ class AbilityDetailPanel(QWidget):
                     if isinstance(cur_val, str) and cmb.itemText(i) == cur_val:
                         cmb.setCurrentIndex(i)
                         break
+                else:  # the project's own value, shown as it is
+                    cmb.addItem(str(cur_val), cur_val)
+                    cmb.setCurrentIndex(cmb.count() - 1)
             cmb.currentIndexChanged.connect(self._on_battle_param_changed)
             self._battle_params_layout.addRow(
                 _lbl(param.label), cmb)
@@ -1149,7 +1167,8 @@ class AbilityDetailPanel(QWidget):
     def _rebuild_field_params(self, template_id: str,
                               current_params: dict = None):
         """Rebuild the parameter widgets for a field effect template."""
-        from core.ability_effect_templates import FIELD_TEMPLATE_MAP
+        from core.ability_effect_templates import (
+            FIELD_TEMPLATE_MAP, param_choices)
         self._clear_param_combos(self._field_params_layout,
                                  self._field_param_combos)
         tmpl = FIELD_TEMPLATE_MAP.get(template_id)
@@ -1160,7 +1179,7 @@ class AbilityDetailPanel(QWidget):
         for param in tmpl.params:
             cmb = QComboBox()
             cmb.wheelEvent = lambda e: e.ignore()
-            for display, value in param.choices:
+            for display, value in param_choices(param, self._project_root):
                 cmb.addItem(display, value)
             cur_val = current_params.get(param.id)
             if cur_val is not None:
@@ -1168,6 +1187,9 @@ class AbilityDetailPanel(QWidget):
                     if cmb.itemData(i) == cur_val:
                         cmb.setCurrentIndex(i)
                         break
+                else:  # the project's own value, shown as it is
+                    cmb.addItem(str(cur_val), cur_val)
+                    cmb.setCurrentIndex(cmb.count() - 1)
             cmb.currentIndexChanged.connect(self._on_field_param_changed)
             self._field_params_layout.addRow(
                 _lbl(param.label), cmb)
@@ -1220,7 +1242,8 @@ class AbilityDetailPanel(QWidget):
             return
         const = getattr(self, "_current_const", "") or "ABILITY_NEW"
         params = self._collect_battle_params()
-        code_blocks = generate_battle_code(tid, const, params)
+        code_blocks = generate_battle_code(tid, const, params,
+                                           self._project_root)
         if code_blocks:
             # Show first block's code, truncated
             preview = code_blocks[0][1]
@@ -1747,7 +1770,8 @@ class AddAbilityDialog(QDialog):
         combos.clear()
 
     def _rebuild_battle_tmpl_params(self, template_id: str):
-        from core.ability_effect_templates import BATTLE_TEMPLATE_MAP
+        from core.ability_effect_templates import (
+            BATTLE_TEMPLATE_MAP, param_choices)
         self._clear_param_combos(
             self._battle_params_layout, self._battle_param_combos)
         tmpl = BATTLE_TEMPLATE_MAP.get(template_id)
@@ -1756,14 +1780,15 @@ class AddAbilityDialog(QDialog):
         for param in tmpl.params:
             cmb = QComboBox()
             cmb.wheelEvent = lambda e: e.ignore()
-            for display, value in param.choices:
+            for display, value in param_choices(param, self._project_root):
                 cmb.addItem(display, value)
             cmb.currentIndexChanged.connect(self._update_battle_tmpl_preview)
             self._battle_params_layout.addRow(param.label + ":", cmb)
             self._battle_param_combos[param.id] = cmb
 
     def _rebuild_field_tmpl_params(self, template_id: str):
-        from core.ability_effect_templates import FIELD_TEMPLATE_MAP
+        from core.ability_effect_templates import (
+            FIELD_TEMPLATE_MAP, param_choices)
         self._clear_param_combos(
             self._field_params_layout, self._field_param_combos)
         tmpl = FIELD_TEMPLATE_MAP.get(template_id)
@@ -1772,7 +1797,7 @@ class AddAbilityDialog(QDialog):
         for param in tmpl.params:
             cmb = QComboBox()
             cmb.wheelEvent = lambda e: e.ignore()
-            for display, value in param.choices:
+            for display, value in param_choices(param, self._project_root):
                 cmb.addItem(display, value)
             cmb.currentIndexChanged.connect(self._update_field_tmpl_preview)
             self._field_params_layout.addRow(param.label + ":", cmb)
@@ -1799,7 +1824,8 @@ class AddAbilityDialog(QDialog):
             return
         const = self.get_constant() or "ABILITY_NEW"
         params = self._collect_battle_tmpl_params()
-        blocks = generate_battle_code(tid, const, params)
+        blocks = generate_battle_code(tid, const, params,
+                                      self._project_root)
         if blocks:
             preview = blocks[0][1]
             lines = preview.split("\n")
@@ -2343,6 +2369,8 @@ class AbilitiesTabWidget(QWidget):
                 if ab == ability_const:
                     slot = "Primary" if i == 0 else "Secondary"
                     usage.append((sp_name, slot, sp_const))
+            if ability_const in (sp_data.get("innates") or []):
+                usage.append((sp_name, "Innate", sp_const))
         usage.sort(key=lambda t: t[0])
         return usage
 
@@ -2553,11 +2581,12 @@ class AbilitiesTabWidget(QWidget):
         # Safety: check species usage
         usage = self._get_species_usage(const)
         if usage:
-            species_list = ", ".join(name for name, *_ in usage[:10])
-            extra = f" and {len(usage) - 10} more" if len(usage) > 10 else ""
+            names = list(dict.fromkeys(name for name, *_ in usage))
+            species_list = ", ".join(names[:10])
+            extra = f" and {len(names) - 10} more" if len(names) > 10 else ""
             QMessageBox.warning(
                 self, "Cannot Delete",
-                f"{const} is used by {len(usage)} species:\n"
+                f"{const} is used by {len(names)} species:\n"
                 f"{species_list}{extra}\n\n"
                 "Remove it from all species first."
             )

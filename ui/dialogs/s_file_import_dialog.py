@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import logging
 import os
+from ui import project_file_dialogs as pfd
 import re
 import shutil
 from typing import Optional
@@ -31,7 +32,7 @@ from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtGui import QFont, QColor
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
-    QLineEdit, QComboBox, QGroupBox, QFormLayout, QFileDialog,
+    QLineEdit, QComboBox, QGroupBox, QFormLayout,
     QTreeWidget, QTreeWidgetItem, QHeaderView, QSpinBox,
     QProgressBar, QMessageBox, QFrame, QSizePolicy,
     QStackedWidget, QWidget, QTextEdit, QScrollArea, QGridLayout,
@@ -1129,8 +1130,8 @@ class SFileImportDialog(QDialog):
     # ═══════════════════════════════════════════════════════════════════════
 
     def _browse_file(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Song .s File", "",
+        path = pfd.get_open_file_name(
+            self, "Select Song .s File", "song_s_import",
             "GBA Song Assembly (*.s);;All Files (*)",
         )
         if not path:
