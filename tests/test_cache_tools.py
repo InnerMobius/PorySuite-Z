@@ -130,22 +130,21 @@ class CacheToolsBehaviourTest(unittest.TestCase):
 
     def test_rebuild_caches_restores_tm_hm_entries(self):
         moves_path = os.path.join(self.project_root, "src", "data", "moves.json")
+
+        # Any species the project's SOURCE gives machine moves. The stored
+        # list is not asked: it can be older than the source.
+        def machines(entries):
+            return sorted((e["method"], e["move"]) for e in entries
+                          if e.get("method") in ("TM", "HM"))
+
+        self.window.rebuild_caches()
         with open(moves_path, "r", encoding="utf-8") as handle:
             moves_data = json.load(handle)
-
-        # Pick a species the PROJECT itself gives both TM and HM moves, rather
-        # than naming one. This used to hardcode SPECIES_CHARMANDER, which only
-        # exists in a stock FireRed -- a project is free to replace the roster,
-        # and CLAUDE.md forbids assuming vanilla defaults.
-        species_moves = moves_data.get("species_moves", {})
-        victim = None
-        for species, entries in species_moves.items():
-            methods = {e.get("method") for e in entries if isinstance(e, dict)}
-            if {"TM", "HM"} <= methods:
-                victim = species
-                break
-        self.assertIsNotNone(
-            victim, "no species in this project has both a TM and an HM move")
+        species_moves = moves_data["species_moves"]
+        victim = next((s for s, e in species_moves.items() if machines(e)),
+                      None)
+        self.assertIsNotNone(victim, "no species has a machine move")
+        expected = machines(species_moves[victim])
 
         species_moves[victim] = []
         with open(moves_path, "w", encoding="utf-8") as handle:
@@ -156,10 +155,7 @@ class CacheToolsBehaviourTest(unittest.TestCase):
         self.assertTrue(self.load_calls, "load_data should execute after rebuilding caches")
         with open(moves_path, "r", encoding="utf-8") as handle:
             rebuilt = json.load(handle)
-        restored = rebuilt["species_moves"][victim]
-        methods = {entry.get("method") for entry in restored}
-        self.assertIn("TM", methods)
-        self.assertIn("HM", methods)
+        self.assertEqual(machines(rebuilt["species_moves"][victim]), expected)
 
     def test_clearing_caches_removes_data_jsons_but_keeps_items(self):
         """items.json must survive a cache clear; the rest is re-extractable.

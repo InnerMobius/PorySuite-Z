@@ -22,6 +22,7 @@ builds safely without them; they are needed before a form is actually used
 in-game. All edits go through this module — game source is never hand-edited.
 """
 
+import contextlib
 import logging
 import os
 import re
@@ -35,7 +36,47 @@ def _read(p):
         return f.read()
 
 
+# What the files written since held before, while a form is being created.
+_undo = None
+
+
+def _keep_for_undo(p):
+    if _undo is None or p in _undo:
+        return
+    old = None
+    if os.path.isfile(p):
+        with open(p, "rb") as f:
+            old = f.read()
+    _undo[p] = old
+
+
+@contextlib.contextmanager
+def _all_or_nothing():
+    """Undo every file this module wrote inside the block when it fails, so a
+    form is created completely or not at all."""
+    global _undo
+    _undo = {}
+    try:
+        yield
+    except BaseException:
+        for p, old in _undo.items():
+            if old is not None:
+                with open(p, "wb") as f:
+                    f.write(old)
+            elif os.path.isfile(p):
+                os.remove(p)
+        for folder in {os.path.dirname(p) for p, old in _undo.items() if old is None}:
+            try:
+                os.rmdir(folder)                    # only when it is empty
+            except OSError:
+                pass
+        raise
+    finally:
+        _undo = None
+
+
 def _write(p, text):
+    _keep_for_undo(p)
     with open(p, "w", encoding="utf-8", newline="\n") as f:
         f.write(text)
 
@@ -217,10 +258,14 @@ def append_species(project_root, spec):
         matches = list(re.finditer(anchor, t))
         if not matches:
             # base isn't in an #ifdef block — anchor on its plain footprint decl
-            m = re.search(rf"gMonFootprint_{bsym}\[\] = INCBIN_U8[^\n]*\n", t)
-            if not m:
-                raise RuntimeError("append_species: base graphics block not found")
-            pos = m.end()
+            # (a species PorySuite appended has no footprint of its own: then
+            # it is the last of its other graphics)
+            found = (re.search(rf"gMonFootprint_{bsym}\[\] = INCBIN_U8[^\n]*\n", t)
+                     or next(iter(reversed(list(re.finditer(
+                         rf"gMon\w+_{bsym}\[\] = INCBIN_\w+\([^\n]*\n(?:#endif[^\n]*\n)?",
+                         t)))), None))
+            # (a picture that is declared elsewhere: at the end)
+            pos = found.end() if found else len(t)
         else:
             pos = matches[-1].end()
         t = t[:pos] + "\n" + decls + t[pos:]
@@ -244,8 +289,10 @@ def append_species(project_root, spec):
             f"extern const u32 gMonShinyPalette_{sym}[];\n"
         )
     if externs:
-        t = _insert_after_line(
-            t, rf"extern const u8 gMonIcon_{bsym}\[\];", externs)
+        anchor = rf"extern const u8 gMonIcon_{bsym}\[\];"
+        if not re.search(anchor, t):
+            anchor = r"extern const u8 gMonIcon_\w+\[\];"
+        t = _insert_after_line(t, anchor, externs)
         _write(p, t); changed["graphics.h"] = True
 
     # 3. species_info.h — stats entry, after the base species' block
@@ -259,16 +306,16 @@ def append_species(project_root, spec):
     # 4. graphics tables — front/back/palette/shiny rows after the base rows
     table_edits = [
         ("src/data/pokemon_graphics/front_pic_table.h",
-         rf"SPECIES_SPRITE\({base}, gMonFrontPic_{bsym}\),",
+         rf"SPECIES_SPRITE\({base},\s*\w+\),",
          f"    SPECIES_SPRITE({spec['const_short']}, gMonFrontPic_{img_sym}),\n"),
         ("src/data/pokemon_graphics/back_pic_table.h",
-         rf"SPECIES_SPRITE\({base}, gMonBackPic_{bsym}\),",
+         rf"SPECIES_SPRITE\({base},\s*\w+\),",
          f"    SPECIES_SPRITE({spec['const_short']}, gMonBackPic_{img_sym}),\n"),
         ("src/data/pokemon_graphics/palette_table.h",
-         rf"SPECIES_PAL\({base}, gMonPalette_{bsym}\),",
+         rf"SPECIES_PAL\({base},\s*\w+\),",
          f"    SPECIES_PAL({spec['const_short']}, gMonPalette_{pal_sym}),\n"),
         ("src/data/pokemon_graphics/shiny_palette_table.h",
-         rf"SPECIES_SHINY_PAL\({base}, gMonShinyPalette_{bsym}\),",
+         rf"SPECIES_SHINY_PAL\({base},\s*\w+\),",
          f"    SPECIES_SHINY_PAL({spec['const_short']}, gMonShinyPalette_{pal_sym}),\n"),
     ]
     for rel, anchor, row in table_edits:
@@ -281,10 +328,11 @@ def append_species(project_root, spec):
     # 5. pokemon_icon.c — icon table row + icon palette index row
     p = pf("src", "pokemon_icon.c")
     t = _read(p)
-    if f"[{const}] = gMonIcon_{img_sym}," not in t:
+    icon_sym = spec.get("icon_sym", bsym) if share_image else sym
+    if f"[{const}] = gMonIcon_{icon_sym}," not in t:
         t = _insert_after_line(
-            t, rf"\[SPECIES_{base}\]\s*= gMonIcon_{bsym},",
-            f"    [{const}] = gMonIcon_{img_sym},\n")
+            t, rf"\[SPECIES_{base}\]\s*= gMonIcon_\w+,",
+            f"    [{const}] = gMonIcon_{icon_sym},\n")
         t = _insert_after_line(
             t, rf"\[SPECIES_{base}\]\s*= {spec['icon_pal']},",
             f"    [{const}] = {spec['icon_pal']},\n")
@@ -517,6 +565,29 @@ def _fix_species_clamps(project_root):
     return changed
 
 
+# Tables that place a picture. Only some species have a row, and a form that
+# looks like its base needs the same one: (file, array, what follows the
+# constant in the index).
+_PLACEMENT_TABLES = (
+    ("src/data/pokemon_graphics/enemy_mon_elevation.h", "gEnemyMonElevation", ""),
+    ("src/menu2.c", "sMonPosAttributes", " - 1"),
+)
+
+
+def _placement_rows(project_root, base_const, form):
+    """Rows of the placement tables for *form*, copied from the base's."""
+    out = []
+    for rel, arr, after in _PLACEMENT_TABLES:
+        path = os.path.join(project_root, *rel.split("/"))
+        if not os.path.isfile(path):
+            continue
+        m = re.search(r"\[\s*" + re.escape(base_const) + r"\s*" + after.replace(" ", r"\s*")
+                      + r"\]\s*=\s*(\{[^{}]*\}|[^,{}\n]+)", _read(path))
+        if m:
+            out.append((path, arr, f"[{form}{after}] = {m.group(1).strip()},"))
+    return out
+
+
 def widen_gameplay_tables(project_root, spec):
     """Phase 3c — make a form species runtime-safe: bump the hard-sized
     [NUM_SPECIES] gameplay arrays to NUM_TOTAL_SPECIES and give the form an
@@ -565,12 +636,12 @@ def widen_gameplay_tables(project_root, spec):
         (pf("src", "data", "text", "species_names.h"),
          "gSpeciesNames", f'[{form}] = _("{spec["name"]}"),'),
         (pf("src", "data", "pokemon", "tmhm_learnsets.h"),
-         "sTMHMLearnsets", f"[{form}] = TMHM_LEARNSET(0),"),
+         "sTMHMLearnsets", f"[{form}] = {spec['machines']},"),
         (pf("src", "data", "pokemon", "tutor_learnsets.h"),
          "sTutorLearnsets", f"[{form}] = {spec['tutor']},"),
         (pf("src", "pokemon.c"),
          "sSpeciesToNationalPokedexNum", f"[{form} - 1] = {spec['natdex']},"),
-    ]
+    ] + _placement_rows(project_root, spec["base_const"], form)
     for path, arr, entry in entries:
         t = _read(path)
         new_t = _upsert_first_entry(t, arr, entry)
@@ -644,9 +715,16 @@ def _parse_base(project_root, base_const):
     base = base_const[len("SPECIES_"):]
     out = {"base": base, "natdex": "NATIONAL_DEX_" + base, "coords": (64, 64, 10)}
 
-    m = re.search(rf"SPECIES_SPRITE\({base},\s*gMonFrontPic_(\w+)\)",
-                  _read(pf("src", "data", "pokemon_graphics", "front_pic_table.h")))
-    out["base_sym"] = m.group(1) if m else base.title().replace("_", "")
+    pics = _read(pf("src", "data", "pokemon_graphics", "front_pic_table.h"))
+    m = re.search(rf"SPECIES_SPRITE\({base},\s*gMonFrontPic_(\w+)\)", pics)
+    own = base.title().replace("_", "")
+    out["base_sym"] = m.group(1) if m else own
+    # A species without artwork shows a placeholder that others show too. Its
+    # forms are named after the species, not after that picture.
+    users = {x for x in re.findall(
+        rf"SPECIES_SPRITE\((\w+),\s*gMonFrontPic_{out['base_sym']}\)", pics)
+        if not x.startswith(base + "_")}
+    out["name_sym"] = own if len(users) > 1 else out["base_sym"]
 
     m = re.search(rf"\[{base_const}\]\s*=\s*(\w+),",
                   _read(pf("src", "data", "pokemon", "level_up_learnset_pointers.h")))
@@ -660,12 +738,12 @@ def _parse_base(project_root, base_const):
                   _read(pf("src", "data", "text", "species_names.h")))
     out["name"] = m.group(1) if m else base
 
-    # the base's full tutor bitmask (TUTOR(A) | TUTOR(B) | ...), so the form
-    # shares it; bare 0 (empty mask) if the base has no tutor entry.
-    m = re.search(
-        rf"\[{base_const}\]\s*=\s*(TUTOR\(.*?\)(?:\s*\|\s*TUTOR\(.*?\))*)",
-        _read(pf("src", "data", "pokemon", "tutor_learnsets.h")), re.DOTALL)
-    out["tutor"] = m.group(1) if m else "0"
+    # The base's tutor moves and machines, as the project writes them: the
+    # form is the same monster and learns the same things.
+    from core.teaching import load_teaching
+    teach = load_teaching(project_root)
+    out["tutor"] = teach.tutor_table.value_text(base_const)
+    out["machines"] = teach.machine_table.value_text(base_const)
 
     m = re.search(
         rf"\[{base_const}\]\s*=\s*\{{\s*\.size = MON_COORDS_SIZE\((\d+),\s*(\d+)\),"
@@ -675,9 +753,11 @@ def _parse_base(project_root, base_const):
     if m:
         out["coords"] = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
 
-    m = re.search(rf"\[{base_const}\]\s*=\s*(\d+),",
-                  _read(pf("src", "pokemon_icon.c")))
+    icons = _read(pf("src", "pokemon_icon.c"))
+    m = re.search(rf"\[{base_const}\]\s*=\s*(\d+),", icons)
     out["icon_pal"] = m.group(1) if m else "0"
+    m = re.search(rf"\[{base_const}\]\s*=\s*gMonIcon_(\w+)", icons)
+    out["icon_sym"] = m.group(1) if m else out["base_sym"]
     return out
 
 
@@ -699,49 +779,55 @@ def _extract_frame_png(src, dst, frame):
         shutil.copy2(src, dst)
 
 
-def _seed_form_graphics(project_root, base_sym, slug, frame, own_image, own_palette):
+def _seed_form_graphics(project_root, base, slug, frame, own_image, own_palette):
     """Seed the form's own files in graphics/pokemon/<slug>/ from the base: copy
     the base's normal/shiny .pal (own palette), and extract frame N of the base's
     front/back sheet + copy the base's icon (own image). Base source paths come
-    from species_graphics.json. Skips files that already exist (so a user's edits
-    to a re-added form survive)."""
+    from species_graphics.json, else from the INCBINs in the source.
+    Skips files that already exist (so a user's edits to a re-added form survive)."""
     import json
     import shutil
     sgj = os.path.join(project_root, "src", "data", "species_graphics.json")
     d = json.load(open(sgj, encoding="utf-8")) if os.path.isfile(sgj) else {}
+    decls = ""
+    for rel in ("src/data/graphics/pokemon.h", "src/graphics.c"):
+        path = os.path.join(project_root, *rel.split("/"))
+        if os.path.isfile(path):
+            decls += _read(path)
 
-    def base_src(key):
-        e = d.get(f"{key}_{base_sym}")
-        if e and e.get("png"):
-            return os.path.join(project_root, e["png"].replace("/", os.sep))
-        return None
+    def base_src(key, ext):
+        shown = base["icon_sym"] if key == "gMonIcon" else base["base_sym"]
+        for sym in (shown, base["name_sym"]):
+            e = d.get(f"{key}_{sym}")
+            rel = e.get("png") if e else None
+            if not rel:
+                m = re.search(rf'\b{key}_{sym}\[\]\s*=\s*INCBIN_\w+\("([^".]+)\.', decls)
+                rel = m.group(1) + ext if m else None
+            if rel:
+                path = os.path.join(project_root, rel.replace("/", os.sep))
+                if os.path.isfile(path):
+                    return path
+        raise RuntimeError(f"No {ext} file found to copy for {key}_{shown}. "
+                           "Nothing was changed.")
 
     dst_dir = os.path.join(project_root, "graphics", "pokemon", slug)
-    os.makedirs(dst_dir, exist_ok=True)
-
+    files = []
     if own_palette:
-        for leaf, key in (("normal.pal", "gMonPalette"),
-                          ("shiny.pal", "gMonShinyPalette")):
-            src = base_src(key)
-            dst = os.path.join(dst_dir, leaf)
-            if src and os.path.isfile(src) and not os.path.isfile(dst):
-                shutil.copy2(src, dst)
-
+        files += [("normal.pal", "gMonPalette", shutil.copy2),
+                  ("shiny.pal", "gMonShinyPalette", shutil.copy2)]
     if own_image:
-        front = base_src("gMonFrontPic")
-        base_dir = os.path.dirname(front) if front else None
-        for leaf, key in (("front.png", "gMonFrontPic"),
-                          ("back.png", "gMonBackPic")):
-            src = base_src(key)
-            dst = os.path.join(dst_dir, leaf)
-            if src and os.path.isfile(src) and not os.path.isfile(dst):
-                _extract_frame_png(src, dst, frame)
-        idst = os.path.join(dst_dir, "icon.png")
-        if not os.path.isfile(idst):
-            isrc = base_src("gMonIcon") or (
-                os.path.join(base_dir, "icon.png") if base_dir else None)
-            if isrc and os.path.isfile(isrc):
-                shutil.copy2(isrc, idst)
+        def one_frame(src, dst):
+            _extract_frame_png(src, dst, frame)
+        files += [("front.png", "gMonFrontPic", one_frame),
+                  ("back.png", "gMonBackPic", one_frame),
+                  ("icon.png", "gMonIcon", shutil.copy2)]
+    for leaf, key, copy in files:
+        dst = os.path.join(dst_dir, leaf)
+        if not os.path.isfile(dst):
+            src = base_src(key, os.path.splitext(leaf)[1])
+            os.makedirs(dst_dir, exist_ok=True)
+            _keep_for_undo(dst)
+            copy(src, dst)
 
 
 def _write_species_graphics(project_root, sym, slug, image=False, palette=False):
@@ -771,6 +857,7 @@ def _write_species_graphics(project_root, sym, slug, image=False, palette=False)
             d[k] = new
             changed = True
     if changed:
+        _keep_for_undo(p)
         with open(p, "w", encoding="utf-8", newline='\n') as f:
             json.dump(d, f, indent=2, ensure_ascii=False)
             f.write("\n")
@@ -793,9 +880,9 @@ def create_form(project_root, base_const, suffix, stats,
     base_name = base_const[len("SPECIES_"):]
     suf = suffix.upper()
     form_const = f"SPECIES_{base_name}_{suf}"
-    form_sym = base["base_sym"] + "".join(p.title() for p in suffix.split("_"))
+    form_sym = base["name_sym"] + "".join(p.title() for p in suffix.split("_"))
     slug = f"{base_name}_{suf}".lower()
-    table_name = f"s{base['base_sym']}FormSpeciesIdTable"
+    table_name = _form_table_name(project_root, base_const, base["name_sym"])
     members = _form_members(project_root, table_name, base_const, form_const)
     # frame in the base's stacked sheet = the form's position in the form table
     frame = members.index(form_const) if form_const in members else max(1, len(members) - 1)
@@ -806,27 +893,29 @@ def create_form(project_root, base_const, suffix, stats,
         "base": base_name, "base_sym": base["base_sym"], "sym": form_sym,
         "share_image": not own_image, "share_palette": not own_palette,
         "coords": base["coords"], "stats": stats, "icon_pal": base["icon_pal"],
+        "icon_sym": base["icon_sym"],
     }
-    if own_image or own_palette:
-        _seed_form_graphics(project_root, base["base_sym"], slug, frame,
-                            own_image, own_palette)
-        if own_image:
-            spec["front"] = f"pokemon/{slug}/front.4bpp.lz"
-            spec["back"] = f"pokemon/{slug}/back.4bpp.lz"
-            spec["icon"] = (f"pokemon/{slug}/icon.4bpp",)
-        if own_palette:
-            spec["pal"] = f"pokemon/{slug}/normal.gbapal.lz"
-            spec["shiny"] = f"pokemon/{slug}/shiny.gbapal.lz"
-        _write_species_graphics(project_root, form_sym, slug,
-                                image=own_image, palette=own_palette)
+    with _all_or_nothing():
+        if own_image or own_palette:
+            _seed_form_graphics(project_root, base, slug, frame, own_image, own_palette)
+            if own_image:
+                spec["front"] = f"pokemon/{slug}/front.4bpp.lz"
+                spec["back"] = f"pokemon/{slug}/back.4bpp.lz"
+                spec["icon"] = (f"pokemon/{slug}/icon.4bpp",)
+            if own_palette:
+                spec["pal"] = f"pokemon/{slug}/normal.gbapal.lz"
+                spec["shiny"] = f"pokemon/{slug}/shiny.gbapal.lz"
+            _write_species_graphics(project_root, form_sym, slug,
+                                    image=own_image, palette=own_palette)
 
-    append_species(project_root, spec)
-    wire_form_table(project_root, table_name, members)
-    widen_gameplay_tables(project_root, {
-        "form": form_const, "learnset_sym": base["learnset_sym"],
-        "footprint_sym": base["footprint_sym"], "name": base["name"],
-        "tutor": base["tutor"], "natdex": base["natdex"],
-    })
+        append_species(project_root, spec)
+        wire_form_table(project_root, table_name, members)
+        widen_gameplay_tables(project_root, {
+            "form": form_const, "base_const": base_const, "learnset_sym": base["learnset_sym"],
+            "footprint_sym": base["footprint_sym"], "name": base["name"],
+            "tutor": base["tutor"], "machines": base["machines"],
+            "natdex": base["natdex"],
+        })
     return form_const
 
 
@@ -934,7 +1023,8 @@ def delete_form(project_root, form_const):
         ("src/data/pokemon/tutor_learnsets.h", form_const, 1),
         ("src/pokemon.c", form_const + " - 1", 1),
         ("src/pokemon_icon.c", form_const, 0),
-    ]:
+    ] + [(rel, form_const + after, 1) for rel, _arr, after in _PLACEMENT_TABLES
+         if os.path.isfile(pf(*rel.split("/")))]:
         p = pf(*rel.split("/")); t = _read(p); nt = _remove_indexed_entry(t, tok, cnt)
         if nt != t:
             _write(p, nt); changed[rel] = True
@@ -1087,7 +1177,7 @@ def link_existing_form(project_root, base_const, existing_const):
     change INTO it reverts back to the base. Returns the new member list.
     Idempotent. apply_form_system must have run (the struct field must exist)."""
     base = _parse_base(project_root, base_const)
-    table_name = f"s{base['base_sym']}FormSpeciesIdTable"
+    table_name = _form_table_name(project_root, base_const, base["name_sym"])
     members = _form_members(project_root, table_name, base_const, existing_const)
     wire_form_table(project_root, table_name, members)
     return members
@@ -1101,7 +1191,7 @@ def unlink_form(project_root, base_const, member_const):
     changed. Use this instead of delete_form for a LINKED (pre-existing) member."""
     pf = lambda *a: os.path.join(project_root, *a)
     base = _parse_base(project_root, base_const)
-    table_name = f"s{base['base_sym']}FormSpeciesIdTable"
+    table_name = _form_table_name(project_root, base_const, base["name_sym"])
     fst = pf("src", "data", "pokemon", "form_species_tables.h")
     if not os.path.isfile(fst):
         return False
@@ -1140,6 +1230,47 @@ def unlink_form(project_root, base_const, member_const):
 # ── Layer B: in-game form-change tables (the data the resolver reads) ─────────
 
 
+def _species_field(project_root, species_const, field):
+    """The value of *field* in the species' gSpeciesInfo entry, or None."""
+    path = os.path.join(project_root, "src", "data", "pokemon", "species_info.h")
+    if not os.path.isfile(path):
+        return None
+    text = _read(path)
+    span = c_table_body(text, r"\[\s*" + re.escape(species_const) + r"\s*\]\s*=")
+    if span is None:
+        return None
+    m = re.search(r"\." + re.escape(field) + r"\s*=\s*(\w+)",
+                  text[span[0]:span[1]])
+    return m.group(1) if m and m.group(1) not in ("NULL", "0") else None
+
+
+def _form_table_name(project_root, species_const, base_sym):
+    """The species' form table: the one its entry names (a renamed species
+    keeps the table of its old name), else the name PorySuite gives a new one."""
+    return (_species_field(project_root, species_const, "formSpeciesIdTable")
+            or f"s{base_sym}FormSpeciesIdTable")
+
+
+def _fc_table_of(project_root, species_const):
+    """The species' form-change table, found the same way."""
+    return (_species_field(project_root, species_const, "formChangeTable")
+            or _fc_table_name(species_const))
+
+
+def form_change_fields(project_root):
+    """The fields of the project's ``struct FormChange`` after the method, the
+    target and the parameter, in order. Empty for the plain three-field
+    struct, and when the project has none."""
+    path = os.path.join(project_root, "include", "pokemon.h")
+    if not os.path.isfile(path):
+        return []
+    m = re.search(r"struct\s+FormChange\s*\{(.*?)\}", _read(path), re.DOTALL)
+    if not m:
+        return []
+    body = re.sub(r"//[^\n]*|/\*.*?\*/", "", m.group(1), flags=re.DOTALL)
+    return re.findall(r"(\w+)\s*(?::\s*\d+\s*)?;", body)[3:]
+
+
 def _fc_table_name(species_const):
     """Form-change table symbol for a species, e.g. sDeoxysDefenseFormChangeTable."""
     short = species_const[len("SPECIES_"):]
@@ -1150,11 +1281,12 @@ def wire_form_change_table(project_root, species_const, entries):
     """Create / replace / remove *species_const*'s in-game form-change table in
     form_change_tables.h, include that header in pokemon.c, and set (or clear)
     ``.formChangeTable`` on the species' gSpeciesInfo entry. *entries* is a list
-    of dicts ``{method, target, param}`` (strings); an empty list removes the
-    table + field. Idempotent."""
+    of dicts ``{method, target, param}`` (strings), with the values of the
+    project's further fields (form_change_fields) under ``extra``; an empty
+    list removes the table + field. Idempotent."""
     pf = lambda *a: os.path.join(project_root, *a)
     changed = {}
-    table_name = _fc_table_name(species_const)
+    table_name = _fc_table_of(project_root, species_const)
     fct = pf("src", "data", "pokemon", "form_change_tables.h")
     # The table rows reference FORM_CHANGE_* methods plus ITEM_*/WEATHER_* params,
     # so the file pulls those constant headers itself (pokemon.c doesn't include
@@ -1168,13 +1300,14 @@ def wire_form_change_table(project_root, species_const, entries):
 
     raw_now = _read(fct) if os.path.isfile(fct) else ""
     old_span, old_rows, old_other = _fc_rows(raw_now, table_name)
-    # A row's fields past the third are not edited by the UI: carry them over
-    # from the existing row with the same method/target/param.
+    # A caller that does not know a row's fields past the third leaves
+    # ``extra`` out: they are carried over from the same row.
     extras = {tuple(r[:3]): r[3:] for r in old_rows if len(r) > 3}
     new_rows = []
     for e in entries:
         f = [str(e["method"]), str(e["target"]), str(e.get("param", "0"))]
-        new_rows.append(f + list(e.get("extra") or extras.get(tuple(f), [])))
+        extra = e["extra"] if "extra" in e else extras.get(tuple(f), [])
+        new_rows.append(f + [str(x) for x in extra])
     table_same = old_span is not None and new_rows == old_rows
     if not table_same and new_rows and old_span is not None and old_other:
         raise RuntimeError(
@@ -1235,7 +1368,7 @@ def wire_form_change_table(project_root, species_const, entries):
                 _write(si, t); changed["species_info.h"] = True
     else:
         nt = re.sub(r"[ \t]*\.formChangeTable = " + re.escape(table_name) + r",\n",
-                    "", t, count=1)
+                    "", t)          # the forms may point at the base's table
         if nt != t:
             _write(si, nt); changed["species_info.h"] = True
 
@@ -1260,7 +1393,7 @@ def set_form_change(project_root, species_const, entries):
                if e.get("target") and e["target"] != species_const]
     if targets:
         base = _parse_base(project_root, species_const)
-        table_name = f"s{base['base_sym']}FormSpeciesIdTable"
+        table_name = _form_table_name(project_root, species_const, base["name_sym"])
         members = _form_members(project_root, table_name, species_const, species_const)
         for tgt in targets:
             if tgt not in members:
@@ -1321,7 +1454,8 @@ def read_form_changes(project_root, species_const):
     fct = os.path.join(project_root, "src", "data", "pokemon", "form_change_tables.h")
     if not os.path.isfile(fct):
         return []
-    _span, rows, _other = _fc_rows(_read(fct), _fc_table_name(species_const))
+    _span, rows, _other = _fc_rows(
+        _read(fct), _fc_table_of(project_root, species_const))
     out = []
     for parts in rows:
         e = {"method": parts[0],

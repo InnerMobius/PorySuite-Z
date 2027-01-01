@@ -51,11 +51,13 @@ def _pairs(objs):
 def test_limits_come_from_the_open_project(proj):
     _root, _m, facts = proj
     lim = fl.limits_from_facts(facts)
-    assert (lim.max_level, lim.max_level_up_moves, lim.egg_moves_max) == \
-        (100, 20, 10)
+    assert (lim.max_level, lim.egg_moves_max) == (100, 10)
+    readers = lim.level_up_readers
+    assert (readers.relearner, readers.relearner_counts,
+            readers.breeding) == (20, "rows", 20)
     assert len(lim.machines) == 58 and lim.machines["TM06"] == "MOVE_TOXIC"
     assert len(lim.tutor_table) == 15
-    assert "SPECIES_BULBASAUR" in lim.tmhm_species
+    assert fl.available(fl.KIND_TMHM, "SPECIES_BULBASAUR", lim)
     # Unread limits refuse nothing here (the import check still applies).
     assert fl.Limits().max_level is None
 

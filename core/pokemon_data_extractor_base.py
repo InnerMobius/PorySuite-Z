@@ -1,4 +1,8 @@
 import os
+import copy
+import io
+import logging
+from contextlib import redirect_stdout
 from abc import ABC, abstractmethod
 
 from local_env import LocalUtil
@@ -20,6 +24,9 @@ def _safe_read_lines(project_info, path):
     except FileNotFoundError:
         print(f"Warning: failed to open {path}. File missing")
         return None
+
+
+_log = logging.getLogger(__name__)
 
 
 class PokemonDataExtractor(ABC):
@@ -98,6 +105,31 @@ class PokemonDataExtractor(ABC):
         :returns: True if the data can be extracted, False otherwise.
         """
         return not self.check_json_newer_than_files()
+
+    def refreshed(self, cached):
+        """*cached* brought up to date with the project's source files: what
+        the source says wins, what only the cache holds is kept.
+
+        Reads only. File dates cannot answer whether a cache is current (a
+        copy, a git checkout or a save from a window opened earlier makes an
+        old cache the newest file), so the contents are compared."""
+        from core import pokemon_data_extractor as pee
+        worker = type(self)(self.project_info, self.DATA_FILE, self.FILES)
+        path = self.get_data_file_path()
+        try:
+            with pee.source_reading({path: cached}), \
+                    redirect_stdout(io.StringIO()):
+                fresh = worker._current(copy.deepcopy(cached))
+        except Exception:
+            _log.exception("%s could not be compared with the source",
+                           self.DATA_FILE)
+            return cached
+        return fresh if fresh and fresh != cached else cached
+
+    def _current(self, cached):
+        """What ``refreshed`` returns; *cached* may be changed in place.
+        Without an override the JSON file itself is the source."""
+        return cached
 
     @abstractmethod
     def extract_data(self) -> dict | None:

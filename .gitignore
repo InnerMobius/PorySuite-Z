@@ -49,6 +49,7 @@ tests/*.wav
 # ── Auto-updater staging / transaction state ──
 _update_staging/
 _update_backup/
+machine_backups/
 _update_preserved/
 _apply_update.bat
 _recover_update.bat

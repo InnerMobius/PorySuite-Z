@@ -243,6 +243,62 @@ def test_unmodified_game(unmodified, ability, expected):
                                 "ABILITY_" + ability) == expected
 
 
+# --------------------------------------------------------------------------- chances that are not one in N
+
+_CONTACT = """
+            case ABILITY_STATIC:
+                if (TARGET_TURN_DAMAGED
+                 && (gBattleMoves[move].flags & FLAG_MAKES_CONTACT)
+                 && %s)
+                {
+                    gBattleCommunication[MOVE_EFFECT_BYTE] = %s;
+                }
+                break;
+"""
+
+
+@pytest.mark.parametrize("test, chance", [
+    ("(Random() % 3) == 0", 3),
+    ("!(Random() % 3)", 3),
+    ("(Random() % 100) < 30", "30/100"),    # old code: 100, "one in 100"
+    ("Random() % 10 < 3", "3/10"),
+    ("(Random() % 100) < 20", 5),
+    ("(Random() % 100) < 1", 100),
+])
+def test_contact_chances_are_read_as_written(tmp_path, test, chance):
+    root = _project(tmp_path, battle_util=_CONTACT % (
+        test, "MOVE_EFFECT_AFFECTS_USER | MOVE_EFFECT_PARALYSIS"))
+    assert detect_battle_effect(root, "ABILITY_STATIC") == (
+        "contact_status", {"status": "MOVE_EFFECT_PARALYSIS",
+                           "chance": chance})
+
+
+@pytest.mark.parametrize("template, params", [
+    ("contact_status", {"status": "MOVE_EFFECT_BURN"}),
+    ("contact_status", {"status": "INFATUATION"}),
+    ("shed_skin", {}), ("contact_flinch", {}),
+])
+@pytest.mark.parametrize("chance", [3, 10, "30/100", "3/10"])
+def test_a_written_chance_is_read_back(tmp_path, template, params, chance):
+    params = {**params, "chance": chance}
+    code = generate_battle_code(template, "ABILITY_STATIC", params)[0][1]
+    assert (") < " in code) == isinstance(chance, str)
+    root = _project(tmp_path, battle_util=code)
+    assert detect_battle_effect(root, "ABILITY_STATIC")[1].get(
+        "chance") == chance
+
+
+def test_every_chance_label_is_the_true_chance():
+    from core import ability_effect_templates as aet
+    param = aet.EffectParam("chance", "Chance", [])
+    for label, value in aet.CHANCE_CHOICES:
+        a, b = (1, value) if isinstance(value, int) else map(
+            int, value.split("/"))
+        assert int(label.rstrip("%")) == 100 * a // b
+    assert aet.value_label(param, "15/100") == "15%"
+    assert aet.value_label(param, 7) == "1 in 7"
+
+
 # --------------------------------------------------------------------------- a new weather ability follows the project
 
 _WEATHER_BY_FUNCTION = """

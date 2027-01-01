@@ -242,11 +242,11 @@ class GenderRatioParsingTest(unittest.TestCase):
 
     def test_percent_female_macro(self):
         key, value = self.ext.parse_value_by_key("genderRatio", "PERCENT_FEMALE(12.5)")
-        self.assertEqual(value, int(round(12.5 * 255 / 100)))
+        self.assertEqual(value, 31)
 
     def test_min_expression(self):
         key, value = self.ext.parse_value_by_key("genderRatio", "min (254, ((12.5 * 255) / 100))")
-        self.assertEqual(value, int(round(12.5 * 255 / 100)))
+        self.assertEqual(value, 31)
 
     def test_malformed_expression(self):
         key, value = self.ext.parse_value_by_key("genderRatio", "PERCENT_FEMALE()")
@@ -268,7 +268,7 @@ class GenderRatioHeaderCacheTest(unittest.TestCase):
         with unittest.mock.patch.object(pdextractor, "_read_header", return_value=lines) as mock_read:
             ratio1 = self.ext._parse_gender_ratio("SPECIES_TEST")
             ratio2 = self.ext._parse_gender_ratio("SPECIES_TEST")
-            self.assertEqual(ratio1, int(round(50 * 255 / 100)))
+            self.assertEqual(ratio1, 127)
             self.assertEqual(ratio2, ratio1)
             self.assertEqual(mock_read.call_count, 1)
 
@@ -307,7 +307,7 @@ class GenderRatioExtractorTest(unittest.TestCase):
                 ext = SpeciesDataExtractor(self.project_info, "species.json")
                 data = ext.extract_data()
         ratio = data["SPECIES_TEST"]["species_info"].get("genderRatio")
-        self.assertEqual(ratio, int(round(12.5 * 255 / 100)))
+        self.assertEqual(ratio, 31)
 
 
 class GenderRatioRewriteTest(unittest.TestCase):
@@ -358,7 +358,7 @@ class GenderRatioRewriteTest(unittest.TestCase):
             with unittest.mock.patch.object(PokedexDataExtractor, "extract_data", return_value={"national_dex": []}):
                 ext = SpeciesDataExtractor(self.project_info, "species.json")
                 data = ext.extract_data()
-        expected = int(round(50 * 255 / 100))
+        expected = 127
         self.assertEqual(data["SPECIES_TEST"]["species_info"]["genderRatio"], expected)
         path = os.path.join(self.project_info["dir"], "src", "data", "species.json")
         with open(path, encoding="utf-8") as f:

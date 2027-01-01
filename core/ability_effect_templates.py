@@ -191,6 +191,37 @@ def weather_condition_choices(project_root: str) -> list[tuple[str, str]]:
     return choices
 
 
+def _chance_in(text: str, default: int) -> Any:
+    """The chance tested by the first ``Random() % N`` of *text*: N for one
+    in N, "A/B" for A in B, *default* when no chance is tested."""
+    m = re.search(r"Random\(\)\s*%\s*(\d+)\s*\)?\s*(?:<\s*(\d+))?", text)
+    if not m:
+        return default
+    of, wins = int(m.group(1)), int(m.group(2) or 1)
+    if wins and of % wins == 0:
+        return of // wins
+    return f"{wins}/{of}"
+
+
+def _chance_test(chance: Any) -> str:
+    """The C test for a chance as `_chance_in` and CHANCE_CHOICES hold it."""
+    if isinstance(chance, str) and "/" in chance:
+        wins, of = chance.split("/")
+        return f"(Random() % {int(of)}) < {int(wins)}"
+    return f"(Random() % {chance}) == 0"
+
+
+def value_label(param: "EffectParam", value: Any) -> str:
+    """What to call a value of the project that is not one of the choices."""
+    if param.id == "chance":
+        if isinstance(value, int):
+            return f"1 in {value}"
+        wins, _, of = str(value).partition("/")
+        if wins.isdigit() and of.isdigit() and int(of):
+            return f"{100 * int(wins) / int(of):g}%"
+    return str(value)
+
+
 def param_choices(param: "EffectParam", project_root: str) -> list:
     """The choices of a template parameter, as this project has them."""
     if param.choices is WEATHER_CHOICES:
@@ -215,13 +246,12 @@ FRACTION_CHOICES: list[tuple[str, int]] = [
 ]
 
 CHANCE_CHOICES: list[tuple[str, int]] = [
-    # Each entry is (label, N) where the codegen emits `(Random() % N) == 0`,
-    # i.e. a 1/N probability.  Do NOT add a "30%" entry that reuses N=3 — the
-    # actual math for N=3 is 1/3 ≈ 33.33%, and a mislabeled "30%" would tell
-    # the user the wrong probability.  If you need a true 30%, implement a
-    # range-check codegen (`(Random() % 10) < 3`) and add a new choice set.
+    # A number N is one chance in N, written `(Random() % N) == 0`. Text
+    # "A/B" is A chances in B, written `(Random() % B) < A` (_chance_test).
+    # 1/3 is 33%, not 30%: each label says what the game really does.
     ("10%", 10),
     ("20%", 5),
+    ("30%", "30/100"),
     ("33%", 3),
     ("50%", 2),
 ]
@@ -1075,12 +1105,10 @@ def _detect_from_conditions(project_root: str, ability_const: str
 
     # ── Flinching, falling stats, recoil ──
     for cond, body in held:
-        chance = re.search(r"Random\(\)\s*%\s*(\d+)\s*\)?\s*"
-                           r"(?:<\s*(\d+))?", cond)
-        if chance and re.search(r"MOVE_EFFECT_FLINCH\s*;", body):
-            of, wins = int(chance.group(1)), int(chance.group(2) or 1)
-            if wins and of % wins == 0 and of // wins <= 20:
-                return ("contact_flinch", {"chance": of // wins})
+        if re.search(r"MOVE_EFFECT_FLINCH\s*;", body):
+            chance = _chance_in(cond, 0)
+            if isinstance(chance, str) or 0 < chance <= 20:
+                return ("contact_flinch", {"chance": chance})
         if re.search(r"[Ff]linchPrevent", body):
             return ("block_flinch", {})
     for cond, body in held:
@@ -1267,20 +1295,17 @@ def detect_battle_effect(project_root: str, ability_const: str
     # ── Contact Status Infliction (caseID 4) ──
     for display, move_effect in CONTACT_STATUS_CHOICES:
         if move_effect in block and "FLAG_MAKES_CONTACT" in block:
-            # Detect chance
-            chance_m = re.search(r'Random\(\)\s*%\s*(\d+)', block)
-            chance_val = int(chance_m.group(1)) if chance_m else 3
             return ("contact_status", {"status": move_effect,
-                                       "chance": chance_val})
+                                       "chance": _chance_in(block, 3)})
+    if "MOVE_EFFECT_FLINCH" in block and "FLAG_MAKES_CONTACT" in block:
+        return ("contact_flinch", {"chance": _chance_in(block, 10)})
     # Cute Charm uses infatuation (STATUS2_INFATUATED) not MOVE_EFFECT.
     # NOTE: Cute Charm doesn't use the MOVE_EFFECT system — it directly sets
     # STATUS2_INFATUATED_WITH(). Detect as contact_status with a special
     # "INFATUATION" marker so codegen can handle it correctly.
     if "FLAG_MAKES_CONTACT" in block and "STATUS2_INFATUAT" in block:
-        chance_m = re.search(r'Random\(\)\s*%\s*(\d+)', block)
-        chance_val = int(chance_m.group(1)) if chance_m else 3
         return ("contact_status", {"status": "INFATUATION",
-                                   "chance": chance_val})
+                                   "chance": _chance_in(block, 3)})
 
     # A cure that depends on the weather or belongs to the partner is
     # neither Shed Skin nor an immunity.
@@ -1292,9 +1317,7 @@ def detect_battle_effect(project_root: str, ability_const: str
     # Must check BEFORE status_immunity because both have StringCopy + status flags.
     # Shed Skin has Random() — immunity does not.
     if "Random()" in block and "STATUS1_ANY" in block and "status1" in block:
-        chance_m = re.search(r'Random\(\)\s*%\s*(\d+)', block)
-        chance = int(chance_m.group(1)) if chance_m else 3
-        return ("shed_skin", {"chance": chance})
+        return ("shed_skin", {"chance": _chance_in(block, 3)})
 
     # ── Synchronize (pass status to attacker) ──
     # Must check BEFORE status_immunity. Sync has MOVE_EFFECT_AFFECTS_USER.
@@ -1368,9 +1391,7 @@ def detect_battle_effect(project_root: str, ability_const: str
 
     # ── Shed Skin (random end-of-turn status cure) ──
     if "Random()" in block and "status1" in block and "= 0" in block:
-        chance_m = re.search(r'Random\(\)\s*%\s*(\d+)', block)
-        chance = int(chance_m.group(1)) if chance_m else 3
-        return ("shed_skin", {"chance": chance})
+        return ("shed_skin", {"chance": _chance_in(block, 3)})
 
     # ── Truant (loaf every other turn) ──
     if "truantCounter" in block or "TRUANT" in block.upper():
@@ -1482,10 +1503,7 @@ def detect_field_effect(project_root: str, ability_const: str
             if ability_const in line:
                 nearby = '\n'.join(bsc_lines[i:i+10])
                 if 'sPickupItems' in nearby:
-                    chance_m = re.search(
-                        r'Random\(\)\s*%\s*(\d+)', nearby)
-                    chance_val = int(chance_m.group(1)) if chance_m else 10
-                    return ("pickup", {"chance": chance_val})
+                    return ("pickup", {"chance": _chance_in(nearby, 10)})
 
     # ── Guaranteed escape (battle_main.c) ──
     battle_main = _read_file(os.path.join(
@@ -1625,7 +1643,7 @@ def generate_battle_code(template_id: str, ability_const: str,
                 f"                 && (gBattleMoves[move].flags & FLAG_MAKES_CONTACT)\n"
                 f"                 && TARGET_TURN_DAMAGED\n"
                 f"                 && gBattleMons[gBattlerTarget].hp != 0\n"
-                f"                 && (Random() % {chance}) == 0\n"
+                f"                 && {_chance_test(chance)}\n"
                 f"                 && gBattleMons[gBattlerAttacker].ability != ABILITY_OBLIVIOUS\n"
                 f"                 && !(gBattleMons[gBattlerAttacker].status2 & STATUS2_INFATUATION)\n"
                 f"                 && GetGenderFromSpeciesAndPersonality(speciesAtk, pidAtk) != "
@@ -1650,7 +1668,7 @@ def generate_battle_code(template_id: str, ability_const: str,
                 f"                 && !gProtectStructs[gBattlerAttacker].confusionSelfDmg\n"
                 f"                 && TARGET_TURN_DAMAGED\n"
                 f"                 && (gBattleMoves[move].flags & FLAG_MAKES_CONTACT)\n"
-                f"                 && (Random() % {chance}) == 0)\n"
+                f"                 && {_chance_test(chance)})\n"
                 f"                {{\n"
                 f"                    gBattleCommunication[MOVE_EFFECT_BYTE] = "
                 f"MOVE_EFFECT_AFFECTS_USER | {move_effect};\n"
@@ -2243,7 +2261,7 @@ def generate_battle_code(template_id: str, ability_const: str,
         block = (
             f"                case {ability_const}:\n"
             f"                    if ((gBattleMons[battler].status1 & STATUS1_ANY)\n"
-            f"                     && (Random() % {chance}) == 0)\n"
+            f"                     && {_chance_test(chance)})\n"
             f"                    {{\n"
             f"                        gBattleMons[battler].status1 = 0;\n"
             f"                        gBattleMons[battler].status2 &= "
@@ -2515,7 +2533,7 @@ def generate_battle_code(template_id: str, ability_const: str,
             f".confusionSelfDmg\n"
             f"                 && TARGET_TURN_DAMAGED\n"
             f"                 && (gBattleMoves[move].flags & FLAG_MAKES_CONTACT)\n"
-            f"                 && (Random() % {chance}) == 0)\n"
+            f"                 && {_chance_test(chance)})\n"
             f"                {{\n"
             f"                    gBattleCommunication[MOVE_EFFECT_BYTE] = "
             f"MOVE_EFFECT_AFFECTS_USER | MOVE_EFFECT_FLINCH;\n"
@@ -2667,12 +2685,14 @@ def generate_field_code(template_id: str, ability_const: str,
         return [("src/wild_encounter.c", code)]
 
     elif template_id == "pickup":
-        chance_div = params.get("chance", 10)
+        chance = params.get("chance", 10)
+        found = (f"!(Random() % {chance})" if isinstance(chance, int)
+                 else _chance_test(chance))
         # Adds a Pickup check in the post-battle code
         code = (
             f"        if (ability == {ability_const}"
             f" && species != SPECIES_NONE && species != SPECIES_EGG"
-            f" && heldItem == ITEM_NONE && !(Random() % {chance_div}))\n"
+            f" && heldItem == ITEM_NONE && {found})\n"
             f"        {{\n"
             f"            s32 random = Random() % 100;\n"
             f"\n"

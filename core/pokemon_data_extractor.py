@@ -1,3 +1,5 @@
+import contextlib
+import copy
 import logging
 import os
 import re
@@ -8,7 +10,8 @@ from collections import OrderedDict
 # Paths now reference files directly under include/ and src/.
 
 from core.pokemon_data_extractor_base import PokemonDataExtractor
-from . import hoenn_dex
+from . import gender_ratio, hoenn_dex
+from .move_source import read_battle_moves, read_descriptions
 from .utils import preprocess_c_file
 
 _log = logging.getLogger(__name__)
@@ -123,23 +126,18 @@ def _backup_unreadable_cache(path: str) -> str | None:
 _LEARN_METHODS = {"LEVEL", "TM", "HM", "TUTOR", "EGG"}
 
 
-def _tutor_table_moves(tutor_text: str) -> set:
-    """Moves listed in the project's sTutorMoves[] table ('' -> empty set)."""
-    m = re.search(r"sTutorMoves\s*\[[^\]]*\]\s*=\s*\{(.*?)\}\s*;", tutor_text or "",
-                  re.DOTALL)
-    return set(re.findall(r"=\s*(MOVE_[A-Z0-9_]+)", m.group(1))) if m else set()
-
-
 def _carry_over_moves_cache(fresh: dict, species_moves: dict, previous,
-                            tutor_text: str) -> list[str]:
+                            tutor_moves, struct_fields=()) -> list[str]:
     """Bring forward what only the previous moves.json held when the cache is
     rebuilt from the headers. Mutates *fresh* / *species_moves*; returns
     plain-English notes.
 
     Carried: top-level keys the extractor does not produce; extra keys on a
     move or learnset entry; learnset entries the headers cannot express (a
-    tutor move missing from sTutorMoves, an unknown method). NOT carried: an
-    entry the headers could hold but do not -- the headers are the authority
+    tutor move missing from *tutor_moves*, the project's own list, or an
+    unknown method). NOT carried: a field of
+    the move struct (*struct_fields*) the source no longer sets, or an entry
+    the headers could hold but do not -- the headers are the authority
     for those, and resurrecting one would undo a hand edit.
     """
     notes: list[str] = []
@@ -154,11 +152,12 @@ def _carry_over_moves_cache(fresh: dict, species_moves: dict, previous,
             old = old_moves.get(name)
             if isinstance(old, dict) and isinstance(info, dict):
                 for k, v in old.items():
-                    info.setdefault(k, v)
+                    if k not in struct_fields:
+                        info.setdefault(k, v)
     old_sm = previous.get("species_moves")
     if not isinstance(old_sm, dict):
         return notes
-    table = _tutor_table_moves(tutor_text)
+    table = set(tutor_moves or ())
     kept = 0
     unsure: list[str] = []
     for sp, entries in old_sm.items():
@@ -194,10 +193,46 @@ def _carry_over_moves_cache(fresh: dict, species_moves: dict, previous,
                      "only the previous moves.json held (tutor moves outside "
                      "the tutor table, or methods the headers cannot store).")
     if unsure:
-        notes.append("The tutor table (sTutorMoves) could not be read, so these "
+        notes.append("The project's list of tutor moves could not be read, so these "
                      "tutor moves from the previous moves.json were not kept "
                      "(they are not in tutor_learnsets.h): " + ", ".join(unsure))
     return notes
+
+
+def read_number_defines(path: str, prefix: str) -> dict[str, int]:
+    """``{NAME: number}`` of a constants header, for names with *prefix*."""
+    from core.species_json import _read_text, read_species_ids
+    return {k: v for k, v in read_species_ids(_read_text(path)).items()
+            if k.startswith(prefix)}
+
+
+def read_struct_fields(path: str, struct: str) -> set[str]:
+    """Member names of ``struct <struct>`` in a header."""
+    from core.species_json import _read_text, _strip_comments
+    m = re.search(r"\bstruct\s+" + struct + r"\s*\{(.*?)\}\s*(?:__\w+.*?)?;",
+                  _strip_comments(_read_text(path)), re.S)
+    return set(re.findall(r"(\w+)\s*(?:\[[^\];]*\]\s*)*(?::\s*\w+\s*)?;",
+                          m.group(1))) if m else set()
+
+
+def _same_start(have, want, empty="ABILITY_NONE") -> bool:
+    """Two slot lists that differ at most in empty slots at the end."""
+    def cut(v):
+        v = list(v or [])
+        while v and v[-1] == empty:
+            v.pop()
+        return v
+    return cut(have) == cut(want)
+
+
+def _rows_equal(have, want) -> bool:
+    """Evolution rows compared by what the source states; other keys a
+    stored row carries do not count."""
+    have, want = have or [], want or []
+    return len(have) == len(want) and all(
+        isinstance(h, dict) and all(str(h.get(k)) == str(v)
+                                    for k, v in w.items())
+        for h, w in zip(have, want))
 
 
 def _clean_line(line: str) -> str:
@@ -205,6 +240,24 @@ def _clean_line(line: str) -> str:
     line = re.sub(r"/\*.*?\*/", "", line)
     line = line.split("//")[0]
     return line.strip()
+
+
+#: While set, caches are neither read from nor written to disk: a path in it
+#: loads the given data, any other cache counts as missing.
+_cached_in_memory: dict | None = None
+
+
+@contextlib.contextmanager
+def source_reading(cached: dict):
+    """Run an extractor against the source files with *cached* (``{path:
+    data}``) standing in for the JSON files. Nothing is written."""
+    global _cached_in_memory
+    before = _cached_in_memory
+    _cached_in_memory = {os.path.normpath(p): d for p, d in cached.items()}
+    try:
+        yield
+    finally:
+        _cached_in_memory = before
 
 
 def _load_json(path: str) -> dict | list | None:
@@ -216,6 +269,8 @@ def _load_json(path: str) -> dict | list | None:
     corrupt.  Users who want to force re-extraction can delete the JSON
     file manually (Git panel → Discard for tracked files, or OS delete).
     """
+    if _cached_in_memory is not None:
+        return copy.deepcopy(_cached_in_memory.get(os.path.normpath(path)))
     abs_path = os.path.abspath(path)
     print(f"Reading {abs_path}")
     try:
@@ -250,6 +305,8 @@ def _write_json(path: str, data: dict | list, min_entries: int = 1) -> bool:
             f"Warning: refusing to write fewer than {min_entries} entries to {os.path.abspath(path)}"
         )
         return False
+    if _cached_in_memory is not None:
+        return True
 
     os.makedirs(os.path.dirname(path), exist_ok=True)
     # A file that exists but does not parse may hold the only copy of data
@@ -551,14 +608,14 @@ class SpeciesDataExtractor(PokemonDataExtractor):
             # ``PERCENT_FEMALE(x)`` or ``min(254, ((x * 255) / 100))``
             pf = re.search(r'PERCENT_FEMALE\(\s*([0-9.]+)\s*\)', val)
             if pf:
-                return int(round(float(pf.group(1)) * 255 / 100))
+                return gender_ratio.from_percent(pf.group(1))
 
             mn = re.search(
                 r'min\s*\(\s*254\s*,\s*\(\s*\(\s*([0-9.]+)\s*\*\s*255\s*\)\s*/\s*100\s*\)\s*\)',
                 val,
             )
             if mn:
-                return int(round(float(mn.group(1)) * 255 / 100))
+                return gender_ratio.from_percent(mn.group(1))
 
             if val == "MON_MALE":
                 return 0
@@ -835,6 +892,12 @@ class SpeciesDataExtractor(PokemonDataExtractor):
                     k, v = self.parse_value_by_key(kv.group(1), kv.group(2).strip())
                     species[current]["species_info"][k] = v
 
+        self._has_block = {c for c, r in species.items() if r["species_info"]}
+        self._ability_slots = {
+            c: len(r["species_info"]["abilities"]) for c, r in species.items()
+            if isinstance(r["species_info"].get("abilities"), list)}
+        self._defaulted = {}
+
         # Parse evolutions.h for evolution data
         evo_lines = _read_header(
             self.local_util,
@@ -966,6 +1029,7 @@ class SpeciesDataExtractor(PokemonDataExtractor):
                     val = defaults[f]
                     si[f] = list(val) if isinstance(val, list) else val
                 self.messages.append(f"Defaulted {name}: missing {', '.join(missing)}")
+                self._defaulted[name] = missing
                 defaulted += 1
 
             if "evolutions" not in si or si["evolutions"] is None:
@@ -1046,6 +1110,55 @@ class SpeciesDataExtractor(PokemonDataExtractor):
 
         print(f"Loaded {len(valid)} species [OK] (defaulted {defaulted})")
         return valid
+
+    def _current(self, cached):
+        root = self.local_util.repo_root()
+        self._innates = _parse_innate_abilities(root)
+        self._struct = read_struct_fields(
+            os.path.join(root, "include", "pokemon.h"), "SpeciesInfo")
+        data = self.extract_data()      # adds forms the cache lacks
+        header = self._parse_header_data()
+        for const, rec in header.items():
+            if const not in data:
+                data[const] = rec
+                continue
+            self._follow_source(const, data[const], rec)
+            forms = data[const].get("forms") or {}
+            for form, frec in (rec.get("forms") or {}).items():
+                self._follow_source(form, forms[form], frec, is_form=True)
+        return data
+
+    def _follow_source(self, const, have, source, is_form=False):
+        """Bring one species record up to date with the source's reading."""
+        si = have.setdefault("species_info", {})
+        new = source.get("species_info") or {}
+        guessed = self._defaulted.get(const, ())
+        for key, value in new.items():
+            if value is None or key in guessed or key == "innates":
+                continue
+            old = si.get(key)
+            if key == "abilities" and isinstance(value, list):
+                # Slots past the ones the source writes are only in the cache.
+                n = self._ability_slots.get(const, len(value))
+                old = list(old or [])
+                if not _same_start(old[:n], value[:n]):
+                    si[key] = value[:n] + old[n:]
+            elif key == "evolutions":
+                if not _rows_equal(old, value):
+                    si[key] = value
+            elif str(old) != str(value):
+                si[key] = value
+        if self._innates and not _same_start(si.get("innates"),
+                                             self._innates.get(const)):
+            si["innates"] = _pad_innates(self._innates.get(const) or [])
+        if const in self._has_block:
+            for key in [k for k in si if k in self._struct and k not in new
+                        and si[k] not in (None, 0, "0", "FALSE", "NULL")]:
+                del si[key]             # the source no longer sets it
+        for key in () if is_form else ("name", "dex_num", "dex_constant",
+                                       "pokedex"):
+            if source.get(key) is not None and have.get(key) != source[key]:
+                have[key] = source[key]
 
     def extract_data(self) -> dict:
         self.messages = []
@@ -1159,6 +1272,12 @@ class SpeciesGraphicsDataExtractor(PokemonDataExtractor):
     A class used to extract species graphics data from the source files.
     """
 
+    def _current(self, cached):
+        with source_reading({}):
+            for symbol, entry in self.extract_data().items():
+                cached.setdefault(symbol, {}).update(entry)
+        return cached
+
     def parse_value_by_key(self, key: str, value: str) -> tuple:
         return key, value
 
@@ -1216,6 +1335,9 @@ class AbilitiesDataExtractor(PokemonDataExtractor):
     A class used to extract abilities data from the source files.
     """
 
+    def _current(self, cached):
+        return self.extract_data()
+
     def parse_value_by_key(self, key: str, value: str) -> tuple:
         return key, value
 
@@ -1241,6 +1363,9 @@ class AbilitiesDataExtractor(PokemonDataExtractor):
             added = [c for c in header_abs if c not in data]
             for const in added:
                 data[const] = header_abs[const]
+            for const, entry in header_abs.items():
+                if isinstance(data[const], dict):
+                    data[const]["id"] = entry["id"]
             # Enrich with display names + descriptions from text file
             self._enrich_abilities(data)
             if added:
@@ -1598,6 +1723,9 @@ class PokemonConstantsExtractor(PokemonDataExtractor):
     A class used to extract game constants from the source files.
     """
 
+    def _current(self, cached):
+        return self.extract_data()
+
     def parse_value_by_key(self, key: str, value: str) -> tuple:
         return key, value
 
@@ -1837,13 +1965,6 @@ class StartersDataExtractor(PokemonDataExtractor):
         return starters
 
 
-def _is_whole_field(entry: str) -> bool:
-    """Whether ``.name = value,`` is complete: its own comma, not one inside
-    the braces of a value that is itself a list or struct."""
-    return (entry.rstrip().endswith(",")
-            and all(entry.count(a) <= entry.count(b) for a, b in ("{}", "()")))
-
-
 class MovesDataExtractor(PokemonDataExtractor):
     """
     A class used to extract moves data from the source files.
@@ -1894,6 +2015,40 @@ class MovesDataExtractor(PokemonDataExtractor):
     HEADER_DESCS = os.path.join("src", "move_descriptions.c")
     HEADER_NAMES = os.path.join("src", "data", "text", "move_names.h")
 
+    #: What moves.json is made from (the machine and tutor tables are followed
+    #: separately, by core/teaching.py, every time).
+    WATCHED_FILES = (
+        HEADER_MOVES, HEADER_DESCS, HEADER_NAMES,
+        os.path.join("include", "constants", "moves.h"),
+        os.path.join("src", "data", "pokemon", "level_up_learnsets.h"),
+        os.path.join("src", "data", "pokemon",
+                     "level_up_learnset_pointers.h"),
+        os.path.join("src", "data", "pokemon", "egg_moves.h"),
+    )
+
+    def _sources_changed(self) -> bool:
+        """Whether a file moves.json is made from is newer than it: a git
+        pull, an engine patch or an edit by hand added or changed moves."""
+        root = self.local_util.repo_root()
+        try:
+            cached = os.path.getmtime(
+                os.path.join(root, "src", "data", self.DATA_FILE))
+        except OSError:
+            return True
+        for rel in self.WATCHED_FILES:
+            try:
+                if os.path.getmtime(os.path.join(root, rel)) > cached:
+                    return True
+            except OSError:
+                continue          # a file that is not there cannot be newer
+        return False
+
+    def should_extract(self) -> bool:
+        return super().should_extract() or self._sources_changed()
+
+    def _current(self, cached):
+        return self.extract_data()
+
     def extract_data(self) -> dict | None:
         self.messages = []
         root = self.local_util.repo_root()
@@ -1926,117 +2081,32 @@ class MovesDataExtractor(PokemonDataExtractor):
                     if not isinstance(entries, list):
                         rebuild = True
                         break
-            if not rebuild:
+            if not rebuild and _cached_in_memory is None \
+                    and not self._sources_changed():
                 return data
-            print("Rebuilding species move caches from headers (missing or invalid species_moves)")
+            print("Rebuilding moves.json from the project's source files "
+                  "(they changed, or its learnsets were unusable)")
 
+        else:
+            rebuild = True
         # What the previous cache held, so the rebuild can carry forward
         # what only it held (see _carry_over_moves_cache).
         previous = data if isinstance(data, dict) else None
         moves = {"moves": {}, "move_descriptions": {}, "constants": {}}
-        lines = _read_header(self.local_util, self.HEADER_MOVES)
-        current = None
-        awaiting_brace = False
-        i = 0
         skipped = 0
-        # Single-line placeholder pattern: `[MOVE_FOO] = {0}` or
-        # `[MOVE_FOO] = {0},`. PorySuite's writer emits this form for
-        # any slot whose data is missing from the in-memory cache so
-        # the array stays well-formed C99. The parser MUST recognise
-        # this as a closed entry on a single line — otherwise `current`
-        # stays set and the next `[MOVE_BAR] = { .field = ... }`
-        # block's fields get silently re-attributed to MOVE_FOO. (This
-        # was the cascading-data-loss bug: a corrupt file with several
-        # `[MOVE_NONE] = {0}` placeholder rows would, on the NEXT
-        # save, overwrite even more slots with `[MOVE_NONE] = {0}`
-        # because the parser had eaten their fields into MOVE_NONE.)
-        placeholder_pat = re.compile(
-            r"^\[(MOVE_[A-Z0-9_]+)\]\s*=\s*\{\s*0\s*\}\s*,?\s*$"
-        )
-        while i < len(lines):
-            ln = _clean_line(lines[i])
-            i += 1
-            if not ln:
-                continue
-
-            # start of a move struct
-            if current is None:
-                # Single-line `[MOVE_FOO] = {0}` placeholder. We
-                # record the constant (so the validity filter below
-                # drops it cleanly with `len(info) == 1`) and stay
-                # in current=None state — this line is self-closing.
-                ph = placeholder_pat.match(ln)
-                if ph:
-                    const = ph.group(1)
-                    if const not in moves["moves"]:
-                        moves["moves"][const] = {
-                            "id": len(moves["moves"]) + 1
-                        }
-                    continue
-                m = re.match(r"\[(MOVE_[A-Z0-9_]+)\]\s*=", ln)
-                if m:
-                    current = m.group(1)
-                    moves["moves"][current] = {"id": len(moves["moves"]) + 1}
-                    awaiting_brace = "{" not in ln
-                continue
-
-            if awaiting_brace:
-                if ln.startswith("{"):
-                    awaiting_brace = False
-                continue
-
-            # end of struct
-            if ln.startswith("}"):
-                current = None
-                awaiting_brace = False
-                continue
-
-            # Defensive: if we're inside a struct and we see another
-            # `[MOVE_*] = ...` designator, the previous block was
-            # malformed (likely a `[MOVE_FOO] = {0}` line whose
-            # closing brace was on the same line and didn't trigger
-            # the `}` reset path). Close out the current block and
-            # process this line as a fresh entry start.
-            if re.match(r"\[(MOVE_[A-Z0-9_]+)\]\s*=", ln):
-                current = None
-                awaiting_brace = False
-                ph = placeholder_pat.match(ln)
-                if ph:
-                    const = ph.group(1)
-                    if const not in moves["moves"]:
-                        moves["moves"][const] = {
-                            "id": len(moves["moves"]) + 1
-                        }
-                    continue
-                m = re.match(r"\[(MOVE_[A-Z0-9_]+)\]\s*=", ln)
-                if m:
-                    current = m.group(1)
-                    moves["moves"][current] = {
-                        "id": len(moves["moves"]) + 1
-                    }
-                    awaiting_brace = "{" not in ln
-                continue
-
-            # key / value line – may span multiple lines
-            if ln.startswith("."):
-                entry = ln
-                while not _is_whole_field(entry) and i < len(lines):
-                    extra = _clean_line(lines[i])
-                    i += 1
-                    entry += " " + extra
-
-                kv = re.match(r"\.(\w+)\s*=\s*(.*),", entry)
-                if kv:
-                    value = re.sub(r",\s*\}", "}", kv.group(2)).strip()
-                    k, v = self.parse_value_by_key(kv.group(1), value)
-                    moves["moves"][current][k] = v
-
-        desc_lines = _read_header(self.local_util, self.HEADER_DESCS)
-        pattern = re.compile(r"\[(MOVE_[A-Z0-9_]+)\]\s*=\s*_(?:\(\"(.*)\"\))?")
-        for ln in desc_lines:
-            d = pattern.search(ln)
-            if d:
-                moves["move_descriptions"][d.group(1)] = (d.group(2) or "").replace("\\n", "\n")
+        lines = _read_header(self.local_util, self.HEADER_MOVES)
+        numbers = read_number_defines(os.path.join(
+            root, "include", "constants", "moves.h"), "MOVE_")
+        for name, fields in read_battle_moves("".join(lines)).items():
+            # Stored ids count from 1. Without a number in moves.h the
+            # position in the table stands in.
+            info = {"id": numbers.get(name, len(moves["moves"])) + 1}
+            for key, value in fields.items():
+                k, v = self.parse_value_by_key(key, value)
+                info[k] = v
+            moves["moves"][name] = info
+        moves["move_descriptions"] = read_descriptions(
+            "".join(_read_header(self.local_util, self.HEADER_DESCS)))
 
         # Extract in-game move names from move_names.h
         name_lines = _read_header(self.local_util, self.HEADER_NAMES)
@@ -2063,8 +2133,8 @@ class MovesDataExtractor(PokemonDataExtractor):
         # rows cleanly now); we just shout.
         n_dupes = sum(
             1 for ln in lines
-            if placeholder_pat.match(_clean_line(ln))
-            and ("MOVE_NONE" in _clean_line(ln))
+            if re.match(r"^\[MOVE_NONE\]\s*=\s*\{\s*0\s*\}\s*,?\s*$",
+                        _clean_line(ln))
         )
         if n_dupes > 1:
             cascade_msg = (
@@ -2129,39 +2199,21 @@ class MovesDataExtractor(PokemonDataExtractor):
                         species_moves[sp].append({"move": move_const, "method": "LEVEL", "value": lvl})
         except Exception:
             pass
+        # TM/HM and tutor moves, however this project stores them.
+        from core import teaching as _teaching
         try:
-            # TM/HM
-            tm_lines = _read_header(self.local_util, "src", "data", "pokemon", "tmhm_learnsets.h")
-            if tm_lines:
-                sp_pat = re.compile(r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*TMHM_LEARNSET\((.*?)\)\s*\,", re.S)
-                tok_pat = re.compile(r"TMHM\((TM\d+_[A-Z0-9_]+|HM\d+_[A-Z0-9_]+)\)")
-                blob = "\n".join(tm_lines)
-                for sp_m in sp_pat.finditer(blob):
-                    sp = sp_m.group(1)
-                    expr = sp_m.group(2)
-                    for tok in tok_pat.findall(expr):
-                        kind, rest = tok.split('_', 1)
-                        move_const = f"MOVE_{rest}"
-                        method = "TM" if kind.startswith("TM") else "HM"
-                        _ensure(sp)
-                        species_moves[sp].append({"move": move_const, "method": method, "value": kind})
-        except Exception:
-            pass
-        try:
-            # Tutor
-            tutor_lines = _read_header(self.local_util, "src", "data", "pokemon", "tutor_learnsets.h")
-            if tutor_lines:
-                sp_pat = re.compile(r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*((?:.|\n)*?)\,", re.S)
-                mv_pat = re.compile(r"TUTOR\((MOVE_[A-Z0-9_]+)\)")
-                blob = "\n".join(tutor_lines)
-                for sp_m in sp_pat.finditer(blob):
-                    sp = sp_m.group(1)
-                    expr = sp_m.group(2)
-                    for mv in mv_pat.findall(expr):
-                        _ensure(sp)
-                        species_moves[sp].append({"move": mv, "method": "TUTOR", "value": ""})
-        except Exception:
-            pass
+            teach = _teaching.load_teaching(self.local_util.repo_root())
+        except Exception as exc:
+            teach = _teaching.TeachingData(root="")
+            msg = f"Warning: TM/HM and tutor data could not be read: {exc}"
+            print(msg)
+            self.messages.append(msg)
+        for read in (teach.machine_entries, teach.tutor_entries):
+            for sp in dict.fromkeys([*teach.machine_table.rows,
+                                     *teach.tutor_table.rows]):
+                for entry in read(sp):
+                    _ensure(sp)
+                    species_moves[sp].append(entry)
         try:
             # Egg moves
             egg_lines = _read_header(self.local_util, "src", "data", "pokemon", "egg_moves.h")
@@ -2179,10 +2231,25 @@ class MovesDataExtractor(PokemonDataExtractor):
                             species_moves[sp].append({"move": mv, "method": "EGG", "value": ""})
         except Exception:
             pass
-        _tut = _read_header(self.local_util, "src", "data", "pokemon",
-                            "tutor_learnsets.h")
+        # A whole kind of data the cache has and this read found none of means
+        # the project writes it in a way not understood here, not that it is
+        # gone. The cache is then the better answer.
+        if previous is not None and not rebuild:
+            def kinds(entries_by_species):
+                return {str(e.get("method") or "").upper()
+                        for es in entries_by_species.values() for e in es
+                        if isinstance(e, dict)} & {"LEVEL", "EGG"}
+            gone = kinds(previous["species_moves"]) - kinds(species_moves)
+            if gone or (previous.get("moves") and not valid_moves):
+                print("moves.json was kept: the project's source files changed "
+                      "but could not be read ("
+                      + ", ".join(sorted(gone) or ["moves"]) + ").")
+                return previous
+        fields = {k for info in moves["moves"].values() for k in info}
+        fields |= read_struct_fields(
+            os.path.join(root, "include", "pokemon.h"), "BattleMove")
         for note in _carry_over_moves_cache(moves, species_moves, previous,
-                                            "\n".join(_tut or [])):
+                                            teach.tutor_moves, fields):
             print(note)
             self.messages.append(note)
         if species_moves:
@@ -2201,6 +2268,9 @@ class PokedexDataExtractor(PokemonDataExtractor):
     """
     A class used to extract pokedex data from the source files.
     """
+
+    def _current(self, cached):
+        return self.extract_data()
 
     def parse_value_by_key(self, key: str, value: str) -> tuple:
         return key, value
@@ -2540,6 +2610,19 @@ class PokemonEvolutionsExtractor(PokemonDataExtractor):
     """Extract evolution data from ``evolution.h``."""
 
     HEADER_FILE = os.path.join("src", "data", "pokemon", "evolution.h")
+
+    def _current(self, cached):
+        with source_reading({}):
+            rows = self.extract_data()
+        if not rows:
+            return cached       # nothing could be read: keep what is known
+        for const, evos in rows.items():
+            if not _rows_equal(cached.get(const), evos):
+                cached[const] = evos
+        for const in [c for c in cached if c not in rows]:
+            if cached[const]:
+                del cached[const]
+        return cached
 
     def parse_value_by_key(self, key: str, value: str) -> tuple:
         # Reuse SpeciesDataExtractor's evolution parser

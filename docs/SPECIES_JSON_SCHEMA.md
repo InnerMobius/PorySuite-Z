@@ -43,6 +43,7 @@ The implementation is `core/species_json.py`.
   "scope": "single | family | selection | all",
   "engine_limits": { ... },
   "unsupported": {"innates": "this project has no innate ability system ..."},
+  "source_check": { ... },
   "reference": { ... },
   "reference_fingerprints": { ... },
   "species": { "SPECIES_BULBASAUR": { ... }, ... },
@@ -52,7 +53,7 @@ The implementation is `core/species_json.py`.
 
 Only `schema`, `schema_version` and `species` decide what the import does. `scope` is a
 description: `family` makes the preview say whose evolution family the file holds. `engine_limits`,
-`unsupported`, `reference` and the metadata are for people and tools reading the file.
+`unsupported`, `source_check`, `reference` and the metadata are for people and tools reading the file.
 Any other top-level key is refused, so a typo cannot be silently ignored; use `notes` for
 remarks.
 
@@ -164,7 +165,7 @@ total follows.
 | `evolutions` | list of `{method, param, targetSpecies}` | see below |
 | `level_up_moves` | list of `{level, move}` | move exists; level 0–`MAX_LEVEL` and within the learnset packing; the move's id fits the packing |
 | `tm_hm_moves` | list of `{machine, move}` | `machine` is a TM/HM the project defines (`ITEM_TM06_TOXIC` → `TM06`) and teaches exactly `move`; no duplicates |
-| `tutor_moves` | list of `{move}` | the move is in the project's tutor table (`sTutorMoves`); no duplicates |
+| `tutor_moves` | list of `{move}` | the move is in the project's tutor list; no duplicates |
 | `egg_moves` | list of `{move}` | move exists; no duplicates; at most `EGG_MOVES_ARRAY_COUNT` |
 | `pokedex_entry` | `categoryName`, `description` | see Text |
 | `pokedex_size` | `height`, `weight`, `pokemonScale`, `pokemonOffset`, `trainerScale`, `trainerOffset` | C type in `struct PokedexEntry`; negative values only for fields the project already stores negatives in (they wrap, as vanilla's `trainerOffset = -2` does) |
@@ -231,8 +232,8 @@ made in the project since the export cannot be detected, and the preview says so
 
 What the open project allows, read from its headers: `evos_per_mon`, `max_level`,
 `pokemon_name_length`, `category_name_max_bytes`, `dex_description_max_lines`,
-`dex_description_line_chars`, `max_level_up_moves_relearnable` (the Move Relearner reads
-only this many; more is a warning), `egg_moves_array_count`, `level_up_level_max`,
+`dex_description_line_chars`, `max_level_up_moves_relearnable` (the Move Relearner stops
+after this many, `null` when it reads everything; more is a warning), `egg_moves_array_count`, `level_up_level_max`,
 `level_up_move_id_max`, `innate_slots`, and per-field `c_type` / `min` / `max` for
 `species_info_fields`, `pokedex_entry_fields` and `evolution_fields`. A `null` means the
 project's header did not say; the import then refuses changes it cannot check.
@@ -251,6 +252,24 @@ are the immunities Foresight removes), `type_effectiveness_multipliers`,
 (every field the project stores, plus the description), `items`, `tm_hm` (machine →
 move) and `tutor_moves`. `reference_fingerprints` lets the import warn when a table
 changed since the export; it never blocks on that alone.
+
+A move's `id` is the game's number for it (`include/constants/moves.h`). Exports made before
+this was corrected hold numbers one higher.
+
+## `source_check`
+
+Says whether the reference tables are complete. The import ignores it.
+
+| Key | Meaning |
+|---|---|
+| `complete` | `true` when nothing below needs attention |
+| `exported` | how many moves, abilities and items the tables hold (the empty "none" entry included) |
+| `used_but_not_listed` | moves, abilities or items that a species, machine or tutor uses, but the tables lack |
+| `changed_since_opening` | what changed in the project's files after the project was opened and is not in this file; `null` when it was not checked |
+| `defined_without_data` | constants the source defines that have no data; unused item numbers are normal and do not make a file incomplete |
+| `not_defined_in_source` | entries whose constant the source does not define |
+
+The export window shows such gaps and asks before it writes the file.
 
 ## Typical workflows
 

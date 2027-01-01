@@ -29,6 +29,7 @@ from core import family_config as fc  # noqa: E402
 from core import family_designer as fd  # noqa: E402
 from core import family_learnsets as fl  # noqa: E402
 from core import species_json as sj  # noqa: E402
+from core.learnset_limits import stock_limits  # noqa: E402
 from core.family_profiles import vanilla_profiles  # noqa: E402
 
 _APP = QApplication.instance() or QApplication([])
@@ -454,11 +455,11 @@ def test_move_identities_never_come_from_vanilla(proj):
 
 def test_long_results_are_never_cut(proj):
     d = _design(proj, "SPECIES_BULBASAUR",
-                limits=fl.Limits(max_level_up_moves=5))
+                limits=fl.Limits(level_up_readers=stock_limits(5)))
     props = d.generate()
     ivy = props["SPECIES_IVYSAUR"]
     assert len(ivy.entries) > 5
-    assert any("MAX_LEVEL_UP_MOVES (5)" in w for w in ivy.warnings)
+    assert any("stops after 5 rows" in w for w in ivy.warnings)
 
 
 def test_levels_past_the_cap_are_stacked_at_the_end(proj):
@@ -1153,7 +1154,9 @@ def test_member_tables_scroll_sideways_instead_of_squeezing(tmp_path):
     tab.load_species("SPECIES_EEVEE")            # six members
     tab._pages.setCurrentWidget(tab._lvl_page)
     tab.refresh()
-    tab.resize(420, 600)
+    # The table itself is made narrow: how far the whole tab can shrink
+    # depends on the font, which an earlier test may have changed.
+    tab._lvl_grid.setFixedWidth(420)
     tab.show()
     _APP.processEvents()
     try:

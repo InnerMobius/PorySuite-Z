@@ -293,6 +293,13 @@ class AbstractPokemonData(ABC):
                     self.original_data = json.loads(json.dumps(self.data))
                     self.save()
 
+        if self.EXTRACTOR is not None and self.data:
+            # In memory only: opening a project does not rewrite the cache.
+            current = self.EXTRACTOR.refreshed(self.data)
+            if current is not self.data:
+                self.data = current
+                self.original_data = json.loads(json.dumps(self.data))
+
         self.snapshot_c_baseline()
 
     def snapshot_c_baseline(self) -> None:

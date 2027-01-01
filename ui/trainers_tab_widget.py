@@ -3630,6 +3630,16 @@ class TrainersTabWidget(QWidget):
         self._flush_current()
         return dict(self._trainers)
 
+    def trainers_and_parties(self, project_root: str,
+                             stored: dict) -> tuple[dict, dict]:
+        """Every trainer and every party array, the open trainer's unsaved
+        edits included. For reading only. This editor is filled when its page
+        is first opened; until then they are *stored* (the project's trainer
+        data) and the party file."""
+        if self._project_root != project_root:
+            return dict(stored or {}), _parse_trainer_parties(project_root)
+        return self.flush(), dict(self._parties)
+
     def get_pending_party_writes(self) -> dict:
         """Return {sParty_symbol: c_code} for parties that need writing to disk."""
         return dict(self._pending_party_writes)
@@ -3646,7 +3656,12 @@ class TrainersTabWidget(QWidget):
         it is the stored name. A nameless trainer returns ``""``."""
         if const == self._current_const and self._detail_panel is not None:
             return self._detail_panel._name_edit.text()
-        raw = (self._trainers.get(const) or {}).get("trainerName", "") or ""
+        return self.stored_name(self._trainers.get(const))
+
+    @staticmethod
+    def stored_name(trainer: Optional[dict]) -> str:
+        """The in-game name in a trainer's data, ``""`` when it has none."""
+        raw = (trainer or {}).get("trainerName", "") or ""
         m = re.search(r'_\("([^"]*)"\)', raw)
         return m.group(1) if m else ""
 

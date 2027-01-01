@@ -53,6 +53,18 @@ def _gen3_category(move_type: str, power: int) -> str:
     return "—"
 
 
+def move_facts(info: dict) -> tuple[str, str, str]:
+    """(type constant, type name, category name) of a move's data: its own
+    category where the project has them, else the one its type gives it."""
+    kind = str(info.get("type") or "")
+    category = str(info.get("category") or "")
+    if category:
+        category = _category_label(category)
+    elif info:
+        category = _gen3_category(kind, info.get("power"))
+    return kind, kind.replace("TYPE_", "").replace("_", " ").title(), category
+
+
 def _display_to_constant(display_name: str) -> str:
     """Derive MOVE_CONSTANT from a display name like 'Shadow Rush'."""
     text = display_name.strip().upper()
@@ -946,6 +958,7 @@ class MovesTabWidget(QWidget):
 
     data_changed     = pyqtSignal()
     rename_requested = pyqtSignal(str)   # emits the current move constant
+    distribution_requested = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1030,6 +1043,15 @@ class MovesTabWidget(QWidget):
         self.btn_duplicate.setToolTip("Copy the selected move's stats, flags, description, and animation into a new move")
         self.btn_duplicate.clicked.connect(self._on_duplicate_move)
         btn_row.addWidget(self.btn_duplicate)
+
+        self.btn_distribution = QPushButton("Distribution…")
+        self.btn_distribution.setStyleSheet(_BTN_SS)
+        self.btn_distribution.setToolTip(
+            "Who learns each move, and how: level-up, TM/HM, tutor and egg "
+            "moves, for the whole project, with a report you can export")
+        self.btn_distribution.clicked.connect(
+            lambda _=False: self.distribution_requested.emit())
+        btn_row.addWidget(self.btn_distribution)
 
         # Count label (inline with buttons)
         self._count_lbl = QLabel()

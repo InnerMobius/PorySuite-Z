@@ -185,7 +185,10 @@ _METHODS = [n for n in MW.__dict__ if "learnset" in n.lower() or "move_label" in
             or n.startswith(("_level_up_", "_egg_", "_tmhm_", "_tutor_"))] + [
     "_refresh_move_notes", "_show_move_notes", "_fit_move_popup", "_describe_move", "_project_move", "_move_stat_tags", "_attach_move_text_commit",
     "_move_display_name", "_guard_wheel", "_UNRESOLVED_MOVE_PREFIX", "_focused_row",
-    "_parse_tutor_move_options", "_note_unresolved_move",
+    "_note_unresolved_move", "_build_teachable_list", "_fill_teachable",
+    "_filter_teachable", "_check_teachable", "_teachable_item_changed", "_move_facts",
+    "_TEACH_MOVE_ROLE", "_TEACH_FACTS_ROLE", "_edit_family_teaching",
+    "_open_machine_assignments",
     # The Level-Up tab's "Plan the family's level-up moves..." button.
     "_plan_family_level_up"]
 
@@ -457,9 +460,9 @@ def test_looking_at_a_tick_list_changes_nothing_and_a_tick_still_does(tmp_path):
 
 def test_searching_a_tick_list_never_matches_the_notes(tmp_path):
     w = _tick_window(tmp_path)
-    w._tmhm_apply_filter("strong")
+    w._tmhm_filter.search.setText("strong")
     assert all(w._tmhm_table.isRowHidden(r) for r in range(2))
-    w._tmhm_apply_filter("hyper")
+    w._tmhm_filter.search.setText("hyper")
     assert [w._tmhm_table.isRowHidden(r) for r in range(2)] == [True, False]
     w._tmhm_table._move_notes_panel._details_btn.click()
     assert "<b>Hyper Beam</b>" in _details(w._tmhm_table)   # the row in view

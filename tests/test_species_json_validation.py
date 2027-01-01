@@ -139,7 +139,7 @@ CASES = [
         dict(_rec(d)["tm_hm_moves"][0])), "tm_hm_moves", "twice"),
     ("tutor move not in the table", _append(["tutor_moves"],
                                             {"move": "MOVE_SURF"}),
-     "move", "sTutorMoves"),
+     "move", "tutor move table"),
     ("too many egg moves", _set(["egg_moves"], [
         {"move": m} for m in ("MOVE_SURF", "MOVE_FLY", "MOVE_CUT",
                               "MOVE_STRENGTH", "MOVE_FLASH", "MOVE_DIG",
@@ -287,7 +287,7 @@ def test_level_up_moves_over_relearner_limit_is_a_warning(env):
     plan = sj.plan_import(m, root, H.edited(
         doc, _set(["level_up_moves"], moves)), facts=facts)
     assert plan.ok
-    assert any("MAX_LEVEL_UP_MOVES" in w.message for w in plan.warnings)
+    assert any("Move Relearner stops after" in w.message for w in plan.warnings)
 
 
 def test_derived_and_unsupported_are_never_read(env):

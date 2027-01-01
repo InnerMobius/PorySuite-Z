@@ -61,12 +61,16 @@ Full species editor. Its sub-tabs include:
 **Right-click a species** in the list for the form and artwork tools:
 
 - **Add Form...** -- Create an alternate form, either with its own artwork (its own graphics folder, edited independently of the base species) or sharing the base species' sprite sheet as an extra frame.
-- **Form Change Triggers...** -- Rules table for how and when the species changes form. The table fills in with the species' existing forms, and the trigger list is read from the project's own form-change types, so a project that added its own triggers sees them. Rules that don't have a trigger yet show as **Undefined**.
+- **Form Change Triggers...** -- Rules table for how and when the species changes form. The table fills in with the species' existing forms, and the trigger list is read from the project's own form-change types, so a project that added its own triggers sees them. Rules that don't have a trigger yet show as **Undefined**. When the project's rules have more conditions, such as an ability, a level or the form to start from, each gets a column.
 - **Set Female Art...** -- Give the species different female artwork, so male and female look different in battle. Pick the female front sprite, back sprite, and optionally the normal and shiny palettes; they must be the same kind of indexed PNG as the species' normal sprites. Cancel any picker to keep the normal art as a placeholder in that slot and drop the real file in later. Re-running it on a species repairs an existing entry rather than adding a second one. Species without female artwork are completely unaffected.
 
 Right-clicking a **form** row instead offers **Delete Form** and the same **Form Change Triggers...**.
 
 The four move lists (**Level-Up**, **TM / HM**, **Tutor** and **Egg Moves**) label every move on its row, and Level-Up and Egg Moves also inside the open dropdown, so a move can be judged while picking it: type, PP, the level range at which species usually learn it (Basic, Mid or Advanced), its strength, how rare it is, and whether it is usually or only a TM, HM, tutor or egg move. Apart from type and PP, which are the project's own, the labels describe the move in vanilla FireRed, so they stay reliable while a project's own move lists are unfinished. The bar above the list switches the notes on or off and folds out **Move details** (exact figures for the move you click or point at) or **What the notes mean**. **Clear All** on the Level-Up and Egg Moves tabs empties that list for the open species, after asking.
+
+**TM / HM** and **Tutor** list every machine and tutor move the project has, whether or not the species can learn it; tick the ones it can. Search by machine or move, filter by type, category or whether it can learn it, and click a column title to sort. **Check All** and **Uncheck All** change only the rows shown. **Edit the whole family…** opens the same list for every member of the evolution family side by side, where whole rows, columns or everything shown can be ticked at once.
+
+**TM/HM assignments…** shows which move each machine teaches. **Change move…** gives a machine another move, and asks whether the species that could use it keep it. The move list, the item's text and the disc colour are updated together, after showing what will change and making a backup. Adding and removing machines needs a project that builds everything from one list (`FOREACH_TM`), as pokeemerald-expansion does; for other projects, such as vanilla FireRed, the window says why.
 
 Evolution chain editor with species, method, and parameter fields. Play Cry button for audio preview, which plays the cry the way the game does.
 
@@ -84,11 +88,15 @@ National and Regional Dex editors. Add, remove, and reorder entries. Each entry 
 
 Searchable and filterable move list. Detail editor includes: display name, power, accuracy, PP, type (color-coded), category (Physical/Special/Status with Gen 3 auto-calculation), target, effect description with per-line character limits (42 chars x 3 lines), and move flags. The flags, targets, effects and name length offered are the ones your project defines, and a project that gives each move its own category gets a category dropdown. Changing a move's animation here is saved to the project's animation table.
 
+**Distribution…** opens a table of every move in the project: number, type, category, power, accuracy and PP; how many species learn it by level-up, from a machine, from a tutor and as an egg move; how many different species that makes; and which machine or tutor teaches it. Click a move to see the species themselves. Filters find moves no species learns, moves nothing teaches, and machines or tutor moves that were not found anywhere in the game's maps and scripts. **Export CSV…** and **Export JSON…** write the rows shown, with the species behind every number.
+
 ![Moves](moves.png)
 
 ### Items
 
 Searchable item list with a detail editor for each entry: constant name, display name, price, pocket type, item type, hold effect, field/battle use functions, description, and auto-resolved icon previews. Includes an **editable icon picker** -- change which sprite an item displays by picking from a dropdown of all available icons with thumbnails. Changes are saved to `item_icon_table.h`. An **"Open Icon in Folder"** button opens the current icon's PNG in your OS file manager for easy editing.
+
+The hold effects offered are the ones your project defines, including those it added. A comment beside an effect in the project's header is shown under **Param**, and one such as `param = TYPE_*` adds a list of names next to the number. Values the page cannot show as a number are left as they are.
 
 If the project has the move Fling and keeps a throw power for each item in a source table, a **Fling Power** box appears under the hold effect. Projects without such a table do not see it.
 
@@ -432,6 +440,7 @@ A project can carry editor pages of its own in a `porysuite_plugins` folder at i
 | Remove Unown Letter-Form System... | -- | Strip the Unown letter-form mechanism from the project's game source, turning the mon that used it into a normal single-sprite mon. Does nothing on a project that doesn't use the system. |
 | Export Full Dex Sheet... | -- | Write one large PNG of every species — front sprite, back sprite, menu icon, type badges, and name — into the project folder. Asks how many species to put in each row. See below. |
 | Repair Map Script Damage... | -- | Check every map's `scripts.inc` for damage left by older EVENTide builds and offer to repair it. Lists exactly what it found, and which lines, before anything is written. Safe to run twice. See below. |
+| Dex Overview and Reports... | -- | Every species in one sortable table, what changed between two species data exports, and which trainers a learnset edit alters. See below. |
 | Project Plugins... | -- | Editor plugins that belong to the open project (its `porysuite_plugins` folder): what each one is, whether it runs, why not, and your approval for each. A project's plugin never runs until you approve it for that project. See **Project Plugins** below. |
 | Open Terminal | Ctrl+T | Open a terminal in the project directory. |
 | Settings... | -- | Open the settings dialog (see **Settings** below). |
@@ -440,6 +449,14 @@ A project can carry editor pages of its own in a `porysuite_plugins` folder at i
 | Check for Porymap Updates | -- | Check whether a newer Porymap build is available. Disabled until Porymap is installed. |
 
 **Export Full Dex Sheet** builds a contact sheet of the whole roster in dex order and writes it to the project folder as `fulldex.png`. It asks how many species to put in each row first — anything from 5 to 15, defaulting to 10 — so the sheet can be made narrow and tall or wide and short to suit the project's size. Everything is read from the open project rather than assumed: sprites are drawn at the game's own size through the same palette pipeline the editor pages use (so unsaved palette edits appear in the sheet), labels use the project's own in-game font, and the type badges use the palette the game actually draws them with. Each sprite sits on the green normally used as a transparency key inside a thin border, so it is obvious where a sprite's pixels stop. Progress is shown while the sheet builds.
+
+**Dex Overview and Reports** (also below the species list) has three pages. None of them changes the project, and unsaved edits are included.
+
+- **Overview** lists every species and form: stats and total, types, abilities, innate abilities where the project has them, how many moves it learns in each way, and how many attack types its level-up moves cover. Sort by any column, search, and filter by type, ability or by what needs a look. "To check" names what is missing, or shared with an unrelated species, such as the same level-up moves or Pokedex text. Export as CSV or JSON.
+- **Compare Exports** shows, species by species, what differs between two files made with *Export Species Data (JSON)*, or between such a file and the open project. Changes to moves, abilities, items and machines are listed too. Keep an export before a round of balancing, and compare with it afterwards.
+- **Trainer Movesets** works out the moves the game gives to trainers' monsters that have no moves of their own, before and after a learnset edit: since the last save, or against an export. Parties with their own moves never change. The rule followed is pokefirered's, the last four level-up moves.
+
+**Export Species Data (JSON)** (Pokemon page) writes species with lists of every move, ability, item, machine and tutor move. The file says whether those lists are complete, and the export asks first when something is missing or the project's files changed since you opened it.
 
 **Repair Map Script Damage** finds and fixes four things older EVENTide builds could leave in a map's `scripts.inc`: a `message` command rewritten as `msgbox` (which closes the text box earlier than the script intended), a stray `end` written past a map-script table's terminator, an `end` written where it can never run, and lost tab indentation. It scans first and shows the counts, the affected maps and every individual line before changing anything; nothing is written until Repair is pressed, and running it again afterwards finds nothing.
 

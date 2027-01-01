@@ -51,6 +51,9 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any, Iterable
 
+from core import learnset_limits
+from core.teaching import load_teaching
+
 log = logging.getLogger(__name__)
 
 SCHEMA_ID = "porysuite-z.species-data"
@@ -140,7 +143,7 @@ _FORM_RECORD_HANDLED = {"species_info", "name"}
 
 _TOP_KEYS = {"schema", "schema_version", "generator", "exported_at", "project",
              "scope", "engine_limits", "reference", "reference_fingerprints",
-             "species", "notes", "unsupported"}
+             "species", "notes", "unsupported", "source_check"}
 #: ``derived`` and ``unsupported`` are information for the reader: the import
 #: never reads them (BST is recalculated from the stats, and so on).
 _INFO_ONLY_RECORD_KEYS = {"derived", "unsupported"}
@@ -199,6 +202,10 @@ def _read_text(path: str) -> str:
 def _strip_comments(text: str) -> str:
     text = re.sub(r"/\*.*?\*/", " ", text, flags=re.S)
     return re.sub(r"//[^\n]*", "", text)
+
+
+def _camel_move(const: str) -> str:
+    return _camel(const.removeprefix("MOVE_"))
 
 
 def _camel(const: str) -> str:
@@ -420,14 +427,6 @@ def dex_description_line_limit(root: str) -> int:
     return max(common) if common else limit
 
 
-def _section_keys(text: str, opener: str) -> set[str]:
-    """``[SPECIES_X]`` designators that appear after *opener* in *text*."""
-    i = text.find(opener)
-    if i < 0:
-        return set()
-    return set(re.findall(r"\[(SPECIES_\w+)\]\s*=", text[i:]))
-
-
 class ProjectFacts:
     """Everything the import checks against, read from the open project."""
 
@@ -451,7 +450,7 @@ class ProjectFacts:
         self.evos_per_mon = d.get("EVOS_PER_MON")
         self.max_level = d.get("MAX_LEVEL")
         self.name_length = d.get("POKEMON_NAME_LENGTH")
-        self.max_level_up_moves = d.get("MAX_LEVEL_UP_MOVES")
+        self.level_up_readers = learnset_limits.read_limits(self.root, d)
         self.egg_moves_array_count = d.get("EGG_MOVES_ARRAY_COUNT")
         move_mask = d.get("LEVEL_UP_MOVE_ID")
         lv_mask = d.get("LEVEL_UP_MOVE_LV")
@@ -466,22 +465,28 @@ class ProjectFacts:
             m.group(1): int(m.group(2), 0) for m in re.finditer(
                 r"^\s*#define\s+(BODY_COLOR_\w+)\s+(\d+|0x[0-9A-Fa-f]+)",
                 const_pokemon, re.M)}
-        # TM/HM: ITEM_TM06_TOXIC -> {"TM06": "MOVE_TOXIC"}
-        self.machines: dict[str, str] = {}
-        for m in re.finditer(r"^\s*#define\s+ITEM_((?:TM|HM)\d+)_(\w+)\b",
-                             items_h, re.M):
-            self.machines.setdefault(m.group(1), "MOVE_" + m.group(2))
-        tutor_text = _read_text(j("src", "data", "pokemon",
-                                  "tutor_learnsets.h"))
-        tm = re.search(r"sTutorMoves\s*\[[^\]]*\]\s*=\s*\{(.*?)\}\s*;",
-                       tutor_text, re.S)
-        self.tutor_table: list[str] = (
-            re.findall(r"=\s*(MOVE_\w+)", tm.group(1)) if tm else [])
-        self.tutor_readable = tm is not None
-        self.tutor_species = _section_keys(tutor_text, "sTutorLearnsets")
-        self.tmhm_species = set(re.findall(
-            r"\[(SPECIES_\w+)\]\s*=\s*TMHM_LEARNSET\(",
-            _read_text(j("src", "data", "pokemon", "tmhm_learnsets.h"))))
+        # Every move / ability / item constant the source defines
+        self.defined = {
+            kind: {k: v for k, v in read_species_ids(_read_text(
+                j("include", "constants", header))).items()
+                if k.startswith(prefix)}
+            for kind, header, prefix in (("moves", "moves.h", "MOVE_"),
+                                         ("abilities", "abilities.h",
+                                          "ABILITY_"),
+                                         ("items", "items.h", "ITEM_"))}
+        # Items whose text the item template takes from the move they teach
+        self.item_text_from_move = bool(re.search(
+            r"gMoveDescription_\{\{\s*item\.moveId\s*\}\}",
+            _read_text(j("src", "data", "items.json.txt"))))
+        # TM/HM and tutor moves, however this project stores them
+        teaching = load_teaching(self.root)
+        self.machines: dict[str, str] = teaching.move_of
+        self.tutor_table: list[str] = list(teaching.tutor_moves)
+        self.tutor_readable = teaching.tutor_readable
+        # The species that can be given machines / tutor moves. None: every
+        # one, because a species without a row can simply be given one.
+        self.tmhm_species = teaching.machine_table.writable_species()
+        self.tutor_species = teaching.tutor_table.writable_species()
         self.level_up_species = set(re.findall(
             r"\[(SPECIES_\w+)\]\s*=", _read_text(
                 j("src", "data", "pokemon", "level_up_learnset_pointers.h"))))
@@ -602,7 +607,7 @@ class ProjectFacts:
             "category_name_max_bytes": self.category_bytes,
             "dex_description_max_lines": self.dex_max_lines,
             "dex_description_line_chars": self.dex_line_chars,
-            "max_level_up_moves_relearnable": self.max_level_up_moves,
+            "max_level_up_moves_relearnable": self.level_up_readers.relearner,
             "egg_moves_array_count": self.egg_moves_array_count,
             "level_up_level_max": self.level_up_level_max,
             "level_up_move_id_max": self.level_up_move_id_max,
@@ -1072,15 +1077,32 @@ def species_constants(manager) -> list[str]:
     return [c for c in d.index if c != "SPECIES_NONE"]
 
 
+def _move_number(d: _Data, facts: ProjectFacts, const):
+    """The game's number for a move. The editor's own ids count from 1."""
+    if const in facts.defined["moves"]:
+        return facts.defined["moves"][const]
+    info = d.moves.get(const)
+    num = info.get("id") if isinstance(info, dict) else None
+    return num - 1 if _is_int(num) else None
+
+
 def _reference(d: _Data, facts: ProjectFacts) -> dict:
-    move_desc = d.moves_data.get("move_descriptions")
     moves = {}
     for const, info in d.moves.items():
         entry = copy.deepcopy(info) if isinstance(info, dict) else {"value": info}
-        if isinstance(move_desc, dict) and const in move_desc \
-                and "description" not in entry:
-            entry["description"] = copy.deepcopy(move_desc[const])
+        if "id" in entry:
+            entry["id"] = _move_number(d, facts, const)
+        entry["description"] = d.m.get_move_description(const) or \
+            entry.get("description", "")
         moves[const] = entry
+    items = copy.deepcopy(d.items)
+    if facts.item_text_from_move:
+        by_id = {_camel_move(m): e["description"] for m, e in moves.items()}
+        for entry in items.values():
+            if isinstance(entry, dict) and entry.get("moveId") in by_id:
+                key = ("description_english" if "description_english" in entry
+                       else "description")
+                entry[key] = by_id[entry["moveId"]]
     return {
         "types": copy.deepcopy(d.types),
         "type_effectiveness": copy.deepcopy(facts.type_effectiveness),
@@ -1091,18 +1113,157 @@ def _reference(d: _Data, facts: ProjectFacts) -> dict:
         "body_colors": dict(facts.body_colors),
         "abilities": copy.deepcopy(d.abilities),
         "moves": moves,
-        "items": copy.deepcopy(d.items),
+        "items": items,
         "tm_hm": dict(facts.machines),
         "tutor_moves": list(facts.tutor_table),
     }
 
 
+def source_drift(manager) -> dict[str, list[str]]:
+    """What changed in the project's files after it was opened and is not in
+    the editor yet: ``{"moves": [names], ...}``. Empty = up to date.
+
+    Unsaved edits are not drift, and neither is what PorySuite saved."""
+    from core.pokemon_data import PokemonItems
+    out: dict[str, list[str]] = {}
+
+    def compare(label, loaded, loaded_now, held, held_now):
+        names = [k for k in dict.fromkeys([*loaded_now, *loaded])
+                 if not _same(loaded.get(k), loaded_now.get(k))
+                 and not _same(held.get(k), held_now.get(k))]
+        if names:
+            out[label] = names
+
+    for key, plugin in manager.data.items():
+        base, held = getattr(plugin, "_c_baseline", None), plugin.data
+        extractor = getattr(plugin, "EXTRACTOR", None)
+        if extractor is None:
+            continue
+        if key == "pokemon_items":
+            norm = PokemonItems._normalize_items
+            try:
+                with open(extractor.get_data_file_path(),
+                          encoding="utf-8") as fh:
+                    disk = norm(json.load(fh))
+            except (OSError, ValueError):
+                continue
+            base, held = norm(base), norm(held)
+            if disk and base and held:
+                compare("items", base, disk, held, disk)
+            continue
+        if not isinstance(base, dict) or not isinstance(held, dict):
+            continue
+        base_now = extractor.refreshed(base)
+        if base_now is base:
+            continue
+        held_now = extractor.refreshed(held)
+        parts = _DRIFT_PARTS.get(key)
+        if parts is None:
+            compare(key.removeprefix("pokemon_"), base, base_now, held,
+                    held_now)
+            continue
+        for part, label in parts.items():
+            compare(label, *({e.get("species"): e for e in v}
+                             if isinstance(v, list) else v
+                             for v in (x.get(part) or {} for x in
+                                       (base, base_now, held, held_now))))
+    return out
+
+
+#: Editor data made of several tables: table -> name in the report.
+_DRIFT_PARTS = {
+    "pokemon_moves": {"moves": "moves",
+                      "move_descriptions": "move_descriptions",
+                      "species_moves": "learnsets"},
+    "pokemon_constants": {"types": "types",
+                          "evolution_types": "evolution_methods",
+                          "egg_groups": "egg_groups",
+                          "growth_rates": "growth_rates"},
+    "pokedex": {"national_dex": "pokedex"},
+}
+
+
+def _source_check(d: _Data, facts: ProjectFacts, reference: dict,
+                  records: dict, drift: dict | None) -> dict:
+    """What the reader of an export has to know about its completeness."""
+    counts, no_entry, undefined = {}, {}, {}
+    for kind, defined in facts.defined.items():
+        table = reference[kind]
+        counts[kind] = len(table)
+        have = {defined[c] for c in table if c in defined}
+        # Two names for one number are one thing; 0xFFFF is "no such move".
+        gone = [c for c, n in defined.items()
+                if n not in have and n != 0xFFFF]
+        extra = [c for c in table if defined and c not in defined]
+        if gone:
+            no_entry[kind] = gone
+        if extra:
+            undefined[kind] = extra
+    used = {"moves": list(reference["tm_hm"].values())
+            + list(reference["tutor_moves"] or []),
+            "abilities": [], "items": []}
+    for rec in records.values():
+        for g in LEARNSET_GROUPS:
+            used["moves"] += [e.get("move") for e in rec.get(g) or []]
+        for g in ("abilities", "innates"):
+            used["abilities"] += rec.get(g) or []
+        used["items"] += (rec.get("held_items") or {}).values()
+        used["items"] += [e.get("param") for e in rec.get("evolutions") or []]
+    missing = {}
+    for kind, names in used.items():
+        prefix = {"moves": "MOVE_", "abilities": "ABILITY_",
+                  "items": "ITEM_"}[kind]
+        gone = [n for n in dict.fromkeys(names) if isinstance(n, str)
+                and n.startswith(prefix) and n not in reference[kind]
+                and n != prefix + "NONE"]
+        if gone:
+            missing[kind] = gone
+    return {
+        "complete": not (missing or drift or "moves" in no_entry
+                         or "abilities" in no_entry),
+        "exported": counts,
+        "used_but_not_listed": missing,
+        "changed_since_opening": drift,
+        "defined_without_data": no_entry,
+        "not_defined_in_source": undefined,
+    }
+
+
+def source_check_text(check: dict) -> str:
+    """Plain-English warning for an export that is not complete, or ""."""
+    def names(table):
+        return "\n".join(
+            f"  {k.replace('_', ' ')}: {len(v)} ("
+            + ", ".join(map(str, v[:4])) + (", ..." if len(v) > 4 else "")
+            + ")" for k, v in table.items())
+    parts = []
+    if check["changed_since_opening"]:
+        parts.append("The project's files changed after it was opened, and "
+                     "the editor still holds the older data. Press F5 first "
+                     "(save your edits before that).\n"
+                     + names(check["changed_since_opening"]))
+    if check["used_but_not_listed"]:
+        parts.append("Used by the exported data, but the project's lists "
+                     "have no entry for them:\n"
+                     + names(check["used_but_not_listed"]))
+    hollow = {k: v for k, v in check["defined_without_data"].items()
+              if k != "items"}     # unused item numbers are normal
+    if hollow:
+        parts.append("Defined by the project, but without data:\n"
+                     + names(hollow))
+    return "\n\n".join(parts)
+
+
 def export_species(manager, root: str, species: Iterable[str] | None = None,
                    *, app_version: str = "", project_name: str = "",
                    family: bool = False,
-                   facts: ProjectFacts | None = None) -> dict:
+                   facts: ProjectFacts | None = None,
+                   check_source: bool = True) -> dict:
     """The export document for *species* (None = the whole roster).
     *family*: they are one evolution family, which the file then says.
+
+    *check_source*: also compare the editor's data with the files on disk as
+    they are now (``source_check`` in the document).
 
     Reads only. Unknown constants raise ValueError before anything is built.
     """
@@ -1145,6 +1306,9 @@ def export_species(manager, root: str, species: Iterable[str] | None = None,
     if unsupported:
         doc["unsupported"] = unsupported
     doc.update({
+        "source_check": _source_check(
+            d, facts, reference, records,
+            source_drift(manager) if check_source else None),
         "reference": reference,
         "reference_fingerprints": {k: fingerprint(v)
                                    for k, v in reference.items()},
@@ -1623,8 +1787,7 @@ def _check_learnset(c: _Checker, sp, group, value, current_objs) -> bool:
                 continue
             ok = c.number(sp, group, p + ".level", obj["level"], None,
                           lo=0, hi=hi) and ok
-            mid = (c.d.moves.get(move) or {}).get("id") \
-                if isinstance(c.d.moves.get(move), dict) else None
+            mid = _move_number(c.d, c.f, move)
             cap = c.f.level_up_move_id_max
             if _is_int(mid) and cap is not None and mid > cap:
                 c.err(sp, group, p + ".move", f"{move} has the id {mid}; a "
@@ -1649,11 +1812,11 @@ def _check_learnset(c: _Checker, sp, group, value, current_objs) -> bool:
         elif group == "tutor_moves":
             if not c.f.tutor_readable:
                 c.err(sp, group, p, "the project's tutor move table "
-                      "(sTutorMoves) could not be read")
+                      "could not be read")
                 ok = False
             elif move not in c.f.tutor_table:
                 c.err(sp, group, p + ".move", f"{move} is not in this "
-                      "project's tutor move table (sTutorMoves)")
+                      "project's tutor move table")
                 ok = False
             if obj.get("value", "") != "" or "method" in obj:
                 c.err(sp, group, p, "value/method are only kept for entries "
@@ -1669,11 +1832,12 @@ def _check_learnset(c: _Checker, sp, group, value, current_objs) -> bool:
         c.err(sp, group, group, f"has {len(value)} egg moves; the game reads "
               f"at most {c.f.egg_moves_array_count} (EGG_MOVES_ARRAY_COUNT)")
         ok = False
-    if group == "level_up_moves" and c.f.max_level_up_moves is not None \
-            and len(value) > c.f.max_level_up_moves:
-        c.warn(sp, group, group, f"has {len(value)} level-up moves; the Move "
-               f"Relearner only reads the first {c.f.max_level_up_moves} "
-               "(MAX_LEVEL_UP_MOVES)")
+    if group == "level_up_moves":
+        for note in learnset_limits.notes(
+                [o.get("move") for o in value if isinstance(o, dict)],
+                c.f.level_up_readers):
+            c.warn(sp, group, group,
+                   f"has {len(value)} level-up moves. {note}")
     return ok
 
 
@@ -1681,11 +1845,13 @@ def plan_import(manager, root: str, doc: Any, *,
                 species: Iterable[str] | None = None,
                 groups: Iterable[str] | None = None,
                 allow_conflicts: bool = False,
-                facts: ProjectFacts | None = None) -> ImportPlan:
+                facts: ProjectFacts | None = None,
+                drift: dict | None = None) -> ImportPlan:
     """Check *doc* against the open project and work out the changes.
 
     *species* / *groups* limit the import (None = everything in the file /
-    every editable group). Nothing is modified.
+    every editable group). *drift*: what ``source_drift`` found, to warn
+    that the check ran against older data. Nothing is modified.
     """
     plan = ImportPlan()
     E = lambda msg, sp="", grp="", path="": plan.errors.append(  # noqa: E731
@@ -1729,6 +1895,10 @@ def plan_import(manager, root: str, doc: Any, *,
     d = _Data(manager)
     c = _Checker(d, facts, plan)
 
+    for kind, names in (drift or {}).items():
+        c.warn("", "", "reference", f"{len(names)} {kind.replace('_', ' ')} "
+               "changed in the project's files after it was opened; press F5 "
+               "and import again to check against them")
     # Reference tables changed since the export: informational.
     ref_fps = doc.get("reference_fingerprints")
     if isinstance(ref_fps, dict) and chosen:

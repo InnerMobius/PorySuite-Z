@@ -2378,6 +2378,12 @@ class RefactorService:
                 # The JSON caches the sweep skips (moves.json above all: the
                 # key, its description, and every learnset that teaches it).
                 self._rename_token_in_json_caches(old, new)
+                # Lists and tables that name the move without its MOVE_, and
+                # the TUTOR_MOVE_* constant TUTOR(MOVE_*) expands to.
+                from core.teaching import rename_move_names
+                rename_move_names(root, old, new)
+                self._search_and_replace("TUTOR_" + old, "TUTOR_" + new,
+                                         preview_only=False)
                 # The description variable, so the next move save still finds
                 # this move's text instead of adding a duplicate.
                 self._rename_move_description_symbol(old, new)

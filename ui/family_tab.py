@@ -850,7 +850,7 @@ class FamilyTab(QWidget):
             return False
         try:
             doc = sj.export_species(manager, self._root, view.members,
-                                    facts=self._facts)
+                                    facts=self._facts, check_source=False)
             doc, species, groups = fb.build_document(doc, selected)
         except Exception as exc:
             _log.exception("%s: building the changes failed", title)
@@ -1209,6 +1209,23 @@ class FamilyTab(QWidget):
         self._basis.setStyleSheet("color: #b0bec5;")
         top.addWidget(self._basis, 1)
         lay.addLayout(top)
+        from ui.teachable_filter import TeachableFilterBar
+        find = QHBoxLayout()
+        self._mx_filter = TeachableFilterBar(
+            "Search move or TM/HM…",
+            compat=("A member can learn it", "No member can learn it"))
+        self._mx_filter.changed.connect(self._mx_apply_filter)
+        find.addWidget(self._mx_filter, 1)
+        self._mx_sort = QComboBox()
+        for label, key in (("In game order", ""), ("By name", "name"),
+                           ("By type", "type"), ("By category", "category"),
+                           ("Most members first", "members")):
+            self._mx_sort.addItem(label, key)
+        install_scroll_guard(self._mx_sort)
+        self._mx_sort.currentIndexChanged.connect(lambda *_: self.refresh())
+        find.addWidget(QLabel("Sort:"))
+        find.addWidget(self._mx_sort)
+        lay.addLayout(find)
         self._matrix = QTableWidget(0, 0)
         self._matrix.setToolTip(
             "Tick a box to let that Pokémon learn the move; untick to take it "
@@ -1226,7 +1243,7 @@ class FamilyTab(QWidget):
         self._matrix.setItemDelegate(CenteredCheckDelegate(self._matrix))
         self._matrix.itemChanged.connect(self._on_matrix_tick)
         lay.addWidget(self._matrix, 1)
-        row1 = QHBoxLayout()
+        row1, shown_row = QHBoxLayout(), QHBoxLayout()
         for text, tip, fn in (
                 ("Inherit from previous stage",
                  "Give the selected column's Pokémon every move its "
@@ -1239,15 +1256,25 @@ class FamilyTab(QWidget):
                 ("Clear row", "No member keeps the selected move.",
                  lambda: self._mx_fill(row=True, on=False)),
                 ("Tick column", "The selected Pokémon gets every move "
-                 "listed.", lambda: self._mx_fill(row=False, on=True)),
-                ("Clear column", "The selected Pokémon keeps none of these "
-                 "moves.", lambda: self._mx_fill(row=False, on=False))):
+                 "shown.", lambda: self._mx_fill(row=False, on=True)),
+                ("Clear column", "The selected Pokémon keeps none of the "
+                 "moves shown.", lambda: self._mx_fill(row=False, on=False)),
+                ("Tick all shown", "Every member gets every move shown: "
+                 "search or filter first to choose them.",
+                 lambda: self._mx_fill_shown(True)),
+                ("Clear all shown", "No member keeps any of the moves shown: "
+                 "search or filter first to choose them.",
+                 lambda: self._mx_fill_shown(False)),
+                ("Copy column to all", "Every member gets exactly the "
+                 "selected Pokémon's moves, among the moves shown.",
+                 self._mx_copy_column)):
             b = QPushButton(text)
             b.setToolTip(tip)
             b.clicked.connect(fn)
-            row1.addWidget(b)
-        row1.addStretch(1)
-        lay.addLayout(row1)
+            (shown_row if "shown" in tip else row1).addWidget(b)
+        for row in (row1, shown_row):
+            row.addStretch(1)
+            lay.addLayout(row)
         row2 = QHBoxLayout()
         self._egg_add = QComboBox()
         install_scroll_guard(self._egg_add)
@@ -1287,6 +1314,19 @@ class FamilyTab(QWidget):
         rows = fl.matrix_rows(kind, limits, {**current, **staged})
         rows += [r for r in self._extra_rows.get((fam.key, kind), [])
                  if r not in rows]
+        from ui.moves_tab_widget import move_facts
+        facts = {mv: move_facts(info.get(mv) or {}) for mv in rows}
+        self._mx_facts = facts
+        self._mx_filter.set_choices(
+            sorted({(f[1], f[0]) for f in facts.values() if f[0]}),
+            sorted({f[2] for f in facts.values() if f[2]}))
+        order = self._mx_sort.currentData()
+        if order == "members":
+            rows.sort(key=lambda mv: -sum(mv in s for s in staged.values()))
+        elif order:
+            rows.sort(key=lambda mv: (
+                {"type": facts[mv][1], "category": facts[mv][2]}.get(order, ""),
+                self._move_label(mv, info).casefold()))
         self._basis.setText(fl.describe_vanilla(vanilla_profiles(), kind))
         egg = kind == fl.KIND_EGG
         self._egg_add.setVisible(egg)
@@ -1340,6 +1380,57 @@ class FamilyTab(QWidget):
                     t.setItem(r, c, it)
         finally:
             self._building = False
+        self._mx_apply_filter()
+
+    def open_compatibility(self, kind: str) -> None:
+        """Show this family's table for *kind* (from the Moves tab)."""
+        self._kind.setCurrentIndex(max(0, self._kind.findData(kind)))
+        self._pages.setCurrentWidget(self._mx_page)
+        self.refresh()
+
+    def _mx_apply_filter(self) -> None:
+        """Show the rows the search and filters accept."""
+        _fam, _kind, staged = self._mx_context()
+        t = self._matrix
+        for r in range(t.rowCount()):
+            head, cell = t.verticalHeaderItem(r), t.item(r, 0)
+            if head is None or cell is None:
+                continue
+            mv = cell.data(_MOVE_ROLE)[1]
+            type_const, type_name, category = self._mx_facts.get(
+                mv, ("", "", ""))
+            t.setRowHidden(r, not self._mx_filter.accepts(
+                (head.text(), type_name, category), type_const, category,
+                any(mv in s for s in (staged or {}).values())))
+
+    def _mx_shown(self) -> List[str]:
+        """The moves of the rows shown."""
+        t = self._matrix
+        return [t.item(r, 0).data(_MOVE_ROLE)[1] for r in range(t.rowCount())
+                if not t.isRowHidden(r) and t.item(r, 0) is not None]
+
+    def _mx_fill_shown(self, on: bool) -> None:
+        _fam, kind, staged = self._mx_context()
+        if staged is None:
+            return
+        shown, limits = set(self._mx_shown()), self._limits()
+        for m in self._view.members:
+            if fl.available(kind, m, limits):
+                have = staged.get(m, set())
+                staged[m] = have | shown if on else have - shown
+        self.refresh()
+
+    def _mx_copy_column(self) -> None:
+        _fam, kind, staged = self._mx_context()
+        key = self._selected_cell()
+        if staged is None or not key:
+            return
+        shown, limits = set(self._mx_shown()), self._limits()
+        source = staged.get(key[0], set()) & shown
+        for m in self._view.members:
+            if fl.available(kind, m, limits):
+                staged[m] = (staged.get(m, set()) - shown) | source
+        self.refresh()
 
     def _mx_context(self):
         fam = self._net.family_of(self._species) if self._net else None
@@ -1395,10 +1486,8 @@ class FamilyTab(QWidget):
                     (staged.setdefault(member, set()).add if on
                      else staged.setdefault(member, set()).discard)(mv)
         else:
-            moves = [self._matrix.item(r, 0).data(_MOVE_ROLE)[1]
-                     for r in range(self._matrix.rowCount())]
-            staged[m] = set(moves) | staged.get(m, set()) if on else \
-                staged.get(m, set()) - set(moves)
+            shown, have = set(self._mx_shown()), staged.get(m, set())
+            staged[m] = have | shown if on else have - shown
         self.refresh()
 
     def _mx_add_egg_row(self) -> None:

@@ -6,6 +6,12 @@ This guide covers common setup issues and how to reset the application if someth
 
 The game normally stores cries compressed, which adds noise to hissy or sharp sounds. Open **Pokemon > Cry**, play the listed versions (they play the way the game will) and choose the smallest one that sounds right. If the game stays silent for a cry set up by hand without compression, choose any version there and save: the cry's table entry is corrected with it.
 
+### A species data export says it would not be complete
+
+The message names what is missing. "Files changed after it was opened" means the game's source was changed outside PorySuite-Z (a git pull, a text editor) while the project was open: save your own edits, press **F5** and export again. "Defined by the project, but without data" names moves or abilities that have a number in the source but no entry in its tables yet.
+
+Older versions could show or export an outdated move list when a stored file in `src/data` was newer than the source it came from. Opening the project now compares the contents, so nothing has to be deleted by hand.
+
 ## Text
 
 ### The build stops with "no mapping exists for double quote"
@@ -607,6 +613,8 @@ Species, Moves and Dex panes appear empty.
 For the Moves pane specifically, ensure the selected species has entries under
 `"species_moves"` in `src/data/moves.json`.
 For the Moves pane specifically, FireRed projects now rebuild `species_moves` automatically from the headers when the cache is missing. If the table is still empty after reload, confirm the resolved `repo_root` points at your project and that the header files exist.
+
+Moves, learnsets, machines and tutor moves changed outside PorySuite (a git pull, an engine patch, a text editor) are picked up when the project is opened. While it is open, press F5.
 
 If the move dropdowns are empty or TM/HM lists are missing, run **Tools > Rebuild Caches** so moves.json and the header-derived learnsets are regenerated before reopening the project. Automated coverage in `tests/test_cache_tools.py` exercises this path, so a failure after rebuilding usually indicates missing header files or an incorrect project root.
 > **Side-effects to watch for**

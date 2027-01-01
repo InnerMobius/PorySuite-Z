@@ -28,7 +28,8 @@ _COPY = ("include", os.path.join("src", "data"),
          # The Family Balance analysis reads ability mechanics and the
          # breeding rules from these.
          os.path.join("src", "battle_script_commands.c"),
-         os.path.join("src", "daycare.c"), "charmap.txt")
+         os.path.join("src", "daycare.c"),
+         os.path.join("src", "move_descriptions.c"), "charmap.txt")
 
 
 def make_project(dst) -> str:

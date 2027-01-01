@@ -25,6 +25,8 @@ from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, Optional, Sequence, Set, Tuple
 
 from core import family_balance as fb
+from core import learnset_limits
+from core.learnset_limits import ReaderLimits
 
 KIND_TMHM = fb.F_TMHM
 KIND_TUTOR = fb.F_TUTOR
@@ -43,7 +45,7 @@ class Limits:
     ``None`` means "could not be read": nothing is refused for it here, the
     import check still applies."""
     max_level: Optional[int] = None
-    max_level_up_moves: Optional[int] = None
+    level_up_readers: ReaderLimits = ReaderLimits()
     egg_moves_max: Optional[int] = None
     machines: Dict[str, str] = field(default_factory=dict)   # TM01 -> move
     tutor_table: List[str] = field(default_factory=list)
@@ -62,14 +64,14 @@ def limits_from_facts(facts) -> Limits:
         hi = min(hi, cap)
     return Limits(
         max_level=hi,
-        max_level_up_moves=num(facts.max_level_up_moves),
+        level_up_readers=facts.level_up_readers,
         egg_moves_max=num(facts.egg_moves_array_count),
         machines=dict(facts.machines),
         tutor_table=list(facts.tutor_table),
         tutor_readable=bool(getattr(facts, "tutor_readable", True)),
         level_up_species=set(facts.level_up_species) or None,
-        tmhm_species=set(facts.tmhm_species) or None,
-        tutor_species=set(facts.tutor_species) or None)
+        tmhm_species=facts.tmhm_species or None,
+        tutor_species=facts.tutor_species or None)
 
 
 def _lvl(v) -> Optional[int]:
@@ -254,22 +256,19 @@ def level_up_warnings(pairs: Sequence[Tuple[Optional[int], str]],
     """What is worth knowing about a level-up list before applying it. None
     of these block applying, and nothing is ever cut from the list.
 
-    ``MAX_LEVEL_UP_MOVES`` is not a limit on the list: levelling up and a new
-    Pokémon's starting moves read the whole list (up to its end marker). It
-    sizes only the Move Relearner's list and the daycare's copy of a
-    parent's level-up moves, which stop after that many entries."""
+    Levelling up and a new Pokémon's starting moves read the whole list (up
+    to its end marker). Which other readers stop earlier depends on the
+    project: see ``core.learnset_limits``."""
     limits = limits or Limits()
     out: List[str] = []
     if not pairs:
         out.append("No level-up moves at all: it will know no moves when "
                    "caught or given (the game fills in nothing).")
-    cap = limits.max_level_up_moves
-    if cap is not None and len(pairs) > cap:
-        out.append(
-            f"{len(pairs)} moves, more than MAX_LEVEL_UP_MOVES ({cap}). "
-            f"Levelling up and the starting moves still use all of them; "
-            f"only the Move Relearner and breeding read just the first "
-            f"{cap}, so the last {len(pairs) - cap} are missing there.")
+    short = learnset_limits.notes([mv for _lv, mv in pairs],
+                                  limits.level_up_readers)
+    if short:
+        out.append(f"{len(pairs)} moves. Levelling up and the starting "
+                   "moves use all of them. " + " ".join(short))
     # A move known at level 1 and learned again later is vanilla practice
     # (an evolved form lists its previous stage's first moves at level 1),
     # so only repeats after the starting moves are mentioned.

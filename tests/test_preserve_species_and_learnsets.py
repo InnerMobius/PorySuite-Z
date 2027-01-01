@@ -120,7 +120,7 @@ _GENDER = {"MON_MALE": 0, "MON_FEMALE": 254, "MON_GENDERLESS": 255}
 def _gender_as_extracted(v):
     """The extractor's reading (core/pokemon_data_extractor.py)."""
     m = re.search(r"PERCENT_FEMALE\(\s*([0-9.]+)\s*\)", v)
-    return int(round(float(m.group(1)) * 255 / 100)) if m else _GENDER[v]
+    return int(float(m.group(1)) * 255 / 100) if m else _GENDER[v]
 
 
 def _parse_species(text):
@@ -437,7 +437,8 @@ def test_tutor_move_outside_the_tutor_table_survives_an_edit(learn_project):
 _LEARNSET_METHODS = (
     "load_species_learnset_table", "save_species_learnset_table",
     "_read_learnset_tabs", "_LEARNSET_TAB_METHODS", "_refresh_learnset_option_cache",
-    "_parse_tutor_move_options", "_learnset_set_cell_widget",
+    "_learnset_set_cell_widget", "_fill_teachable", "_filter_teachable",
+    "_move_facts", "_project_move", "_TEACH_MOVE_ROLE", "_TEACH_FACTS_ROLE",
     "_attach_move_text_commit", "_select_learnset_move", "_note_unresolved_move",
     "_move_display_name", "_guard_wheel", "_tmhm_apply_filter",
     "_tutor_apply_filter", "_UNRESOLVED_MOVE_PREFIX",
@@ -462,8 +463,8 @@ def _learnset_window(root, moves):
     w.project_info = {"dir": str(root)}
     w.setWindowModified = lambda *_: None
     w._level_up_table = QTableWidget(0, 2)
-    w._tmhm_table = QTableWidget(0, 3)
-    w._tutor_table = QTableWidget(0, 2)
+    w._tmhm_table = QTableWidget(0, 6)
+    w._tutor_table = QTableWidget(0, 5)
     w._egg_table = QTableWidget(0, 1)
     return w, store
 

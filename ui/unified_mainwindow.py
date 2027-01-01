@@ -696,6 +696,15 @@ class UnifiedMainWindow(QMainWindow):
             lambda: self._species_json("import_species_json"))
         tools_menu.addAction(species_import_action)
 
+        dex_reports_action = QAction("Dex Overview and Reports…", self)
+        dex_reports_action.setToolTip(
+            "Every species in one table you can sort and filter, what\n"
+            "changed between two species data exports, and which trainers'\n"
+            "automatic movesets a learnset edit alters. Changes nothing.")
+        dex_reports_action.triggered.connect(
+            lambda: self._species_json("open_dex_reports"))
+        tools_menu.addAction(dex_reports_action)
+
         # ONE entry for every repair. Each of these used to have its own menu
         # item, and the list only grows as older bugs get repairs — the menu
         # was turning into a list of repairs with the real tools buried among
@@ -2486,11 +2495,11 @@ class UnifiedMainWindow(QMainWindow):
             self.log_message(f"After-build song check: all {n} checked song(s) are as intended.")
 
     def _species_json(self, method: str):
-        """Run the Pokemon editor's species JSON export or import."""
+        """Run one of the Pokemon editor's species data tools."""
         ps = getattr(self, "_porysuite_window", None)
         if not self.project_info or ps is None or \
                 getattr(ps, "source_data", None) is None:
-            QMessageBox.information(self, "Species Data (JSON)",
+            QMessageBox.information(self, "Species Data",
                                     "The project's species data isn't "
                                     "loaded yet.")
             return

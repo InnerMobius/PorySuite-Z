@@ -2428,12 +2428,26 @@ class PokemonMoves(pokemon_data.PokemonMoves):
         # Instantiate your corresponding extractor class
         self.instantiate_extractor(pee.MovesDataExtractor)
         self._resolve_header_paths()
+        self._follow_teaching_tables()
 
-        # Seed move descriptions from the C source file into JSON if not yet populated.
-        # This ensures descriptions survive save/reload even if the user never opens
-        # the Moves tab.
-        if not self.data.get("move_descriptions"):
-            self._seed_move_descriptions()
+    def _follow_teaching_tables(self) -> None:
+        """moves.json is a copy; who can learn which machine or tutor move is
+        what the game's own tables say. Bring the copy up to date in memory
+        (a git pull, a hand edit or a machine given another move leaves it
+        behind) and count that as loaded, not as an edit."""
+        from core.teaching import load_teaching, merge_from_sources
+        species_moves = self.data.get("species_moves")
+        if not isinstance(species_moves, dict):
+            return
+        try:
+            changed = merge_from_sources(species_moves,
+                                         load_teaching(self._repo_root))
+        except Exception:
+            logger.exception("TM/HM and tutor tables could not be compared")
+            return
+        if changed:
+            self.original_data = json.loads(json.dumps(self.data))
+            self.snapshot_c_baseline()
 
     def _resolve_header_paths(self) -> None:
         root = self._repo_root
@@ -2487,42 +2501,6 @@ class PokemonMoves(pokemon_data.PokemonMoves):
         from app_info import get_cache_dir
         cache = get_cache_dir(self.project_info.get("dir", ""))
         entry["backup"] = os.path.normpath(os.path.join(cache, "backups", normalized))
-
-    def _seed_move_descriptions(self) -> None:
-        """Parse move_descriptions.c and populate self.data['move_descriptions'].
-
-        Called once during init if the JSON cache is empty, so descriptions
-        survive save/reload even if the user never opens the Moves tab.
-        """
-        try:
-            import re
-            descs_path = os.path.join(self._repo_root, "src", "move_descriptions.c")
-            if not os.path.isfile(descs_path):
-                return
-            with open(descs_path, "r", encoding="utf-8", errors="replace") as f:
-                text = f.read()
-            result: dict[str, str] = {}
-            head_pat = re.compile(r"gMoveDescription_([A-Za-z0-9]+)\s*\[\]\s*=\s*_\(", re.S)
-            pos = 0
-            while True:
-                m = head_pat.search(text, pos)
-                if not m:
-                    break
-                suffix = m.group(1)
-                const = "MOVE_" + re.sub(r"([A-Z])", r"_\1", suffix).upper().lstrip("_")
-                start = m.end()
-                end = text.find(");", start)
-                if end == -1:
-                    break
-                parts = re.findall(r'"((?:[^\\"]|\\.)*)"', text[start:end])
-                raw = "".join(parts)
-                desc = raw.replace('\\"', '"').replace("\\\\", "\\")
-                result[const] = desc
-                pos = end + 2
-            if result:
-                self.data["move_descriptions"] = result
-        except Exception:
-            pass
 
     def _header_for_key(self, file_key: str) -> tuple[str, bool]:
         try:
@@ -2952,108 +2930,24 @@ class PokemonMoves(pokemon_data.PokemonMoves):
         except Exception:
             pass
 
-        # Update TM/HM learnsets
+        # Update the TM/HM and tutor tables, in whatever form they are.
         try:
-            import re
-            try:
-                with ReadSourceFile(self.project_info, self.get_file_path("TMHM_SETS_H", True)) as fh:
-                    tm_text = fh.read()
-            except Exception:
-                tm_text = ""
-            if tm_text:
-                def _rebuild_tm_expr(sp: str) -> str | None:
-                    entries = [e for e in species_moves.get(sp, []) if _method(e) in ("TM", "HM")]
-                    if not entries:
-                        return None
-                    tokens = []
-                    for e in entries:
-                        kind = str(e.get("value") or "").strip().upper()  # e.g., TM06 or HM01
-                        mv = str(e.get("move") or "MOVE_NONE")
-                        base = mv[len("MOVE_"):] if mv.startswith("MOVE_") else mv
-                        if kind:
-                            tokens.append(f"TMHM({kind}_{base})")
-                    if not tokens:
-                        return None
-                    return "TMHM_LEARNSET(" + "\n                                        | ".join(sorted(tokens)) + ")"
-
-                def _tm_sub(m):
-                    sp = m.group(1)
-                    expr = _rebuild_tm_expr(sp)
-                    return f"[{sp}]        = {expr}," if expr else m.group(0)
-
-                tm_text = re.sub(
-                    r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*TMHM_LEARNSET\((?:.|\n)*?\)\,",
-                    _tm_sub,
-                    tm_text,
-                )
-                rel_tm, tm_exists = self._header_for_key("TMHM_SETS_H")
-                if tm_exists:
-                    with WriteSourceFile(self.project_info, rel_tm) as fh:
-                        fh.write(tm_text)
-                else:
-                    self._log_missing_header(rel_tm)
+            from core.teaching import load_teaching, write_source
+            teach = load_teaching(self._repo_root)
+            for table, rewrite in (
+                    (teach.machine_table, teach.rewrite_machines),
+                    (teach.tutor_table, teach.rewrite_tutors)):
+                if not table:
+                    continue
+                text, _done, left = rewrite(
+                    {sp: e or [] for sp, e in species_moves.items()
+                     if sp in table.rows})
+                if left:
+                    logger.warning("%s: not rewritten for %s",
+                                   table.path, ", ".join(left))
+                write_source(table.path, text)
         except Exception:
-            pass
-
-        # Update tutor learnsets (bitmask rendered as OR of TUTOR(MOVE_*))
-        try:
-            import re
-            try:
-                with ReadSourceFile(self.project_info, self.get_file_path("TUTOR_SETS_H", True)) as fh:
-                    tut_text = fh.read()
-            except Exception:
-                tut_text = ""
-            if tut_text:
-                # Valid tutor moves = the RHS of the engine's sTutorMoves[] table.
-                # A move not in here has no TUTOR_MOVE_* constant, so writing
-                # TUTOR(<it>) would expand to an undefined symbol and break the
-                # build — filter those out (auto-repair of mis-saved data).
-                valid_tutor: set = set()
-                _tm = re.search(
-                    r"sTutorMoves\s*\[[^\]]*\]\s*=\s*\{(.*?)\}\s*;", tut_text, re.DOTALL)
-                if _tm:
-                    valid_tutor = set(re.findall(r"=\s*(MOVE_[A-Z0-9_]+)", _tm.group(1)))
-
-                def _rebuild_tutor_line(sp: str, on_disk=()) -> str:
-                    # A move already in this species' line stays even when it
-                    # is not in sTutorMoves (the project builds it some other
-                    # way); only a NEW unlisted move is left out.
-                    entries = [e for e in species_moves.get(sp, []) if _method(e) == "TUTOR"]
-                    seen: list = []
-                    for e in entries:
-                        mv = e.get("move")
-                        if (mv and (not valid_tutor or mv in valid_tutor
-                                    or mv in on_disk)
-                                and mv not in seen):
-                            seen.append(mv)
-                    if not seen:
-                        return " 0"   # existing line with no valid tutors -> reset to 0
-                    tokens = [f"TUTOR({mv})" for mv in sorted(seen)]
-                    return " " + "\n                         | ".join(tokens)
-
-                def _tut_sub(m):
-                    sp = m.group(1)
-                    on_disk = set(re.findall(r"TUTOR\((MOVE_\w+)\)", m.group(0)))
-                    return f"[{sp}] ={_rebuild_tutor_line(sp, on_disk)},"
-
-                # DOTALL + non-greedy so MULTI-LINE bitmask entries
-                # ([SPECIES_X] = TUTOR(A)\n | TUTOR(B),) are matched and rewritten,
-                # not only single-line ones. species_moves holds every species read
-                # from this same file, so a matched line always has complete data.
-                tut_text = re.sub(
-                    r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*.*?,",
-                    _tut_sub,
-                    tut_text,
-                    flags=re.DOTALL,
-                )
-                rel_tutor, tutor_exists = self._header_for_key("TUTOR_SETS_H")
-                if tutor_exists:
-                    with WriteSourceFile(self.project_info, rel_tutor) as fh:
-                        fh.write(tut_text)
-                else:
-                    self._log_missing_header(rel_tutor)
-        except Exception:
-            pass
+            logger.exception("TM/HM and tutor tables could not be written")
 
         # Updating egg moves can be added similarly; for now we leave them unchanged
         # Update egg moves blocks: egg_moves(SPECIES_BASE, MOVE_A, MOVE_B, ...)
@@ -3465,27 +3359,11 @@ class PokemonDataManager(pokemon_data.PokemonDataManager):
                         except Exception:
                             continue
                         _ensure(mv.group(2), "LEVEL", level)
-            # TM/HM
-            tm = self._fr_read_header_lines(*root_parts, "tmhm_learnsets.h")
-            if tm:
-                sp_pat = re.compile(rf"\[\s*{re.escape(species)}\s*\]\s*=\s*TMHM_LEARNSET\((.*?)\)", re.S)
-                tok_pat = re.compile(r"TMHM\((TM\d+_[A-Z0-9_]+|HM\d+_[A-Z0-9_]+)\)")
-                blob = "\n".join(tm)
-                m = sp_pat.search(blob)
-                if m:
-                    for tok in tok_pat.findall(m.group(1)):
-                        kind, rest = tok.split('_', 1)
-                        _ensure(f"MOVE_{rest}", "TM" if kind.startswith("TM") else "HM", kind)
-            # Tutor
-            tut = self._fr_read_header_lines(*root_parts, "tutor_learnsets.h")
-            if tut:
-                sp_pat = re.compile(rf"\[\s*{re.escape(species)}\s*\]\s*=\s*([^\n]+?)\,")
-                mv_pat = re.compile(r"TUTOR\((MOVE_[A-Z0-9_]+)\)")
-                blob = "\n".join(tut)
-                m = sp_pat.search(blob)
-                if m:
-                    for mv in mv_pat.findall(m.group(1)):
-                        _ensure(mv, "TUTOR", "")
+            # TM/HM and tutor
+            from core.teaching import load_teaching, species_entries
+            out.extend(species_entries(
+                load_teaching(LocalUtil(self.project_info).repo_root()),
+                species))
             # Egg
             egg = self._fr_read_header_lines(*root_parts, "egg_moves.h")
             if egg:
@@ -3507,58 +3385,14 @@ class PokemonDataManager(pokemon_data.PokemonDataManager):
     def _fr_build_move_desc_map(self) -> None:
         if self._fr_move_desc_ready:
             return
-        try:
-            import re
-            text = "\n".join(self._fr_read_header_lines("src", "move_descriptions.c"))
-            # Match entries like: [MOVE_POUND] = _("Text with \\n+            # newlines");
-            # Capture escaped sequences inside the C string.
-            pat = re.compile(r"\[\s*(MOVE_[A-Z0-9_]+)\s*\]\s*=\s*_\(\s*\"((?:[^\\\"]|\\.)*)\"\s*\)\s*;", re.S)
-            for m in pat.finditer(text):
-                key = m.group(1)
-                raw = m.group(2)
-                # Unescape common sequences like \n
-                # Keep \n literal so editors see line breaks tokens exactly as in source
-                desc = raw.replace("\\\"", '"').replace("\\\\", "\\")
-                self._fr_move_desc_overlay[key] = desc
-        except Exception:
-            self._fr_move_desc_overlay = {}
+        from core.move_source import read_descriptions
+        self._fr_move_desc_overlay = read_descriptions("\n".join(
+            self._fr_read_header_lines("src", "move_descriptions.c")))
         self._fr_move_desc_ready = True
 
     def _fr_get_move_description(self, move: str) -> str:
-        if not self._fr_move_desc_ready:
-            try:
-                self._fr_build_move_desc_map2()
-            except Exception:
-                self._fr_build_move_desc_map()
+        self._fr_build_move_desc_map()
         return self._fr_move_desc_overlay.get(move, "")
-
-    def _fr_build_move_desc_map2(self) -> None:
-        if self._fr_move_desc_ready:
-            return
-        import re
-        text = "\n".join(self._fr_read_header_lines("src", "move_descriptions.c"))
-        # FireRed uses variables like gMoveDescription_Pound[] = _("...");
-        head_pat = re.compile(r"gMoveDescription_([A-Za-z0-9]+)\s*\[\]\s*=\s*_\(", re.S)
-        pos = 0
-        while True:
-            m = head_pat.search(text, pos)
-            if not m:
-                break
-            suffix = m.group(1)
-            # Convert CamelCase (KarateChop) to MOVE_KARATE_CHOP
-            const = "MOVE_" + re.sub(r"([A-Z])", r"_\1", suffix).upper().lstrip('_')
-            start = m.end()
-            end = text.find(");", start)
-            if end == -1:
-                break
-            block = text[start:end]
-            parts = re.findall(r"\"((?:[^\\\"]|\\.)*)\"", block)
-            raw = "".join(parts)
-            # Keep \n literal tokens for editing precision
-            desc = raw.replace("\\\"", '"').replace("\\\\", "\\")
-            self._fr_move_desc_overlay[const] = desc
-            pos = end + 2
-        self._fr_move_desc_ready = True
 
     # Override: species moves without touching files on load
     def get_species_moves(self, species: str) -> list:
@@ -3584,11 +3418,7 @@ class PokemonDataManager(pokemon_data.PokemonDataManager):
         pm = self.data.get("pokemon_moves")
         base = pm.data.get("moves", {}) if pm and pm.data else {}
         # Build description map once
-        if not self._fr_move_desc_ready:
-            try:
-                self._fr_build_move_desc_map2()
-            except Exception:
-                self._fr_build_move_desc_map()
+        self._fr_build_move_desc_map()
         # Shallow copy to avoid mutating backing JSON in memory
         out = {}
         for mv, info in base.items():

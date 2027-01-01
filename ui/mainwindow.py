@@ -219,6 +219,7 @@ import app_util
 from local_env import LocalUtil
 from app_info import APP_NAME, AUTHOR, get_data_dir
 import core as _core
+from core.gender_ratio import from_percent, to_c as gender_to_c
 from core.file_io import write_text_if_changed
 # C1 containment: raised when a rename's own replacement rule would rewrite
 # other, unrelated identifiers. Every rename handler below catches it and
@@ -612,6 +613,8 @@ QTabBar::tab:hover:!selected {
             if _ml is not None:
                 self._install_dirty_delegate(_ml)
             self.ui.moves_widget.rename_requested.connect(self._on_move_rename)
+            self.ui.moves_widget.distribution_requested.connect(
+                self._open_move_distribution)
             self.ui.mainTabs.addTab(self.ui.moves_widget, "Moves")
             self.moves_main_tab_index = self.ui.mainTabs.indexOf(self.ui.moves_widget)
         except Exception:
@@ -705,6 +708,7 @@ QTabBar::tab:hover:!selected {
         self.learnset_tmhm_move_map: dict = {}   # "TM06" -> "MOVE_TOXIC"
         self.learnset_tutor_moves: list = []      # all known tutor move constants
         self._learnset_cache_valid = False        # invalidated on data load
+        self._level_up_readers = None             # core.learnset_limits
         self._build_learnset_ui()
 
         # ── Species info tab enhancements ─────────────────────────────────────
@@ -5584,16 +5588,7 @@ QTabBar::tab:hover:!selected {
         """int gender ratio (model form) → C macro (append_species form)."""
         if not isinstance(val, int):
             return "MON_GENDERLESS"
-        if val == 255:
-            return "MON_GENDERLESS"
-        if val == 0:
-            return "MON_MALE"
-        if val == 254:
-            return "MON_FEMALE"
-        pct = round(val * 100 / 255, 1)
-        if pct == int(pct):
-            pct = int(pct)
-        return f"PERCENT_FEMALE({pct})"
+        return gender_to_c(val)
 
     def _form_stats_from_species_info(self, si):
         """Convert a model species_info dict into the flat stats dict that
@@ -5964,7 +5959,90 @@ QTabBar::tab:hover:!selected {
         # Time of day is RTC-dependent (PorySuite adds no clock); offer the
         # conventional periods a project's PorySuite_GetTimeOfDay would report.
         opts["FORM_CHANGE_TIME_OF_DAY"] = [("0", "Morning"), ("1", "Day"), ("2", "Night")]
+        moves = []
+        try:
+            for k, v in (self.source_data.get_pokemon_moves() or {}).items():
+                name = v.get("name") if isinstance(v, dict) else None
+                moves.append((k, name or k))
+        except Exception:
+            logging.getLogger(__name__).exception("form rules: moves")
+        opts["FORM_CHANGE_BATTLE_MOVE"] = moves
+        opts["FORM_CHANGE_BATTLE_STANCE_SHIELD"] = [("0", "Any status move")] + moves
+        opts["FORM_CHANGE_BATTLE_WEATHER"] = [
+            (c, c[len("B_WEATHER_"):].replace("_", " ").capitalize())
+            for c in self._header_defines(proj, "battle.h", "B_WEATHER_")]
+        opts["FORM_CHANGE_BATTLE_HIT"] = [
+            (c, c[len("FORM_HIT_"):].replace("_", " ").capitalize())
+            for c in self._header_defines(proj, "form_change_types.h", "FORM_HIT_")]
+        for method in ("FORM_CHANGE_BATTLE_STANCE_BLADE", "FORM_CHANGE_BATTLE_KO",
+                       "FORM_CHANGE_BATTLE_SWITCH_OUT"):
+            opts[method] = [("0", "—")]
         return opts
+
+    @staticmethod
+    def _header_defines(proj, header, prefix):
+        """The names starting with *prefix* that the project defines in
+        include/constants/*header*, in order."""
+        try:
+            with open(os.path.join(proj or "", "include", "constants", header),
+                      encoding="utf-8") as f:
+                return re.findall(rf"^#define\s+({prefix}\w+)\s+\S", f.read(), re.M)
+        except OSError:
+            return []
+
+    # What the further fields of a project's `struct FormChange` hold, for the
+    # names PorySuite knows. Any other field is offered as a number to type.
+    _FORM_FIELD_TEXT = {
+        "ability": ("Needs ability", "Only while it has this ability."),
+        "fromSpecies": ("Only from", "Only from this form."),
+        "minLevel": ("From level", "Only from this level. 0 = any level."),
+        "maxHpPercent": ("HP at most %",
+                         "Only while it has at most this share of its HP. 0 = it does not matter."),
+    }
+
+    def _form_change_fields(self, proj, species_choices):
+        """The columns for the fields a rule has past its parameter, read from
+        the project's own struct."""
+        from core.append_species import form_change_fields
+        out = []
+        for name in form_change_fields(proj) if proj else []:
+            label, tip = self._FORM_FIELD_TEXT.get(
+                name, (re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", name).capitalize(), name))
+            options = None
+            if name == "ability":
+                options = [("0", "Any")]
+                abilities = self.source_data.get_pokemon_abilities() or {}
+                options += [(k, (v.get("name") if isinstance(v, dict) else None) or k)
+                            for k, v in abilities.items() if k != "ABILITY_NONE"]
+            elif name.lower().endswith("species"):
+                options = [("0", "Any form")] + [(c, label_.strip())
+                                                 for label_, c in species_choices]
+            out.append({"label": label, "tip": tip, "options": options})
+        return out
+
+    @staticmethod
+    def _form_method_notes(proj):
+        """{FORM_CHANGE_*: the comment behind it in the project's header}: what
+        the parameter means there, in the project's own words."""
+        out = {}
+        last = None
+        try:
+            with open(os.path.join(proj or "", "include", "constants",
+                                   "form_change_types.h"), encoding="utf-8") as f:
+                lines = f.read().splitlines()
+        except OSError:
+            return out
+        for line in lines:
+            m = re.match(r"#define\s+(FORM_CHANGE_\w+)\s+\d+\s*//\s*(.+)", line)
+            go_on = re.match(r"\s+//\s*(.+)", line)
+            if m:
+                last = m.group(1)
+                out[last] = m.group(2).strip()
+            elif go_on and last:
+                out[last] += " " + go_on.group(1).strip()
+            else:
+                last = None
+        return out
 
     # Triggers PorySuite has a dedicated, guided UI for (friendly label + a real
     # Parameter dropdown). Everything else the project's engine defines is offered
@@ -5975,6 +6053,19 @@ QTabBar::tab:hover:!selected {
         ("FORM_CHANGE_WEATHER", "Overworld weather"),
         ("FORM_CHANGE_FLAG", "After a story flag is set"),
         ("FORM_CHANGE_STATUS", "Has a status condition"),
+        ("FORM_CHANGE_HP_BELOW", "In battle: HP below %"),
+        ("FORM_CHANGE_BATTLE_HP_ABOVE", "In battle: HP at least %"),
+        ("FORM_CHANGE_BATTLE_TURN_HP_BELOW", "In battle, turn end: HP at most %"),
+        ("FORM_CHANGE_BATTLE_TURN_HP_ABOVE", "In battle, turn end: HP above %"),
+        ("FORM_CHANGE_BATTLE_HP_BELOW_STAYS", "In battle: once HP is at most %"),
+        ("FORM_CHANGE_BATTLE_WEATHER", "In battle: weather"),
+        ("FORM_CHANGE_BATTLE_TURN", "In battle: every turn end"),
+        ("FORM_CHANGE_BATTLE_STANCE_BLADE", "In battle: before a damaging move"),
+        ("FORM_CHANGE_BATTLE_STANCE_SHIELD", "In battle: before a status move"),
+        ("FORM_CHANGE_BATTLE_MOVE", "In battle: after using a move"),
+        ("FORM_CHANGE_BATTLE_HIT", "In battle: when it is hit"),
+        ("FORM_CHANGE_BATTLE_KO", "In battle: after a knock-out"),
+        ("FORM_CHANGE_BATTLE_SWITCH_OUT", "In battle: after leaving the field"),
     ]
     # Not offered for NEW rules: END is the list terminator; ITEM_USE has no in-game
     # dispatch hook yet (a dead option).
@@ -6009,7 +6100,8 @@ QTabBar::tab:hover:!selected {
             nice = const[len("FORM_CHANGE_"):].replace("_", " ").title()
             out.append((f"Undefined: {nice}", const))
         if not out:                                          # parse failed → guided set
-            out = [(label, const) for const, label in self._FORM_METHOD_FRIENDLY]
+            out = [(label, const) for const, label in self._FORM_METHOD_FRIENDLY
+                   if "_BATTLE_" not in const and const != "FORM_CHANGE_HP_BELOW"]
         return out
 
     def _edit_form_changes(self, species_const):
@@ -6047,7 +6139,9 @@ QTabBar::tab:hover:!selected {
         try:
             dlg = FormChangeDialog(self, who, choices,
                                    self._form_change_param_options(proj), entries,
-                                   self._form_change_methods(proj))
+                                   self._form_change_methods(proj),
+                                   self._form_change_fields(proj, choices),
+                                   self._form_method_notes(proj))
             accepted = dlg.exec()
         except Exception as exc:
             import traceback
@@ -6146,7 +6240,12 @@ flags reset every time you change maps.</li>
 <li><b>Has a status condition</b> &mdash; while the mon is poisoned / burned / asleep / etc.;
 reverts when cured. Works both walking around <b>and during battle</b> (it re-checks at the
 end of each turn).</li>
+<li><b>In battle: &hellip;</b> &mdash; only offered when your project&rsquo;s engine has them: a share of
+HP, the battle weather, a move, a knock-out, every other turn. Rest the mouse on a rule to read what
+your project says about its trigger and parameter. These forms end with the battle.</li>
 </ul>
+<p>When your project&rsquo;s rules have more conditions (an ability, a level, a form to start from),
+each has a column of its own. &ldquo;Any&rdquo; and 0 mean it does not matter.</p>
 
 <h3>When it updates</h3>
 <p>Outside battle, forms re-check at safe moments: opening the Pok&eacute;mon menu, entering
@@ -6314,7 +6413,9 @@ in the game.</p>
                 entries.append({"method": "", "target": fc, "param": ""})
         opts = self._form_change_param_options(proj) if proj else {}
         methods = self._form_change_methods(proj)   # project-parsed triggers (+ 'Undefined:' extras)
-        panel.load(who, choices, opts, entries, methods)   # load() is _loading-guarded
+        panel.load(who, choices, opts, entries, methods,   # load() is _loading-guarded
+                   self._form_change_fields(proj, choices),
+                   self._form_method_notes(proj))
         self._forms_tab_species = species
         # Freshly loaded = clean, unless these are kept unsaved rules.
         self._form_rules_dirty = pending is not None
@@ -7134,8 +7235,7 @@ in the game.</p>
             m = re.search(r"PERCENT_FEMALE\(\s*([0-9.]+)\s*\)", t)
             if m:
                 try:
-                    pct = float(m.group(1))
-                    return int(round(pct * 255 / 100))
+                    return from_percent(m.group(1))
                 except Exception:
                     return None
             return None
@@ -8137,7 +8237,7 @@ in the game.</p>
             except Exception:
                 pct = 0
             # Map UI percent 0-100 -> engine byte 0-254. Reserve 255 for Genderless.
-            gr_val = int(round(pct * 254 / 100))
+            gr_val = from_percent(pct)
             # Lossless round-trip: if the stored byte maps back to the same percent
             # the UI currently shows, reuse the stored byte to avoid a spurious
             # dirty mark from a pure view-only click-through.
@@ -8444,7 +8544,7 @@ in the game.</p>
                 pct = int(self.ui.gender_ratio.value())
             except Exception:
                 pct = 0
-            eng = int(round(pct * 254 / 100))
+            eng = from_percent(pct)
             self.update_gender_ratio(eng)
             # Persist slider changes immediately into in-memory species data
             try:
@@ -11360,6 +11460,54 @@ QTabBar::tab:hover:!selected {
         row.addWidget(self.species_json_export_btn, 1)
         row.addWidget(self.species_json_import_btn, 1)
         vbox.addLayout(row)
+        self.dex_reports_btn = QPushButton("Overview and Reports…")
+        self.dex_reports_btn.setToolTip(
+            "Every species in one table you can sort and filter, what "
+            "changed between two exports, and which trainers' automatic "
+            "movesets a learnset edit alters. Changes nothing.")
+        self.dex_reports_btn.clicked.connect(lambda: self.open_dex_reports())
+        vbox.addWidget(self.dex_reports_btn)
+
+    def open_dex_reports(self) -> None:
+        """Dex Overview and Reports. Reads only; unsaved edits included."""
+        from ui.dialogs.dex_reports_dialog import DexReportsDialog
+        if not getattr(self, "source_data", None):
+            QMessageBox.information(self, "Dex Overview and Reports",
+                                    "No project is open.")
+            return
+        old = getattr(self, "_dex_reports_dialog", None)
+        if old is not None:
+            old.close()
+            old.deleteLater()
+        self._dex_reports_dialog = DexReportsDialog(
+            self, self._dex_report_data, self._open_species_from_family)
+        self._dex_reports_dialog.show()
+
+    def _dex_report_data(self) -> dict:
+        """What the Dex Overview and Reports window draws."""
+        from core import species_json as sj
+        from core import trainer_impact as ti
+        from core.app_info import VERSION
+        self._flush_species_page_for_json()
+        root = self.project_info.get("dir", "")
+        saved = _plugin_baseline(self.source_data, "pokemon_moves")
+        if saved is None:
+            saved = self.source_data.data["pokemon_moves"].data
+        trainers, parties = self.trainers_editor.trainers_and_parties(
+            root, self.source_data.get_pokemon_trainers())
+        return {
+            "document": sj.export_species(
+                self.source_data, root, app_version=VERSION,
+                project_name=self.project_info.get("name", ""),
+                check_source=False),
+            "saved_learnsets": ti.learnsets_from_entries(
+                (saved or {}).get("species_moves")),
+            "trainers": trainers, "parties": parties,
+            "trainer_name": lambda c: self.trainers_editor.stored_name(
+                trainers.get(c))
+            or c[len("TRAINER_"):].replace("_", " ").title(),
+            "slots": ti.moves_per_mon(root),
+        }
 
     def _species_json_entries(self) -> list:
         """The species as the editor's species list shows them (its order,
@@ -11477,6 +11625,16 @@ QTabBar::tab:hover:!selected {
                 self.source_data, root, chosen, app_version=VERSION,
                 family=is_family,
                 project_name=self.project_info.get("name", ""))
+            problem = sj.source_check_text(doc["source_check"])
+            if problem and QMessageBox.warning(
+                    self, "Export Species Data",
+                    f"This export would not be complete.\n\n{problem}\n\n"
+                    "Export anyway?",
+                    QMessageBox.StandardButton.Yes
+                    | QMessageBox.StandardButton.Cancel,
+                    QMessageBox.StandardButton.Cancel) \
+                    != QMessageBox.StandardButton.Yes:
+                return
             sj.write_export(doc, path)
         except Exception as exc:
             logging.exception("species JSON export failed")
@@ -11486,6 +11644,9 @@ QTabBar::tab:hover:!selected {
         QMessageBox.information(
             self, "Export Species Data",
             f"Exported {len(doc['species'])} species to:\n{path}\n\n"
+            "Reference lists in the file: "
+            + ", ".join(f"{n} {k}" for k, n in
+                        doc["source_check"]["exported"].items()) + ".\n\n"
             "The file's format is described in the PorySuite-Z docs "
             "(SPECIES_JSON_SCHEMA.md).")
 
@@ -11514,11 +11675,13 @@ QTabBar::tab:hover:!selected {
             return
         self._flush_species_page_for_json()
         facts = sj.ProjectFacts(root)
+        drift = sj.source_drift(self.source_data)
 
         def _plan(species, groups, allow):
             return sj.plan_import(self.source_data, root, doc,
                                   species=species, groups=groups,
-                                  allow_conflicts=allow, facts=facts)
+                                  allow_conflicts=allow, facts=facts,
+                                  drift=drift)
         dlg = SpeciesImportDialog(self, doc, _plan,
                                   entries=self._species_json_entries(),
                                   path=os.path.basename(path))
@@ -12807,38 +12970,26 @@ QTabBar::tab:hover:!selected {
         hbox.addWidget(btn_family)
         hbox.addWidget(self._learnset_clear_button(self._level_up_table, "level-up"))
         vbox.addLayout(hbox)
+        self._level_up_limit_note = QLabel()
+        self._level_up_limit_note.setWordWrap(True)
+        self._level_up_limit_note.setStyleSheet("color: #ffb74d;")
+        self._level_up_limit_note.hide()
+        vbox.addWidget(self._level_up_limit_note)
+        self._level_up_limit_timer = QTimer(self)
+        self._level_up_limit_timer.setSingleShot(True)
+        self._level_up_limit_timer.timeout.connect(self._show_level_up_limits)
+        for changed in (self._level_up_table.model().rowsInserted,
+                        self._level_up_table.model().rowsRemoved):
+            changed.connect(lambda *_: self._level_up_limit_timer.start(0))
         self._learnset_tabs.addTab(tab_level, "Level-Up")
 
         # ── Tab 2: TM / HM ───────────────────────────────────────────
         tab_tmhm = QWidget()
         vbox2 = QVBoxLayout(tab_tmhm)
-        # Search + bulk-toggle controls for the (often long) TM/HM list.
-        tmhm_ctrl = QHBoxLayout()
-        self._tmhm_search = QLineEdit()
-        self._tmhm_search.setPlaceholderText("Search TM/HM or move name…")
-        self._tmhm_search.setClearButtonEnabled(True)
-        self._tmhm_search.textChanged.connect(self._tmhm_apply_filter)
-        tmhm_ctrl.addWidget(self._tmhm_search, 1)
-        btn_tmhm_check_all = QPushButton("Check All")
-        btn_tmhm_uncheck_all = QPushButton("Uncheck All")
-        btn_tmhm_check_all.clicked.connect(lambda: self._tmhm_set_all_checked(True))
-        btn_tmhm_uncheck_all.clicked.connect(lambda: self._tmhm_set_all_checked(False))
-        tmhm_ctrl.addWidget(btn_tmhm_check_all)
-        tmhm_ctrl.addWidget(btn_tmhm_uncheck_all)
-        vbox2.addLayout(tmhm_ctrl)
-        self._tmhm_table = QTableWidget(0, 4)
-        self._tmhm_table.setHorizontalHeaderLabels(["", "TM/HM", "Move", "Notes"])
-        # Use Interactive so resizes don't scan all rows on every insertRow()
-        self._tmhm_table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.Interactive)
-        self._tmhm_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Interactive)
-        self._tmhm_table.horizontalHeader().setSectionResizeMode(
-            2, QHeaderView.ResizeMode.Stretch)
-        self._tmhm_table.horizontalHeader().setDefaultSectionSize(80)
-        self._tmhm_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self._tmhm_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self._tmhm_table.itemChanged.connect(self._tmhm_item_changed)
+        self._tmhm_filter, self._tmhm_table = self._build_teachable_list(
+            vbox2, "Search TM/HM or move name…",
+            ["", "TM/HM", "Type", "Category", "Move", "Notes"],
+            self._tmhm_apply_filter, self._tmhm_set_all_checked, "TMHM")
         self._setup_move_labels(self._tmhm_table, vbox2)
         vbox2.addWidget(self._tmhm_table)
         self._learnset_tabs.addTab(tab_tmhm, "TM / HM")
@@ -12846,32 +12997,12 @@ QTabBar::tab:hover:!selected {
         # ── Tab 3: Tutor ─────────────────────────────────────────────
         tab_tutor = QWidget()
         vbox3 = QVBoxLayout(tab_tutor)
-        # Tutor moves are a FIXED engine set (sTutorMoves[]) — a checkbox list of
-        # the valid tutor moves, checked per species (bitfield), NOT a free-form
-        # pick-any-move list (which could write moves the engine can't compile).
-        tutor_ctrl = QHBoxLayout()
-        self._tutor_search = QLineEdit()
-        self._tutor_search.setPlaceholderText("Search tutor move name…")
-        self._tutor_search.setClearButtonEnabled(True)
-        self._tutor_search.textChanged.connect(self._tutor_apply_filter)
-        tutor_ctrl.addWidget(self._tutor_search, 1)
-        btn_tutor_check_all = QPushButton("Check All")
-        btn_tutor_uncheck_all = QPushButton("Uncheck All")
-        btn_tutor_check_all.clicked.connect(lambda: self._tutor_set_all_checked(True))
-        btn_tutor_uncheck_all.clicked.connect(lambda: self._tutor_set_all_checked(False))
-        tutor_ctrl.addWidget(btn_tutor_check_all)
-        tutor_ctrl.addWidget(btn_tutor_uncheck_all)
-        vbox3.addLayout(tutor_ctrl)
-        self._tutor_table = QTableWidget(0, 3)
-        self._tutor_table.setHorizontalHeaderLabels(["", "Move", "Notes"])
-        self._tutor_table.horizontalHeader().setSectionResizeMode(
-            0, QHeaderView.ResizeMode.Interactive)
-        self._tutor_table.horizontalHeader().setSectionResizeMode(
-            1, QHeaderView.ResizeMode.Stretch)
-        self._tutor_table.horizontalHeader().setDefaultSectionSize(80)
-        self._tutor_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
-        self._tutor_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
-        self._tutor_table.itemChanged.connect(self._tutor_item_changed)
+        # A tick list of the tutor moves the project has, not a free-form pick:
+        # the game can only teach the moves its own tutor list holds.
+        self._tutor_filter, self._tutor_table = self._build_teachable_list(
+            vbox3, "Search tutor move name…",
+            ["", "Type", "Category", "Move", "Notes"],
+            self._tutor_apply_filter, self._tutor_set_all_checked, "TUTOR")
         self._setup_move_labels(self._tutor_table, vbox3)
         vbox3.addWidget(self._tutor_table)
         self._learnset_tabs.addTab(tab_tutor, "Tutor")
@@ -12903,6 +13034,117 @@ QTabBar::tab:hover:!selected {
     # own move lists (only the type and PP are the project's). They are painted
     # beside the moves: no dropdown entry, stored move or saved value is
     # touched. Rules: core/move_labels.py.
+
+    def _build_teachable_list(self, layout, search_text: str, columns: list,
+                              apply_filter, set_all, kind: str):
+        """The search/filter bar, buttons and tick list of one teaching tab."""
+        from ui.teachable_filter import TeachableFilterBar, make_sortable
+        bar = TeachableFilterBar(search_text)
+        bar.changed.connect(apply_filter)
+        layout.addWidget(bar)
+        row = QHBoxLayout()
+        for text, on in (("Check All", True), ("Uncheck All", False)):
+            button = QPushButton(text)
+            button.setToolTip("Only the rows shown now: search or filter "
+                              "first to change just those.")
+            button.clicked.connect(lambda _=False, on=on: set_all(on))
+            row.addWidget(button)
+        row.addStretch(1)
+        family = QPushButton("Edit the whole family…")
+        family.setToolTip("The same list for every member of this Pokémon's "
+                          "evolution family side by side.")
+        family.clicked.connect(lambda: self._edit_family_teaching(kind))
+        row.addWidget(family)
+        if kind == "TMHM":
+            machines = QPushButton("TM/HM assignments…")
+            machines.setToolTip("Which move each machine of this project "
+                                "teaches: change, add or remove.")
+            machines.clicked.connect(self._open_machine_assignments)
+            row.addWidget(machines)
+        layout.addLayout(row)
+        table = QTableWidget(0, len(columns))
+        table.setHorizontalHeaderLabels(columns)
+        header = table.horizontalHeader()
+        # Interactive, so a fill does not measure every row again and again.
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(len(columns) - 2,
+                                    QHeaderView.ResizeMode.Stretch)
+        header.setDefaultSectionSize(80)
+        header.setToolTip("Click a title to sort by it; click again to "
+                          "reverse.")
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        table.itemChanged.connect(self._teachable_item_changed)
+        make_sortable(table)
+        return bar, table
+
+    def _edit_family_teaching(self, kind: str) -> None:
+        """Go to the evolution family's compatibility table."""
+        if getattr(self, "family_tab", None) is None:
+            return
+        tabs = self.family_tab.parentWidget()
+        while tabs is not None and not isinstance(tabs, QTabWidget):
+            tabs = tabs.parentWidget()
+        if tabs is not None:
+            tabs.setCurrentWidget(self.family_tab)
+        self.family_tab.open_compatibility(
+            "tm_hm_moves" if kind == "TMHM" else "tutor_moves")
+
+    def _open_machine_assignments(self) -> None:
+        """Which move each machine teaches. The window writes the project's
+        files and reloads it, so pending edits are saved or dropped first."""
+        root = (self.project_info or {}).get("dir")
+        if not root:
+            return
+        if self.isWindowModified():
+            QMessageBox.information(
+                self, "TM/HM Assignments",
+                "There are unsaved changes. Changing a machine rewrites the "
+                "project's files and reloads the project, so save your work "
+                "first (File > Save), or press F5 to drop it.")
+            return
+        from core.app_info import state_path
+        from ui.dialogs.machine_assignments_dialog import (
+            MachineAssignmentsDialog)
+        MachineAssignmentsDialog(
+            self, root, self._move_display_name, self._move_facts,
+            self._family_move_combo, self._refresh_project,
+            state_path("machine_backups")).exec()
+
+    def _open_move_distribution(self) -> None:
+        """Who learns every move of the project, and how."""
+        from ui.dialogs.move_distribution_dialog import MoveDistributionDialog
+        root = (self.project_info or {}).get("dir")
+        if not root:
+            return
+        names = {}
+
+        def load():
+            from core.move_distribution import (build_rows, find_sources,
+                                                move_numbers)
+            from core.teaching import load_teaching
+            self._flush_species_page_for_json()
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                names.update({e.const: e.name for e in
+                              self._species_json_entries()})
+                pm = self.source_data.data["pokemon_moves"].data
+                teach = load_teaching(root)
+                return build_rows(
+                    pm.get("moves") or {}, pm.get("species_moves") or {},
+                    teach, find_sources(root, teach), move_numbers(root),
+                    self._move_display_name,
+                    self._move_facts)
+            finally:
+                QApplication.restoreOverrideCursor()
+
+        old = getattr(self, "_distribution_dialog", None)
+        if old is not None:
+            old.close()
+        self._distribution_dialog = MoveDistributionDialog(
+            self, load, lambda sp: names.get(sp) or sp,
+            self._open_species_from_family)
+        self._distribution_dialog.show()
 
     def _setup_move_labels(self, table, layout) -> None:
         """Give *table* its Notes column, dropdown notes and the bar above it."""
@@ -13564,6 +13806,17 @@ QTabBar::tab:hover:!selected {
             pass
         return -1
 
+    def _show_level_up_limits(self) -> None:
+        """Say when the open project's game would not read the whole list."""
+        from core import learnset_limits
+        table = self._level_up_table
+        moves = [str(self._learnset_row_values(table, row)[1])
+                 for row in range(table.rowCount())]
+        found = (learnset_limits.notes(moves, self._level_up_readers)
+                 if self._level_up_readers else [])
+        self._level_up_limit_note.setText(" ".join(found))
+        self._level_up_limit_note.setVisible(bool(found))
+
     def _level_up_remove_row(self) -> None:
         table = self._level_up_table
         row = self._focused_row(table)
@@ -13596,47 +13849,111 @@ QTabBar::tab:hover:!selected {
             table.removeRow(row)
             self.setWindowModified(True)
 
-    def _tutor_item_changed(self, item) -> None:
+    def _teachable_item_changed(self, item) -> None:
         if item.column() == 0:
             self.setWindowModified(True)
 
-    def _tutor_apply_filter(self, text=None) -> None:
-        """Show only tutor rows whose move name contains the search text. Called on
-        each keystroke and re-applied after repopulation (persists across species)."""
-        table = getattr(self, "_tutor_table", None)
-        if table is None:
-            return
-        if text is None:
-            search = getattr(self, "_tutor_search", None)
-            text = search.text() if search is not None else ""
-        q = (text or "").strip().lower()
-        for row in range(table.rowCount()):
-            move_item = table.item(row, 1)
-            move = move_item.text().lower() if move_item else ""
-            table.setRowHidden(row, bool(q) and q not in move)
+    def _tutor_apply_filter(self) -> None:
+        self._filter_teachable(getattr(self, "_tutor_table", None),
+                               getattr(self, "_tutor_filter", None))
 
     def _tutor_set_all_checked(self, checked: bool) -> None:
-        """Check/uncheck every VISIBLE tutor row (respects the search filter, so you
-        can filter to a subset and toggle just those)."""
-        table = getattr(self, "_tutor_table", None)
+        self._check_teachable(getattr(self, "_tutor_table", None), checked)
+
+    def _tmhm_apply_filter(self) -> None:
+        self._filter_teachable(getattr(self, "_tmhm_table", None),
+                               getattr(self, "_tmhm_filter", None))
+
+    def _tmhm_set_all_checked(self, checked: bool) -> None:
+        self._check_teachable(getattr(self, "_tmhm_table", None), checked)
+
+    def _filter_teachable(self, table, bar) -> None:
+        """Show the rows the filter bar accepts. Applied again after the list
+        is refilled, so it stays while you go from species to species."""
+        if table is None or bar is None:
+            return
+        for row in range(table.rowCount()):
+            box = table.item(row, 0)
+            texts = [table.item(row, c).text()
+                     for c in range(1, table.columnCount() - 1)
+                     if table.item(row, c) is not None]
+            kind, category = box.data(self._TEACH_FACTS_ROLE) or ("", "")
+            table.setRowHidden(row, not bar.accepts(
+                texts, kind, category,
+                box.checkState() == Qt.CheckState.Checked))
+
+    def _check_teachable(self, table, checked: bool) -> None:
+        """Tick or untick every row SHOWN, so a search or filter narrows what
+        a button changes."""
         if table is None:
             return
         state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
         changed = False
         with QSignalBlocker(table):
             for row in range(table.rowCount()):
-                if table.isRowHidden(row):
-                    continue
                 item = table.item(row, 0)
-                if item is not None and item.checkState() != state:
+                if (not table.isRowHidden(row) and item is not None
+                        and item.checkState() != state):
                     item.setCheckState(state)
                     changed = True
         if changed:
+            table.viewport().update()
             self.setWindowModified(True)
+
+    # On the tick box of a teaching list: its code or move, the move it
+    # stands for, and its (type, category).
+    _TEACH_MOVE_ROLE = int(Qt.ItemDataRole.UserRole) + 1
+    _TEACH_FACTS_ROLE = int(Qt.ItemDataRole.UserRole) + 2
+
+    def _move_facts(self, move: str) -> tuple:
+        """(type constant, type name, category name) of a project move."""
+        from ui.moves_tab_widget import move_facts
+        return move_facts(self._project_move(move))
+
+    def _fill_teachable(self, table, bar, rows, checked) -> None:
+        """One row per (code, move) of *rows*; ticked when its code is in
+        *checked*. *code* is the machine, or the move itself for a tutor."""
+        from core.teaching import machine_sort_key
+        from ui.teachable_filter import SortItem, apply_sort
+        types, categories = {}, set()
+        with QSignalBlocker(table):
+            table.setRowCount(0)
+            table.setRowCount(len(rows))
+            for row, (code, move) in enumerate(rows):
+                kind, kind_name, category = self._move_facts(move)
+                if kind:
+                    types[kind] = kind_name
+                if category:
+                    categories.add(category)
+                box = SortItem()
+                box.setFlags(Qt.ItemFlag.ItemIsUserCheckable
+                             | Qt.ItemFlag.ItemIsEnabled)
+                box.setCheckState(Qt.CheckState.Checked if code in checked
+                                  else Qt.CheckState.Unchecked)
+                box.setData(Qt.ItemDataRole.UserRole, code)
+                box.setData(self._TEACH_MOVE_ROLE, move)
+                box.setData(self._TEACH_FACTS_ROLE, (kind, category))
+                cells = [box]
+                if code != move:
+                    cells.append(SortItem(code, machine_sort_key(code)))
+                cells += [SortItem(kind_name), SortItem(category),
+                          SortItem(self._move_display_name(move) if move else "")]
+                cells[-1].setData(Qt.ItemDataRole.UserRole, move)
+                for col, cell in enumerate(cells):
+                    if col:
+                        cell.setFlags(cell.flags() & ~Qt.ItemFlag.ItemIsEditable)
+                    table.setItem(row, col, cell)
+            apply_sort(table)
+        if bar is not None:
+            bar.set_choices(sorted((n, t) for t, n in types.items()),
+                            sorted(categories))
+        self._refresh_move_notes(table)
+        for col in range(table.columnCount() - 2):
+            table.resizeColumnToContents(col)
 
     def _warn_unlisted_tutor_moves(self) -> None:
         """On project load: list per-species tutor assignments whose move is not
-        in the project's sTutorMoves[] table (e.g. left by an older free-form
+        in the project's tutor list (e.g. left by an older free-form
         Tutor editor, or a table edited by hand).
 
         Nothing is changed. The assignments stay in the project data and are
@@ -13684,7 +14001,7 @@ QTabBar::tab:hover:!selected {
             lines.append(f"\u2026and {extra} more.")
         text = (
             f"{len(unlisted)} move-tutor assignment(s) in this project use a move "
-            f"that is not in the project's tutor table (sTutorMoves):\n\n"
+            f"that is not in the project's tutor list:\n\n"
             + "\n".join(lines)
             + "\n\nThey have been KEPT in your data and nothing was changed. They are "
             "left out when the tutor learnsets are written, because the game cannot "
@@ -13707,49 +14024,6 @@ QTabBar::tab:hover:!selected {
             QTimer.singleShot(0, _show)
         except Exception:
             _show()
-
-    def _tmhm_item_changed(self, item) -> None:
-        if item.column() == 0:
-            self.setWindowModified(True)
-
-    def _tmhm_apply_filter(self, text=None) -> None:
-        """Show only TM/HM rows whose code or move name contains the search text.
-        Called on every keystroke and re-applied after the table is repopulated
-        (so the filter persists across species switches)."""
-        table = getattr(self, "_tmhm_table", None)
-        if table is None:
-            return
-        if text is None:
-            search = getattr(self, "_tmhm_search", None)
-            text = search.text() if search is not None else ""
-        q = (text or "").strip().lower()
-        for row in range(table.rowCount()):
-            code_item = table.item(row, 1)
-            move_item = table.item(row, 2)
-            code = code_item.text().lower() if code_item else ""
-            move = move_item.text().lower() if move_item else ""
-            match = (not q) or (q in code) or (q in move)
-            table.setRowHidden(row, not match)
-
-    def _tmhm_set_all_checked(self, checked: bool) -> None:
-        """Check or uncheck every TM/HM row currently VISIBLE — so a search filter
-        lets you bulk-toggle just the subset you've narrowed to (with no filter,
-        that's every row)."""
-        table = getattr(self, "_tmhm_table", None)
-        if table is None:
-            return
-        state = Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
-        changed = False
-        with QSignalBlocker(table):
-            for row in range(table.rowCount()):
-                if table.isRowHidden(row):
-                    continue
-                item = table.item(row, 0)
-                if item is not None and item.checkState() != state:
-                    item.setCheckState(state)
-                    changed = True
-        if changed:
-            self.setWindowModified(True)
 
     def _refresh_learnset_option_cache(self) -> None:
         """Build option lists for all 4 learnset editor tabs.
@@ -13777,75 +14051,40 @@ QTabBar::tab:hover:!selected {
         self.learnset_move_options = move_keys
         self.learnset_moves_map = moves_map  # kept for display-name lookup
 
-        tmhm_map: dict = {}   # "TM06" → "MOVE_TOXIC"
+        # Every machine and tutor move the project has, compatible or not, read
+        # from its own tables (nothing about their number is assumed).
+        from core.teaching import TeachingData, load_teaching, machine_sort_key
+        proj = (self.project_info or {}).get("dir")
+        try:
+            teach = load_teaching(proj) if proj else TeachingData(root="")
+        except Exception:
+            logging.getLogger(__name__).exception(
+                "TM/HM and tutor data could not be read")
+            teach = TeachingData(root="")
+        tmhm_map = teach.move_of        # "TM06" -> "MOVE_TOXIC"
+        # A machine only a species' stored entry knows is still shown.
         try:
             pm = getattr(self.source_data, "data", {}).get("pokemon_moves")
-            if pm and getattr(pm, "data", None):
-                species_map = pm.data.get("species_moves") or {}
-                for entries in species_map.values():
-                    for entry in entries or []:
-                        method = str(entry.get("method") or "").upper()
-                        move = str(entry.get("move") or "").strip()
-                        value = str(entry.get("value") or "").strip().upper()
-                        if method in {"TM", "HM"} and value and move:
-                            if value not in tmhm_map:
-                                tmhm_map[value] = move
+            species_map = (getattr(pm, "data", None) or {}).get("species_moves") or {}
+            for entries in species_map.values():
+                for entry in entries or []:
+                    code = str(entry.get("value") or "").strip().upper()
+                    move = str(entry.get("move") or "").strip()
+                    if (str(entry.get("method") or "").upper() in {"TM", "HM"}
+                            and code and move):
+                        tmhm_map.setdefault(code, move)
         except Exception:
-            pass
-        if not tmhm_map:
-            for i in range(1, 51):
-                tmhm_map[f"TM{i:02d}"] = ""
-            for i in range(1, 9):
-                tmhm_map[f"HM{i:02d}"] = ""
-
-        def sort_key(code: str) -> tuple:
-            code = (code or "").upper()
-            prefix = 0 if code.startswith("TM") else (1 if code.startswith("HM") else 2)
-            digits = ''.join(ch for ch in code[2:] if ch.isdigit())
-            try:
-                number = int(digits)
-            except Exception:
-                number = 999
-            return (prefix, number, code)
-
-        self.learnset_tmhm_options = sorted(tmhm_map.keys(), key=sort_key)
+            logging.getLogger(__name__).exception("stored machines not read")
+        self.learnset_tmhm_options = sorted(tmhm_map, key=machine_sort_key)
         self.learnset_tmhm_move_map = tmhm_map
-        # Tutor moves are a FIXED engine set (sTutorMoves[]), not free-form — parse
-        # the project's own table so the list is dynamic per project, never hardcoded.
-        self.learnset_tutor_moves = self._parse_tutor_move_options()
-        self._learnset_cache_valid = True
-
-    def _parse_tutor_move_options(self) -> list:
-        """Parse the engine's sTutorMoves[] table → ordered list of the valid tutor
-        move constants for THIS project. Dynamic (per project), never hardcoded.
-        Returns [] if the table can't be found."""
-        proj = (self.project_info or {}).get("dir")
-        if not proj:
-            return []
-        candidates = [
-            os.path.join(proj, "src", "data", "pokemon", "tutor_learnsets.h"),
-            os.path.join(proj, "src", "data", "tutor_learnsets.h"),
-            os.path.join(proj, "data", "pokemon", "tutor_learnsets.h"),
-            os.path.join(proj, "data", "tutor_learnsets.h"),
-        ]
-        path = next((p for p in candidates if os.path.isfile(p)), None)
-        if not path:
-            return []
+        self.learnset_tutor_moves = list(teach.tutor_moves)
         try:
-            with open(path, "r", encoding="utf-8", errors="ignore") as f:
-                text = f.read()
-        except OSError:
-            return []
-        m = re.search(r"sTutorMoves\s*\[[^\]]*\]\s*=\s*\{(.*?)\}\s*;", text, re.DOTALL)
-        if not m:
-            return []
-        moves, seen = [], set()
-        for mm in re.finditer(r"=\s*(MOVE_[A-Z0-9_]+)", m.group(1)):
-            mv = mm.group(1)
-            if mv not in seen:
-                seen.add(mv)
-                moves.append(mv)
-        return moves
+            from core.learnset_limits import read_limits
+            self._level_up_readers = read_limits(proj) if proj else None
+        except Exception:
+            self._level_up_readers = None
+            logging.getLogger(__name__).exception("learnset readers not read")
+        self._learnset_cache_valid = True
 
     # Marker shown on a learnset row whose move constant this project does
     # not define. The row stays selectable and the ORIGINAL constant is kept
@@ -14261,55 +14500,17 @@ QTabBar::tab:hover:!selected {
         table.resizeColumnToContents(0)
 
         # ── TM/HM tab ───────────────────────────────────────────────
-        tm_table = self._tmhm_table
-        with QSignalBlocker(tm_table):
-            tm_table.setRowCount(0)
-            for code in self.learnset_tmhm_options:
-                row = tm_table.rowCount()
-                tm_table.insertRow(row)
-                check_item = QTableWidgetItem()
-                check_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-                check_item.setCheckState(
-                    Qt.CheckState.Checked if code in tmhm_checked else Qt.CheckState.Unchecked)
-                check_item.setData(Qt.ItemDataRole.UserRole, code)
-                tm_table.setItem(row, 0, check_item)
-                code_item = QTableWidgetItem(code)
-                code_item.setFlags(code_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                tm_table.setItem(row, 1, code_item)
-                move_const = self.learnset_tmhm_move_map.get(code, "")
-                move_display = self._move_display_name(move_const) if move_const else ""
-                move_item = QTableWidgetItem(move_display)
-                move_item.setData(Qt.ItemDataRole.UserRole, move_const)
-                move_item.setFlags(move_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                tm_table.setItem(row, 2, move_item)
-        self._refresh_move_notes(tm_table)
-        tm_table.resizeColumnToContents(0)
-        tm_table.resizeColumnToContents(1)
-        # Re-apply any active search filter to the freshly rebuilt rows.
+        self._fill_teachable(
+            self._tmhm_table, getattr(self, "_tmhm_filter", None),
+            [(code, self.learnset_tmhm_move_map.get(code, ""))
+             for code in self.learnset_tmhm_options], tmhm_checked)
         self._tmhm_apply_filter()
 
         # ── Tutor tab ────────────────────────────────────────────────
-        # Checkbox list of the fixed engine tutor moves; checked = this species can
-        # be taught it. Invalid moves (not in the table) simply never appear.
-        tutor_table = self._tutor_table
-        with QSignalBlocker(tutor_table):
-            tutor_table.setRowCount(0)
-            for move_const in self.learnset_tutor_moves:
-                row = tutor_table.rowCount()
-                tutor_table.insertRow(row)
-                check_item = QTableWidgetItem()
-                check_item.setFlags(Qt.ItemFlag.ItemIsUserCheckable | Qt.ItemFlag.ItemIsEnabled)
-                check_item.setCheckState(
-                    Qt.CheckState.Checked if move_const in tutor_checked else Qt.CheckState.Unchecked)
-                check_item.setData(Qt.ItemDataRole.UserRole, move_const)
-                tutor_table.setItem(row, 0, check_item)
-                name_item = QTableWidgetItem(self._move_display_name(move_const))
-                name_item.setData(Qt.ItemDataRole.UserRole, move_const)
-                name_item.setFlags(name_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-                tutor_table.setItem(row, 1, name_item)
-        self._refresh_move_notes(tutor_table)
-        tutor_table.resizeColumnToContents(0)
-        # Re-apply any active search filter to the freshly rebuilt rows.
+        # The project's own tutor moves; one missing from its list never shows.
+        self._fill_teachable(
+            self._tutor_table, getattr(self, "_tutor_filter", None),
+            [(mv, mv) for mv in self.learnset_tutor_moves], tutor_checked)
         self._tutor_apply_filter()
 
         # ── Egg Moves tab ────────────────────────────────────────────
@@ -14370,28 +14571,26 @@ QTabBar::tab:hover:!selected {
         level_rows.sort(key=lambda e: e["value"])
         tabs["LEVEL"] = level_rows
 
-        # TM/HM moves — checked rows only; derive method from code prefix
-        tm_table = self._tmhm_table
-        for row in range(tm_table.rowCount()):
-            check_item = tm_table.item(row, 0)
-            if check_item and check_item.checkState() == Qt.CheckState.Checked:
-                code = str(check_item.data(Qt.ItemDataRole.UserRole) or "")
-                move_item = tm_table.item(row, 2)
-                move = (move_item.data(Qt.ItemDataRole.UserRole) or move_item.text()).strip() if move_item else ""
-                if code and move:
-                    method = "HM" if code.upper().startswith("HM") else "TM"
-                    tabs["TMHM"].append({"move": move, "method": method, "value": code})
+        # TM/HM and tutor moves: ticked rows, hidden ones included. In list
+        # order, however the rows are sorted on screen.
+        def ticked(table):
+            out = {}
+            for row in range(table.rowCount()):
+                box = table.item(row, 0)
+                if box and box.checkState() == Qt.CheckState.Checked:
+                    out[str(box.data(Qt.ItemDataRole.UserRole) or "")] = str(
+                        box.data(self._TEACH_MOVE_ROLE) or "")
+            return out
 
-        # Tutor moves — checked rows only (fixed engine tutor set; can never save a
-        # move the engine has no TUTOR_MOVE_* constant for).
-        tutor_table = self._tutor_table
-        valid_tutor = set(getattr(self, "learnset_tutor_moves", []) or [])
-        for row in range(tutor_table.rowCount()):
-            check_item = tutor_table.item(row, 0)
-            if check_item and check_item.checkState() == Qt.CheckState.Checked:
-                move = str(check_item.data(Qt.ItemDataRole.UserRole) or "").strip()
-                if move and (not valid_tutor or move in valid_tutor):
-                    tabs["TUTOR"].append({"move": move, "method": "TUTOR", "value": ""})
+        codes = ticked(self._tmhm_table)
+        for code in self.learnset_tmhm_options:
+            if codes.get(code):
+                method = "HM" if code.upper().startswith("HM") else "TM"
+                tabs["TMHM"].append({"move": codes[code], "method": method, "value": code})
+        taught = ticked(self._tutor_table)
+        for move in self.learnset_tutor_moves:
+            if move in taught:
+                tabs["TUTOR"].append({"move": move, "method": "TUTOR", "value": ""})
 
         # Egg moves
         egg_table = self._egg_table
@@ -14474,7 +14673,7 @@ QTabBar::tab:hover:!selected {
         moves.extend(e for e in current if _m(e) not in known)
 
         # Compare CANONICALLY (order-insensitive): a mon's TM/tutor/egg moves are
-        # SETS, and the Tutor tab now lists them in the engine's sTutorMoves order
+        # SETS, and the Tutor tab now lists them in the project's own order
         # rather than the stored order — an exact list compare would flag every
         # species that has tutor moves as "edited" just by viewing it. Sort both
         # sides by (method, move, value) so only a genuine add/remove/level-change
@@ -16650,26 +16849,6 @@ QTabBar::tab:hover:!selected {
         if not lines:
             return -1
 
-        def _gender_ratio_str(val):
-            """Integer gender ratio as the C the game compiles to that value."""
-            if val == 255:
-                return "MON_GENDERLESS"
-            if val == 0:
-                return "MON_MALE"
-            if val == 254:
-                return "MON_FEMALE"
-            # The shortest PERCENT_FEMALE(p) that the extractor reads back as
-            # exactly `val` (it stores round(p * 255 / 100)), so an edited
-            # ratio survives the next reload unchanged.
-            for places in (0, 1, 2, 3):
-                lo = val * 100 / 255
-                for cand in (round(lo, places), round(lo + 10 ** -places, places)):
-                    if int(round(cand * 255 / 100)) == val:
-                        txt = (f"{cand:.{places}f}" if places
-                               else str(int(cand)))
-                        return f"PERCENT_FEMALE({txt})"
-            return str(val)
-
         refused = []
 
         def _set_field(block, field, value_str, sp_const):
@@ -16834,11 +17013,11 @@ QTabBar::tab:hover:!selected {
                     if _want("genderRatio"):
                         if isinstance(gr, int):
                             block = _set_field(block, "genderRatio",
-                                               _gender_ratio_str(gr),
+                                               gender_to_c(gr),
                                                species_const)
                         elif isinstance(gr, str) and gr.isdigit():
                             block = _set_field(block, "genderRatio",
-                                               _gender_ratio_str(int(gr)),
+                                               gender_to_c(int(gr)),
                                                species_const)
 
                     # String-constant fields
@@ -17624,18 +17803,18 @@ QTabBar::tab:hover:!selected {
 
                 def _shared(sp, sym):
                     """Another species uses the same list, so writing it
-                    would change that one too. A form pointing at its base's
-                    list follows the base on purpose, so it does not count
-                    when the base is edited; nor does the unused
-                    SPECIES_NONE row (vanilla fills it with a real list)."""
-                    others = {o for o, s in sp_to_sym.items()
-                              if s == sym and o not in (sp, "SPECIES_NONE")}
-                    if others:
-                        from core.innate_patch import form_species_consts
-                        forms = form_species_consts(root)
-                        if sp not in forms:
-                            others -= set(forms)
-                    return bool(others)
+                    would change that one too. A form of THIS species that
+                    points at its list follows it on purpose, so it does not
+                    count; nor does the unused SPECIES_NONE row (vanilla
+                    fills it with a real list)."""
+                    species = self.source_data.data.get("species_data")
+                    rec = (getattr(species, "data", None) or {}).get(sp) or {}
+                    own_forms = {f for f, r in (rec.get("forms") or {}).items()
+                                 if not (isinstance(r, dict)
+                                         and r.get("linked"))}
+                    return any(s == sym and o not in own_forms
+                               and o not in (sp, "SPECIES_NONE")
+                               for o, s in sp_to_sym.items())
 
                 from core.move_enums import read_move_enums
                 move_max = read_move_enums(root).learnset_move_max
@@ -17713,130 +17892,34 @@ QTabBar::tab:hover:!selected {
                     "level_up_learnsets.h write failed")
                 failed.append("level_up_learnsets.h")
 
-        # ── TM/HM learnsets ─────────────────────────────────────────
-        tm_path = os.path.join(root, "src", "data", "pokemon", "tmhm_learnsets.h")
-        tm_changed = set(_changed_species({"TM", "HM"}))
-        if os.path.isfile(tm_path) and tm_changed:
+        # ── TM/HM and tutor learnsets ───────────────────────────────
+        # However the project stores them (core/teaching.py). Only the
+        # edited species' rows are rewritten.
+        from core.teaching import load_teaching, write_source
+        teach = load_teaching(root)
+        for methods, table, rewrite, what in (
+                ({"TM", "HM"}, teach.machine_table, teach.rewrite_machines,
+                 "TM/HM"),
+                ({"TUTOR"}, teach.tutor_table, teach.rewrite_tutors,
+                 "tutor moves")):
+            edited = _changed_species(methods)
+            if not edited:
+                continue
+            if not table:
+                if table.path:
+                    # Stored in a form this cannot write: say so.
+                    refused += [f"{sp} ({what})" for sp in edited]
+                continue
             try:
-                tm_text, eol = _read(tm_path)
-
-                def _rebuild_tm_expr(sp):
-                    entries = [e for e in species_moves.get(sp, []) if _method(e) in ("TM", "HM")]
-                    tokens = []
-                    for e in entries:
-                        kind = str(e.get("value") or "").strip().upper()
-                        mv = str(e.get("move") or "MOVE_NONE")
-                        base = mv[len("MOVE_"):] if mv.startswith("MOVE_") else mv
-                        if kind:
-                            tokens.append(f"TMHM({kind}_{base})")
-                    if not tokens:
-                        return "TMHM_LEARNSET(0)"
-                    return ("TMHM_LEARNSET(" +
-                            f"{eol}                                        | ".join(sorted(tokens)) +
-                            ")")
-
-                def _tm_sub(m):
-                    nonlocal total
-                    sp = m.group(1)
-                    if sp not in tm_changed:
-                        return m.group(0)
-                    inner = m.group(2)
-                    if any(t.strip() and t.strip() != "0"
-                           and not re.fullmatch(r"TMHM\(\w+\)", t.strip())
-                           for t in inner.split("|")):
-                        refused.append(f"{sp} (TM/HM)")
-                        return m.group(0)
-                    total += 1
-                    return f"[{sp}]        = {_rebuild_tm_expr(sp)},"
-
-                tm_text = re.sub(
-                    r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*TMHM_LEARNSET\(((?:.|\n)*?)\)\,",
-                    _tm_sub,
-                    tm_text,
-                )
-                write_text_if_changed(tm_path, tm_text)
+                text, done, left = rewrite(
+                    {sp: species_moves[sp] or [] for sp in edited})
+                write_source(table.path, text)
+                total += len(done)
+                refused += [f"{sp} ({what})" for sp in left]
             except Exception:
                 logging.getLogger(__name__).exception(
-                    "tmhm_learnsets.h write failed")
-                failed.append("tmhm_learnsets.h")
-
-        # ── Tutor learnsets ─────────────────────────────────────────
-        tut_path = os.path.join(root, "src", "data", "pokemon", "tutor_learnsets.h")
-        tut_changed = set(_changed_species({"TUTOR"}))
-        if os.path.isfile(tut_path) and tut_changed:
-            try:
-                tut_text, eol = _read(tut_path)
-
-                # Valid tutor moves = the RHS of the engine's sTutorMoves[] table. A
-                # move without a TUTOR_MOVE_* constant can't be written as TUTOR(<it>)
-                # (undefined symbol → build break), so filter those out.
-                valid_tutor = set()
-                _tm = re.search(
-                    r"sTutorMoves\s*\[[^\]]*\]\s*=\s*\{(.*?)\}\s*;", tut_text, re.DOTALL)
-                if _tm:
-                    valid_tutor = set(re.findall(r"=\s*(MOVE_[A-Z0-9_]+)", _tm.group(1)))
-
-                # Only patch the sTutorLearnsets array, not sTutorMoves
-                # Split at the array declaration
-                tut_arr_start = tut_text.find("sTutorLearnsets[]")
-                if tut_arr_start != -1:
-                    tut_header = tut_text[:tut_arr_start]
-                    tut_body = tut_text[tut_arr_start:]
-
-                    def _rebuild_tutor_line(sp, on_disk=()):
-                        # A move already written for this species stays even
-                        # when it is not in sTutorMoves: the project builds
-                        # it some other way, and dropping it would delete
-                        # the user's data. Only a NEW unlisted move is left
-                        # out (it stays in the project data).
-                        entries = [e for e in species_moves.get(sp, []) if _method(e) == "TUTOR"]
-                        seen = []
-                        for e in entries:
-                            mv = e.get("move")
-                            if (mv and (not valid_tutor or mv in valid_tutor
-                                        or mv in on_disk)
-                                    and mv not in seen):
-                                seen.append(mv)
-                        if not seen:
-                            return " 0"
-                        return " " + f"{eol}                         | ".join(
-                            f"TUTOR({mv})" for mv in sorted(seen))
-
-                    def _tut_sub(m):
-                        nonlocal total
-                        sp = m.group(1)
-                        if sp not in tut_changed:
-                            return m.group(0)
-                        value = m.group(0).split("=", 1)[1].rstrip(",")
-                        if any(t.strip() and t.strip() != "0"
-                               and not re.fullmatch(r"TUTOR\(MOVE_\w+\)", t.strip())
-                               for t in value.split("|")):
-                            refused.append(f"{sp} (tutor moves)")
-                            return m.group(0)
-                        on_disk = set(re.findall(r"TUTOR\((MOVE_\w+)\)", value))
-                        new_line = f"[{sp}] ={_rebuild_tutor_line(sp, on_disk)},"
-                        if new_line != m.group(0):
-                            total += 1
-                        return new_line
-
-                    # Match every species entry in the bitfield array —
-                    # single-line, multi-line (DOTALL, non-greedy to the
-                    # terminating comma) and `= 0,`. Only the edited species
-                    # are rewritten. tut_body starts at sTutorLearnsets[], so
-                    # this never touches the sTutorMoves table.
-                    tut_body = re.sub(
-                        r"\[(SPECIES_[A-Z0-9_]+)\]\s*=\s*.*?,",
-                        _tut_sub,
-                        tut_body,
-                        flags=re.DOTALL,
-                    )
-                    tut_text = tut_header + tut_body
-
-                write_text_if_changed(tut_path, tut_text)
-            except Exception:
-                logging.getLogger(__name__).exception(
-                    "tutor_learnsets.h write failed")
-                failed.append("tutor_learnsets.h")
+                    "%s write failed", table.path)
+                failed.append(os.path.basename(table.path))
 
         # ── Egg moves ───────────────────────────────────────────────
         egg_path = os.path.join(root, "src", "data", "pokemon", "egg_moves.h")

@@ -635,6 +635,8 @@ bool8 TryInBattleFormChange(u8 battler)
 
     if (gBattleMons[battler].hp == 0)
         return FALSE;                   // a fainted battler never morphs
+    if (gBattleMons[battler].status2 & STATUS2_TRANSFORMED)
+        return FALSE;                   // it has another monster's species: its own must not be overwritten
     if (forms == NULL)
         return FALSE;                   // not a form-capable species
     base = forms[0];
@@ -647,7 +649,11 @@ bool8 TryInBattleFormChange(u8 battler)
     // genuinely reactive triggers below (status / weather / HP threshold) revert when their condition ends.
     for (i = 0; t[i].method != FORM_CHANGE_END; i++)
         if (t[i].targetSpecies == species
-            && (t[i].method == FORM_CHANGE_ITEM_USE
+            && (t[i].method == FORM_CHANGE_ITEM_HOLD        // these four are decided outside battle
+             || t[i].method == FORM_CHANGE_TIME_OF_DAY
+             || t[i].method == FORM_CHANGE_WEATHER
+             || t[i].method == FORM_CHANGE_FLAG
+             || t[i].method == FORM_CHANGE_ITEM_USE
              || t[i].method == FORM_CHANGE_BATTLE_KO
              || t[i].method == FORM_CHANGE_BATTLE_MOVE
              || t[i].method == FORM_CHANGE_BATTLE_TURN
@@ -911,6 +917,27 @@ def _in_battle_forms_c_for(have):
             .replace("/*__FORM_ABILITY_HOOKS__*/\n", _form_ability_hooks(have)))
 
 
+# What the template gained later: without these it is the file PorySuite wrote
+# before, which is upgraded instead of taken for the project's own.
+_IN_BATTLE_LATER_ADDITIONS = (
+    ("    if (gBattleMons[battler].status2 & STATUS2_TRANSFORMED)\n"
+     "        return FALSE;                   // it has another monster's species: its own must not be overwritten\n",
+     ""),
+    ("            && (t[i].method == FORM_CHANGE_ITEM_HOLD        // these four are decided outside battle\n"
+     "             || t[i].method == FORM_CHANGE_TIME_OF_DAY\n"
+     "             || t[i].method == FORM_CHANGE_WEATHER\n"
+     "             || t[i].method == FORM_CHANGE_FLAG\n"
+     "             || t[i].method == FORM_CHANGE_ITEM_USE\n",
+     "            && (t[i].method == FORM_CHANGE_ITEM_USE\n"),
+)
+
+
+def _before_later_additions(text):
+    for new, old in _IN_BATTLE_LATER_ADDITIONS:
+        text = text.replace(new, old)
+    return text
+
+
 # sha256 of every in_battle_forms.c an earlier PorySuite release wrote whole
 # (no project-dependent parts): v0.1.28b's template, before the ability hooks.
 _EARLIER_IN_BATTLE_FORMS_SHA256 = frozenset({
@@ -928,9 +955,12 @@ def _in_battle_forms_c_was_ours(text):
     digest = hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
     if digest in _EARLIER_IN_BATTLE_FORMS_SHA256:
         return True
-    return any(text == _in_battle_forms_c_for(set(sub))
-               for r in range(len(_FORM_CHANGE_ABILITIES) + 1)
-               for sub in itertools.combinations(_FORM_CHANGE_ABILITIES, r))
+    for r in range(len(_FORM_CHANGE_ABILITIES) + 1):
+        for sub in itertools.combinations(_FORM_CHANGE_ABILITIES, r):
+            ours = _in_battle_forms_c_for(set(sub))
+            if text in (ours, _before_later_additions(ours)):
+                return True
+    return False
 
 
 # DoBattlerEndTurnEffects per-battler state machine: add ENDTURN_FORM_CHANGE just before
@@ -1317,6 +1347,28 @@ def _patch_battle_ability_hooks(project_root):
     return changed
 
 
+def has_own_form_engine(project_root):
+    """True when the project changes forms with code of its own.
+
+    Its ``struct SpeciesInfo`` already has form-change tables, but the
+    functions PorySuite's engine is called by are not declared: the project
+    replaced that engine, or never had it (pokeemerald-expansion's layout).
+    Its tables are still read and edited; its code is left alone."""
+    pokemon_h = os.path.join(project_root, "include", "pokemon.h")
+    if not os.path.isfile(pokemon_h):
+        return False
+    text = _read(pokemon_h)
+    if _STRUCT_MARKER not in text or _FIELD_MARKER not in text:
+        return False
+    if "TryInBattleFormChange" in text or any(p in text for p in _OBSOLETE_PROTOS):
+        return False
+    in_battle_c = os.path.join(project_root, "src", "in_battle_forms.c")
+    if os.path.isfile(in_battle_c):
+        return "TryInBattleFormChange" not in _read(in_battle_c)
+    # PorySuite's engine before it had an in-battle part is upgraded.
+    return _PROTO_MARKER not in text
+
+
 def apply_form_change_system(project_root):
     """Apply Layer B form-change infrastructure to *project_root*.
 
@@ -1333,6 +1385,8 @@ def apply_form_change_system(project_root):
 
     if not os.path.isfile(pokemon_h):
         raise FileNotFoundError(f"form-change patch: missing {pokemon_h}")
+    if has_own_form_engine(project_root):
+        return {"_unhooked": []}
     # Generated whole files (Layer A's form_species.c included): refuse up
     # front, before Layer A or anything else is written, when the project has
     # edited one (or owns a same-named file) and the user has not chosen to

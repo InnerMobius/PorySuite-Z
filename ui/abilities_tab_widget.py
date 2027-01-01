@@ -1130,7 +1130,7 @@ class AbilityDetailPanel(QWidget):
                                current_params: dict = None):
         """Rebuild the parameter widgets for a battle effect template."""
         from core.ability_effect_templates import (
-            BATTLE_TEMPLATE_MAP, param_choices)
+            BATTLE_TEMPLATE_MAP, param_choices, value_label)
         self._clear_param_combos(self._battle_params_layout,
                                  self._battle_param_combos)
         tmpl = BATTLE_TEMPLATE_MAP.get(template_id)
@@ -1157,7 +1157,7 @@ class AbilityDetailPanel(QWidget):
                         cmb.setCurrentIndex(i)
                         break
                 else:  # the project's own value, shown as it is
-                    cmb.addItem(str(cur_val), cur_val)
+                    cmb.addItem(value_label(param, cur_val), cur_val)
                     cmb.setCurrentIndex(cmb.count() - 1)
             cmb.currentIndexChanged.connect(self._on_battle_param_changed)
             self._battle_params_layout.addRow(
@@ -1168,7 +1168,7 @@ class AbilityDetailPanel(QWidget):
                               current_params: dict = None):
         """Rebuild the parameter widgets for a field effect template."""
         from core.ability_effect_templates import (
-            FIELD_TEMPLATE_MAP, param_choices)
+            FIELD_TEMPLATE_MAP, param_choices, value_label)
         self._clear_param_combos(self._field_params_layout,
                                  self._field_param_combos)
         tmpl = FIELD_TEMPLATE_MAP.get(template_id)
@@ -1188,7 +1188,7 @@ class AbilityDetailPanel(QWidget):
                         cmb.setCurrentIndex(i)
                         break
                 else:  # the project's own value, shown as it is
-                    cmb.addItem(str(cur_val), cur_val)
+                    cmb.addItem(value_label(param, cur_val), cur_val)
                     cmb.setCurrentIndex(cmb.count() - 1)
             cmb.currentIndexChanged.connect(self._on_field_param_changed)
             self._field_params_layout.addRow(

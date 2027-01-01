@@ -182,6 +182,36 @@ def _parse_item_icon_full(project_path: str):
     return item_syms, icon_choices, sym_to_png, icon_to_default_pal
 
 
+def _parse_item_palettes(project_path: str) -> dict[str, str]:
+    """{gItemIconPalette_X: abs .pal path} from src/data/graphics/items.h."""
+    path = os.path.join(project_path, "src", "data", "graphics", "items.h")
+    try:
+        text = open(path, encoding="utf-8", errors="surrogateescape").read()
+    except OSError:
+        return {}
+    return {
+        m.group(1): os.path.join(project_path, m.group(2) + ".pal")
+        for m in re.finditer(
+            r'(\w+)\[\]\s*=\s*INCBIN_U\d+\("([^"]+)\.gbapal(?:\.lz)?"\)', text)
+    }
+
+
+def _stem(path: str) -> str:
+    return os.path.splitext(os.path.basename(path))[0]
+
+
+def _item_pixmap(png_path: str, pal_path: str = "") -> QPixmap | None:
+    """An item icon in the palette the icon table gives it. Several items can
+    share one picture and differ only in the palette (the TM discs), so the
+    picture's name does not always tell which palette to use."""
+    bus = _get_palette_bus()
+    colors = []
+    if pal_path and _stem(pal_path) != _stem(png_path):
+        colors = bus.ensure_item_palette_file(pal_path, _stem(pal_path))
+    return load_sprite_pixmap(
+        png_path, colors or bus.ensure_item_palette_from_png(png_path))
+
+
 def write_item_icon_entry(
     project_path: str, item_const: str, icon_sym: str, palette_sym: str
 ) -> bool:
@@ -483,6 +513,46 @@ def _card(title: str) -> tuple[QGroupBox, QFormLayout]:
     return box, form
 
 
+class _NamePicker(QComboBox):
+    """The names of the numbers a spin box can hold, for a field whose number
+    stands for a constant. Hidden for a field without names."""
+
+    def __init__(self, spin: QSpinBox, parent: QWidget | None = None):
+        super().__init__(parent)
+        self._spin = spin
+        self.setVisible(False)
+        self.activated.connect(self._on_picked)
+        spin.valueChanged.connect(self._show_value)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+    def set_names(self, names: list[tuple[str, int]]) -> None:
+        self.clear()
+        for name, value in names:
+            if self._spin.minimum() <= value <= self._spin.maximum():
+                self.addItem(name, value)
+        self.setVisible(self.count() > 0)
+        self._show_value()
+
+    def _show_value(self, *_):
+        # No entry for a number without a name: it is shown as it is.
+        self.setCurrentIndex(self.findData(self._spin.value()))
+
+    def _on_picked(self, index: int) -> None:
+        self._spin.setValue(self.itemData(index))
+
+
+def _spin_with_names(spin: QSpinBox) -> tuple[QWidget, _NamePicker]:
+    box = QWidget()
+    row = QHBoxLayout(box)
+    row.setContentsMargins(0, 0, 0, 0)
+    picker = _NamePicker(spin, box)
+    row.addWidget(spin)
+    row.addWidget(picker, 1)
+    return box, picker
+
+
 def _lbl(text: str) -> QLabel:
     l = QLabel(text)
     l.setStyleSheet("color: #777777; font-size: 11px;")
@@ -509,6 +579,7 @@ class ItemDetailPanel(QWidget):
         # set_name_limit() overrides it from the loaded project's source.
         self._name_limit = 13
         self._sym_to_png: dict[str, str] = {}
+        self._pal_files: dict[str, str] = {}
         self._icon_to_default_pal: dict[str, str] = {}
         self._current_icon_path: str = ""
         self.setStyleSheet(_FIELD_SS)
@@ -699,16 +770,17 @@ class ItemDetailPanel(QWidget):
         self.f_holdEffect = QComboBox()
         self.f_holdEffect.setEditable(True)
         self.f_holdEffect.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
-        for he in HOLD_EFFECT_CHOICES:
-            self.f_holdEffect.addItem(he)
+        self._hold_effects: dict = {}
         hold_form.addRow(_lbl("Effect"), self.f_holdEffect)
 
         self.f_holdEffectParam = QSpinBox()
         self.f_holdEffectParam.setRange(0, 255)
-        self.f_holdEffectParam.setToolTip(
-            "Effect-specific parameter (e.g. HP threshold for RESTORE_HP)"
-        )
-        hold_form.addRow(_lbl("Param"), self.f_holdEffectParam)
+        param_box, self._param_names = _spin_with_names(self.f_holdEffectParam)
+        hold_form.addRow(_lbl("Param"), param_box)
+        self._hold_note = QLabel()
+        self._hold_note.setWordWrap(True)
+        self._hold_note.setStyleSheet("color: #888;")
+        hold_form.addRow(self._hold_note)
 
         # Only for projects that have a Fling table (see core/item_fling.py)
         self.f_fling = QSpinBox()
@@ -716,6 +788,7 @@ class ItemDetailPanel(QWidget):
         self._fling_touched = False
         hold_form.addRow(_lbl("Fling Power"), self.f_fling)
         self._hold_form = hold_form
+        hold_form.setRowVisible(self._hold_note, False)
         self.set_fling_table(None)
 
         root.addWidget(hold_card)
@@ -778,8 +851,8 @@ class ItemDetailPanel(QWidget):
 
         self.f_secondaryId = QSpinBox()
         self.f_secondaryId.setRange(0, 255)
-        self.f_secondaryId.setToolTip("Secondary ID (rod tier, etc.)")
-        prop_form.addRow(_lbl("Secondary ID"), self.f_secondaryId)
+        secondary_box, self._secondary_names = _spin_with_names(self.f_secondaryId)
+        prop_form.addRow(_lbl("Secondary ID"), secondary_box)
 
         root.addWidget(prop_card)
         root.addStretch(1)
@@ -790,6 +863,7 @@ class ItemDetailPanel(QWidget):
         self.f_fieldUseFunc.currentTextChanged.connect(self._emit)
         self.f_battleUseFunc.currentTextChanged.connect(self._emit)
         self.f_holdEffect.currentTextChanged.connect(self._emit)
+        self.f_holdEffect.currentTextChanged.connect(self._show_hold_effect)
         self.f_type.currentTextChanged.connect(self._emit)
         for w in (self.f_price, self.f_holdEffectParam, self.f_battleUsage, self.f_secondaryId):
             w.valueChanged.connect(self._emit)
@@ -798,6 +872,46 @@ class ItemDetailPanel(QWidget):
         for w in (self.f_importance, self.f_registrability):
             w.checkStateChanged.connect(self._emit)
         self.f_icon_combo.currentIndexChanged.connect(self._on_icon_changed)
+        self.set_hold_effects([])
+
+    def set_hold_effects(self, effects) -> None:
+        """Offer the hold effects of the open project (``core.item_enums``
+        ``HoldEffect`` entries). An empty list means it declares none: the
+        built-in list is offered then."""
+        self._loading = True
+        try:
+            self._hold_effects = {e.name: e for e in effects}
+            self.f_holdEffect.clear()
+            self.f_holdEffect.addItems(list(self._hold_effects) or HOLD_EFFECT_CHOICES)
+            self._show_hold_effect()
+        finally:
+            self._loading = False
+
+    def _show_hold_effect(self, *_):
+        """What the project's own comment says about the chosen effect, and the
+        names of the numbers it takes."""
+        effect = self._hold_effects.get(self.f_holdEffect.currentText())
+        note = effect.note if effect else ""
+        self._hold_note.setText(note)
+        self._hold_form.setRowVisible(self._hold_note, bool(note))
+        values = effect.values if effect else {}
+        self._param_names.set_names(values.get("param") or values.get("holdEffectParam") or [])
+        self._secondary_names.set_names(values.get("secondaryId") or [])
+
+    @staticmethod
+    def _load_number(spin: QSpinBox, value, tip: str) -> None:
+        """Show a number. A value the project writes as text, or one the box
+        has no room for, is kept as it is and cannot be changed here."""
+        try:
+            number = int(value)
+        except (TypeError, ValueError):
+            number = None
+        fits = number is not None and spin.minimum() <= number <= spin.maximum()
+        spin.setEnabled(fits)
+        spin.setValue(number if fits else 0)
+        spin.setToolTip(tip if fits else
+                        f"Written as \"{value}\" in the project's item data, so "
+                        f"it is kept and can only be changed there.")
 
     def _emit(self, *_):
         if not self._loading:
@@ -844,7 +958,7 @@ class ItemDetailPanel(QWidget):
         if not sym:
             return
         png = self._sym_to_png.get(sym, "")
-        self.set_icon(png)
+        self.set_icon(png, self._pal_files.get(self.get_default_palette(sym), ""))
         self._current_icon_path = png
         self._dirty = True
         self.changed.emit()
@@ -858,10 +972,13 @@ class ItemDetailPanel(QWidget):
 
     def set_icon_choices(self, icon_choices: list[tuple[str, str]],
                          sym_to_png: dict[str, str],
-                         icon_to_default_pal: dict[str, str]):
+                         icon_to_default_pal: dict[str, str],
+                         pal_files: dict[str, str]):
         """Populate the icon picker combo.
         icon_choices: [(gItemIcon_Symbol, abs_png_path)]
+        pal_files: {gItemIconPalette_Symbol: abs_pal_path}
         """
+        self._pal_files = pal_files
         self._sym_to_png = sym_to_png
         self._icon_to_default_pal = icon_to_default_pal
         self.f_icon_combo.blockSignals(True)
@@ -874,10 +991,8 @@ class ItemDetailPanel(QWidget):
                 # Re-index through the live palette (bus-cached or
                 # disk-loaded) so mid-edit palette changes show up in
                 # the combo's icon thumbs.
-                pal = _get_palette_bus().ensure_item_palette_from_png(
-                    png_path,
-                )
-                pm = load_sprite_pixmap(png_path, pal)
+                pm = _item_pixmap(
+                    png_path, pal_files.get(icon_to_default_pal.get(sym, ""), ""))
                 if pm is not None and not pm.isNull():
                     pm = pm.scaled(
                         24, 24,
@@ -888,7 +1003,7 @@ class ItemDetailPanel(QWidget):
             self.f_icon_combo.addItem(icon, display, sym)
         self.f_icon_combo.blockSignals(False)
 
-    def set_icon(self, png_path: str | None):
+    def set_icon(self, png_path: str | None, pal_path: str = ""):
         """Display the item icon from a PNG path, or a placeholder if None.
 
         Re-indexes through the live .pal (RAM-cached edits first, then
@@ -896,8 +1011,7 @@ class ItemDetailPanel(QWidget):
         header immediately.
         """
         if png_path and os.path.isfile(png_path):
-            pal = _get_palette_bus().ensure_item_palette_from_png(png_path)
-            pm = load_sprite_pixmap(png_path, pal)
+            pm = _item_pixmap(png_path, pal_path)
             if pm is not None and not pm.isNull():
                 pm = pm.scaled(
                     self._ICON_SIZE, self._ICON_SIZE,
@@ -1088,13 +1202,13 @@ class ItemDetailPanel(QWidget):
         self._update_name_counter(self.f_name.text())
 
     def load_item(self, const: str, data: dict, icon_path: str | None = None,
-                  icon_sym: str | None = None):
+                  icon_sym: str | None = None, pal_path: str = ""):
         self._loading = True
         try:
             name = data.get("english") or data.get("name") or ""
             self._hdr_name.setText(name or const)
             self._hdr_const.setText(const)
-            self.set_icon(icon_path)
+            self.set_icon(icon_path, pal_path)
             self._current_icon_path = icon_path or ""
 
             # Select icon in combo. ALWAYS set it -- never leave the previous
@@ -1135,10 +1249,10 @@ class ItemDetailPanel(QWidget):
             else:
                 self.f_holdEffect.setCurrentText(he)
 
-            try:
-                self.f_holdEffectParam.setValue(int(data.get("holdEffectParam", 0)))
-            except (TypeError, ValueError):
-                self.f_holdEffectParam.setValue(0)
+            self._load_number(
+                self.f_holdEffectParam, data.get("holdEffectParam", 0),
+                "Number the effect works with (e.g. HP restored by RESTORE_HP)")
+            self._param_names.setEnabled(self.f_holdEffectParam.isEnabled())
 
             field_fn = str(data.get("fieldUseFunc") or "NULL")
             fi = self.f_fieldUseFunc.findText(field_fn)
@@ -1171,10 +1285,9 @@ class ItemDetailPanel(QWidget):
             self.f_importance.setChecked(bool(data.get("importance", 0)))
             self.f_registrability.setChecked(bool(data.get("registrability", 0)))
 
-            try:
-                self.f_secondaryId.setValue(int(data.get("secondaryId", 0)))
-            except (TypeError, ValueError):
-                self.f_secondaryId.setValue(0)
+            self._load_number(self.f_secondaryId, data.get("secondaryId", 0),
+                              "Secondary ID (rod tier, etc.)")
+            self._secondary_names.setEnabled(self.f_secondaryId.isEnabled())
 
         finally:
             self._loading = False
@@ -1216,14 +1329,16 @@ class ItemDetailPanel(QWidget):
         # convert real newlines back to the GBA literal \n separator
         d["description_english"] = self.f_description.toPlainText().replace("\n", "\\n")
         d["holdEffect"] = self.f_holdEffect.currentText()
-        d["holdEffectParam"] = keep(base, "holdEffectParam", self.f_holdEffectParam.value())
+        if self.f_holdEffectParam.isEnabled():
+            d["holdEffectParam"] = self.f_holdEffectParam.value()
         d["fieldUseFunc"] = self.f_fieldUseFunc.currentText() or "NULL"
         d["battleUsage"] = keep(base, "battleUsage", self.f_battleUsage.value())
         d["battleUseFunc"] = self.f_battleUseFunc.currentText() or "NULL"
         d["type"] = self._coerce_type_value(self.f_type.currentText())
         d["importance"] = keep(base, "importance", int(self.f_importance.isChecked()))
         d["registrability"] = keep(base, "registrability", int(self.f_registrability.isChecked()))
-        d["secondaryId"] = keep(base, "secondaryId", self.f_secondaryId.value())
+        if self.f_secondaryId.isEnabled():
+            d["secondaryId"] = self.f_secondaryId.value()
         return d
 
     def clear(self):
@@ -1327,7 +1442,7 @@ class ItemsTabWidget(QWidget):
             if self._current and self._detail is not None:
                 png = self._icons.get(self._current, "")
                 if png:
-                    self._detail.set_icon(png)
+                    self._detail.set_icon(png, self._pal_path_for(self._current))
         except Exception:
             pass
 
@@ -1477,13 +1592,14 @@ class ItemsTabWidget(QWidget):
         # list, since the user's hack is not Kanto and may rename/add pockets
         # or reorder the item-type enum.
         from core.item_enums import (
-            parse_pockets, parse_item_types, parse_item_name_length,
+            parse_hold_effects, parse_pockets, parse_item_types,
         )
         src_pockets = parse_pockets(project_path) if project_path else []
         src_types = parse_item_types(project_path) if project_path else []
         pocket_choices = [(n, n) for n, _v in src_pockets]
         type_choices = [(n, n) for n, _i in src_types]
         self._detail.set_enum_choices(pocket_choices, type_choices)
+        self._detail.set_hold_effects(parse_hold_effects(project_path) if project_path else [])
 
         # Point the name field at this project's charmap. The limit is the
         # engine's name BUFFER in encoded bytes (ITEM_NAME_LENGTH, terminator
@@ -1513,7 +1629,8 @@ class ItemsTabWidget(QWidget):
             (self._item_syms, icon_choices,
              sym_to_png, icon_to_default_pal) = _parse_item_icon_full(project_path)
             self._detail.set_icon_choices(
-                icon_choices, sym_to_png, icon_to_default_pal
+                icon_choices, sym_to_png, icon_to_default_pal,
+                _parse_item_palettes(project_path),
             )
         else:
             self._item_syms = {}
@@ -1531,6 +1648,11 @@ class ItemsTabWidget(QWidget):
 
     # ── internal ──────────────────────────────────────────────────────────────
 
+    def _pal_path_for(self, const: str) -> str:
+        """The .pal file the icon table names for this item ("" = none)."""
+        syms = self._item_syms.get(const)
+        return self._detail._pal_files.get(syms[1], "") if syms else ""
+
     def _icon_for(self, const: str) -> QIcon:
         """Resolve the list-row thumbnail for an ITEM_*.
 
@@ -1543,8 +1665,7 @@ class ItemsTabWidget(QWidget):
             return self._icon_cache[const]
         png = self._icons.get(const, "")
         if png and os.path.isfile(png):
-            pal = _get_palette_bus().ensure_item_palette_from_png(png)
-            pm = load_sprite_pixmap(png, pal)
+            pm = _item_pixmap(png, self._pal_path_for(const))
             if pm is not None and not pm.isNull():
                 pm = pm.scaled(
                     self._LIST_ICON, self._LIST_ICON,
@@ -1603,6 +1724,7 @@ class ItemsTabWidget(QWidget):
             const, data,
             icon_path=self._icons.get(const),
             icon_sym=icon_sym,
+            pal_path=self._pal_path_for(const),
         )
         if self._fling is not None:
             key = self._fling_key(const)
@@ -1784,10 +1906,12 @@ class ItemsTabWidget(QWidget):
         # set_icon's `ensure_item_palette_from_png` would return a stale
         # cached palette and the header would render the old colours.
         try:
-            _get_palette_bus().set_item_palette(icon_png, colors)
+            own = not pal_pal or _stem(pal_pal) == _stem(icon_png)
+            _get_palette_bus().set_item_palette(
+                icon_png if own else _stem(pal_pal), colors)
         except Exception:
             pass
-        self._detail.set_icon(icon_png)
+        self._detail.set_icon(icon_png, pal_pal)
 
         msg = (
             f"Icon imported for {const}.\n\n"
