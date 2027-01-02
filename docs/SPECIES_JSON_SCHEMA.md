@@ -265,7 +265,7 @@ Says whether the reference tables are complete. The import ignores it.
 | `complete` | `true` when nothing below needs attention |
 | `exported` | how many moves, abilities and items the tables hold (the empty "none" entry included) |
 | `used_but_not_listed` | moves, abilities or items that a species, machine or tutor uses, but the tables lack |
-| `changed_since_opening` | what changed in the project's files after the project was opened and is not in this file; `null` when it was not checked |
+| `changed_since_opening` | what changed in the project's files after the project was opened and is not in this file (only the exported species and the shared tables); `null` when it was not checked |
 | `defined_without_data` | constants the source defines that have no data; unused item numbers are normal and do not make a file incomplete |
 | `not_defined_in_source` | entries whose constant the source does not define |
 

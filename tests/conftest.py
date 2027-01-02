@@ -231,6 +231,8 @@ def pytest_runtest_protocol(item, nextitem):
     _restore(env)
     try:
         yield
+        if nextitem is None or nextitem.getparent(pytest.Module) is not module:
+            _drop_watching_windows()
     finally:
         _restore(saved)
         _restore_path()
@@ -326,6 +328,74 @@ def _write_boundary():
         pytest.fail(
             f'{len(new)} write(s) outside the test sandbox were refused:\n'
             + _format_violations(new), pytrace=False)
+
+
+# ── nothing may wait for a click ───────────────────────────────────────────
+# A full run stood still for hours on 2027-01-01: a Piano Roll window
+# one file had left open noticed, during ANOTHER file's tests, that its song
+# folder was gone, and asked "Reload it here?" with nobody to answer.
+
+def _real_qt(name):
+    """The loaded PyQt6.<name>, or None (not loaded, or a stand-in)."""
+    mod = sys.modules.get('PyQt6.' + name)
+    return mod if getattr(mod, '__file__', None) else None
+
+
+#: How long a dialog may wait for an answer before the test fails.
+DIALOG_LIMIT_SECONDS = 20
+
+
+@pytest.fixture(autouse=True)
+def _no_waiting_dialog():
+    """Every test: a dialog nobody answers is dismissed, and fails the test
+    with the dialog's text instead of stopping the run."""
+    import time
+    core, widgets = _real_qt('QtCore'), _real_qt('QtWidgets')
+    app = widgets.QApplication.instance() if core and widgets else None
+    if app is None:
+        yield
+        return
+    stuck, seen = [], [None, 0.0]
+
+    def look():
+        try:
+            box = widgets.QApplication.activeModalWidget()
+            if box is None or box is not seen[0]:
+                seen[:] = [box, time.monotonic()]
+            elif time.monotonic() - seen[1] > DIALOG_LIMIT_SECONDS:
+                text = box.text() if hasattr(box, 'text') else ''
+                stuck.append(f'{type(box).__name__} "{box.windowTitle()}" '
+                             f'{text}'.strip())
+                seen[:] = [None, 0.0]
+                box.done(0) if hasattr(box, 'done') else box.close()
+        except RuntimeError:              # the dialog is already gone
+            seen[:] = [None, 0.0]
+
+    timer = core.QTimer()
+    timer.timeout.connect(look)
+    timer.start(1000)
+    yield
+    timer.stop()
+    if stuck:
+        pytest.fail('a dialog waited for an answer nobody could give (it may '
+                    'belong to a window an earlier test left open):\n  '
+                    + '\n  '.join(stuck), pytrace=False)
+
+
+def _drop_watching_windows():
+    """Destroy the windows a test file left behind that watch a folder."""
+    core, widgets = _real_qt('QtCore'), _real_qt('QtWidgets')
+    if not core or not widgets or widgets.QApplication.instance() is None:
+        return
+    for win in widgets.QApplication.topLevelWidgets():
+        try:
+            if not win.findChildren(core.QFileSystemWatcher):
+                continue
+            win.deleteLater()
+            core.QCoreApplication.sendPostedEvents(
+                win, core.QEvent.Type.DeferredDelete.value)
+        except RuntimeError:
+            continue                      # went with the window that owned it
 
 
 def pytest_runtest_teardown(item, nextitem):

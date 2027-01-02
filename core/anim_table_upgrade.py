@@ -207,13 +207,18 @@ def _parse_anim_max_frame(root: str) -> Dict[str, int]:
     found.  Walks every `sAnim_*` that the table references and looks
     inside its `ANIMCMD_FRAME(N, ...)` entries.  This is what tells us
     whether a sprite's current animations already cover frame 9.
+
+    The preset tables count as well when the project does not have them yet:
+    they are installed when a sprite is given one (ensure_preset_table).
     """
     path = os.path.join(
         root, "src", "data", "object_events", "object_event_anims.h"
     )
     if not os.path.isfile(path):
         return {}
-    text = _read(path)
+    # The project's own definition comes last, so it wins.
+    text = "\n".join((_generate_generic_loop_block(),
+                      _generate_directional_block(), _read(path)))
 
     # First pass: map each sAnim_* to its highest frame index.
     anim_max: Dict[str, int] = {}
@@ -816,6 +821,9 @@ def _rewrite_sprite_anims(
             f"could not find .anims field for {info_name} — "
             f"may be using a different field style or already upgraded"
         )
+    ok, msg = ensure_preset_table(root, new_table_name)
+    if not ok:
+        return False, msg
     if not _atomic_write_text(path, new_text):
         return False, f"failed to write {path}"
     return True, (
@@ -1189,8 +1197,8 @@ def ensure_random_cycle_anim_table(
 #     they're aimed at standard 10-frame NPC sheets where slot 9 is the
 #     VS-seeker emote pose.  Generic loops target sprites that have N (< 10)
 #     frames with no emote slot, so frames are dense from 0.
-#   - One shared definition lives in the project source forever — installed
-#     once via ensure_generic_loop_tables(root), idempotent on re-runs.
+#   - One shared definition lives in the project source, installed the first
+#     time a sprite is given one of them (ensure_preset_table).
 #   - Drive any sprite using a generic loop with MOVEMENT_TYPE_FRAME_CYCLE,
 #     same as per-sprite cycles.  The engine support is identical.
 
@@ -1455,6 +1463,27 @@ def ensure_directional_anim_tables(root: str) -> Tuple[bool, List[str]]:
         return False, [f"failed to write {anims_path}"]
     return True, [f"{action} no-mirror directional tables "
                   f"({len(_DIRECTIONAL_PRESETS)} presets)"]
+
+
+def ensure_preset_table(root: str, symbol: str) -> Tuple[bool, str]:
+    """Make sure *symbol* exists in the project when it is one of the preset
+    tables above. Called by whatever writes it into a sprite's ``.anims``;
+    offering the presets in a dropdown writes nothing. Any other table is the
+    project's own and none of this function's business."""
+    if directional_preset_frame_map(symbol) is not None:
+        install = ensure_directional_anim_tables
+    elif any(symbol == generic_loop_table_symbol(n, rnd)
+             for n in GENERIC_LOOP_FRAME_COUNTS for rnd in (False, True)):
+        install = ensure_generic_loop_tables
+    else:
+        return True, ""
+    path = os.path.join(
+        root, "src", "data", "object_events", "object_event_anims.h")
+    if os.path.isfile(path) and re.search(
+            r"\b" + re.escape(symbol) + r"\s*\[\]\s*=", _read(path)):
+        return True, ""
+    ok, msgs = install(root)
+    return ok, "; ".join(msgs)
 
 
 # ──────────────────── frame-cycle movement type ─────────────────────────────

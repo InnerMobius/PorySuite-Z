@@ -288,6 +288,14 @@ def create_overworld_sprite(
     # never binds to a vanilla WxH table with an incompatible layout.
     sub_name = geo.subsprite_symbol
 
+    from core.anim_table_upgrade import ensure_preset_table
+    ok, msg = ensure_preset_table(root, anim_table)
+    if not ok:
+        errors.append(f"Animation table: {msg}")
+        return False, applied, errors
+    if msg:
+        applied.append(msg)
+
     # Determine frame count from the imported (horizontal) PNG strip.
     try:
         from PyQt6.QtGui import QImage

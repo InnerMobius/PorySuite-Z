@@ -11,6 +11,7 @@ from collections import OrderedDict
 
 from core.pokemon_data_extractor_base import PokemonDataExtractor
 from . import gender_ratio, hoenn_dex
+from .pokedex_descriptions import game_revision, revision_texts
 from .move_source import read_battle_moves, read_descriptions
 from .utils import preprocess_c_file
 
@@ -447,9 +448,11 @@ def parse_pokedex_texts(util) -> dict[str, str]:
         print(f"Reading {os.path.abspath(path)}")
         with open(path, encoding="utf-8") as f:
             content = f.read()
-        for const, body in pattern.findall(content):
-            lines = re.findall(r'"([^"\\]*(?:\\.[^"\\]*)*)"', body, re.S)
-            text = "".join(lines)
+        found = [(const, "".join(re.findall(
+                     r'"([^"\\]*(?:\\.[^"\\]*)*)"', body, re.S)))
+                 for const, body in pattern.findall(content)]
+        found += revision_texts(content, game_revision(path)).items()
+        for const, text in found:
             text = text.replace("\r\n", "\n").replace("\r", "\n")
             text = text.replace("\\n", "\n")
             texts[const] = text

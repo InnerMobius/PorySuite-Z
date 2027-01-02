@@ -252,6 +252,68 @@ def test_files_changed_after_opening_are_reported(root):
     assert any("press F5" in w.message for w in plan.warnings)
 
 
+DEX_TEXT = "src/data/pokemon/pokedex_text_fr.h"
+
+
+def test_a_save_by_the_editor_is_not_a_change_from_outside(root):
+    """Import, save, export again in one session: nothing to refresh."""
+    m = H.load_manager(root)
+    w, MW = H.save_window(root, m)
+    doc = json.loads(sj.dumps(sj.export_species(m, root)))
+    rec = doc["species"][BULBA]
+    rec["pokedex_entry"]["description"] = "It naps in\nthe warm sun."
+    rec["pokedex_size"].update(height=12, weight=345)
+    rec["base_stats"]["baseHP"] = 77
+    rec["evolutions"][0]["param"] = 21
+    rec["egg_moves"].append({"move": "MOVE_POUND"})
+    rec["level_up_moves"].append({"level": 90, "move": "MOVE_POUND"})
+    plan = sj.plan_import(m, root, doc)
+    assert plan.ok, [p.text() for p in plan.errors]
+    assert sj.apply_import(m, root, plan) == [BULBA]
+    H.run_save(w, MW)
+    with open(os.path.join(root, DEX_TEXT), encoding="utf-8") as fh:
+        assert "It naps in" in fh.read()
+    assert sj.source_drift(m) == {}
+    assert sj.export_species(m, root)["source_check"]["complete"] is True
+
+
+def test_pokedex_text_changed_outside_is_still_reported(root):
+    m = H.load_manager(root)
+    path = os.path.join(root, DEX_TEXT)
+    with open(path, encoding="utf-8") as fh:
+        text = fh.read()
+    new, n = re.subn(r"(gBulbasaurPokedexText\[\] = _\(\s*\")", r"\1Zz ", text,
+                     count=1)
+    assert n == 1
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(new)
+    assert sj.source_drift(m)["pokedex"] == [BULBA]
+
+
+def test_only_changes_to_the_exported_species_are_reported(root):
+    m = H.load_manager(root)
+    _edit(root, "src/data/pokemon/species_info.h",
+          (".baseHP = 45", ".baseHP = 46"))            # Bulbasaur's comes first
+    drift = sj.source_drift(m)
+    assert drift["species_data"] == [BULBA]
+    mine = sj.export_species(m, root, [BULBA])
+    assert mine["source_check"]["changed_since_opening"] == {
+        "species_data": [BULBA]}
+    other = sj.export_species(m, root, ["SPECIES_PIDGEY"])
+    assert other["source_check"]["changed_since_opening"] == {}
+    assert sj.source_check_text(other["source_check"]) == ""
+    assert sj.export_species(m, root)["source_check"]["complete"] is False
+    def told(doc):
+        return any("press F5" in p.message for p in
+                   sj.plan_import(m, root, doc, drift=drift).warnings)
+    assert told(mine) and not told(other)
+    # the shared tables are in every export
+    _add_move(root)
+    other = sj.export_species(m, root, ["SPECIES_PIDGEY"])
+    assert other["source_check"]["changed_since_opening"]["moves"] == [
+        "MOVE_STAR_LANCE"]
+
+
 def test_the_editor_asks_before_writing_an_incomplete_export(
         root, tmp_path, monkeypatch):
     from PyQt6.QtWidgets import QDialog, QFileDialog

@@ -41,7 +41,7 @@ class _Panel:
     def entries(self):
         return [dict(e) for e in self.rows]
 
-    def load(self, who, choices, opts, entries, methods):
+    def load(self, who, choices, opts, entries, methods, fields, notes):
         self.rows = [dict(e) for e in entries]
 
 
@@ -58,6 +58,8 @@ def _stand(write_ok):
         _load_forms_tab = MW._load_forms_tab
         _flush_form_rules_for_save = MW._flush_form_rules_for_save
         _record_flush_errors = MW._record_flush_errors
+        _form_change_fields = MW._form_change_fields
+        _form_method_notes = staticmethod(MW._form_method_notes)
 
         def __init__(self):
             self.project_info = {}          # no folder: nothing is read

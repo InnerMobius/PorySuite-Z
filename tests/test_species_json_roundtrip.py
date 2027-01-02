@@ -169,11 +169,7 @@ def test_edits_apply_to_editor_data_and_save_writes_only_them(proj):
     with open(hdr, encoding="utf-8", newline="") as f:
         info_before = f.read()
     H.run_save(w, MW)
-    # The Pokedex description writer also lists vanilla's 25 OLD_UNOWN dex
-    # entries (no pokedex_entries.h entry) whenever Pokedex data is saved.
-    # Pre-existing and unrelated to the import (docs/BUGS.md, 2026-12-28).
-    assert [f for f in w._write_failures
-            if not f.startswith("NATIONAL_DEX_OLD_UNOWN_")] == []
+    assert w._write_failures == []
     with open(hdr, encoding="utf-8", newline="") as f:
         info_after = f.read()
     diff = [(a, b) for a, b in zip(info_before.splitlines(),

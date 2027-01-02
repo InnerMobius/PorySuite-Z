@@ -1129,7 +1129,9 @@ def source_drift(manager) -> dict[str, list[str]]:
 
     def compare(label, loaded, loaded_now, held, held_now):
         names = [k for k in dict.fromkeys([*loaded_now, *loaded])
-                 if not _same(loaded.get(k), loaded_now.get(k))
+                 if k != "SPECIES_NONE"     # never exported; its tables are
+                 # often another species' own
+                 and not _same(loaded.get(k), loaded_now.get(k))
                  and not _same(held.get(k), held_now.get(k))]
         if names:
             out[label] = names
@@ -1158,6 +1160,10 @@ def source_drift(manager) -> dict[str, list[str]]:
             continue
         held_now = extractor.refreshed(held)
         parts = _DRIFT_PARTS.get(key)
+        if key == "species_data":
+            base, base_now, held, held_now = (
+                {c: _without_copies(manager, rec) for c, rec in x.items()}
+                for x in (base, base_now, held, held_now))
         if parts is None:
             compare(key.removeprefix("pokemon_"), base, base_now, held,
                     held_now)
@@ -1168,6 +1174,34 @@ def source_drift(manager) -> dict[str, list[str]]:
                              for v in (x.get(part) or {} for x in
                                        (base, base_now, held, held_now))))
     return out
+
+
+def _without_copies(manager, rec):
+    """A species record without its second copies of the Pokedex entry and
+    the evolutions. They are filled in when the files are read and do not
+    follow an edit; both are compared through the data they are copied from."""
+    if not isinstance(rec, dict):
+        return rec
+    rec = {k: v for k, v in rec.items() if k != "pokedex"}
+    info = rec.get("species_info")
+    if isinstance(info, dict) and "pokemon_evolutions" in manager.data:
+        rec["species_info"] = {k: v for k, v in info.items()
+                               if k != "evolutions"}
+    if isinstance(rec.get("forms"), dict):
+        rec["forms"] = {c: _without_copies(manager, f)
+                        for c, f in rec["forms"].items()}
+    return rec
+
+
+def drift_for(d: _Data, drift: dict, species: Iterable[str]) -> dict:
+    """The part of *drift* that concerns *species*: what changed for other
+    species is left out. Shared tables (moves, items...) always count."""
+    mine = set(species)
+    mine |= {d.index[c][0] for c in mine if c in d.index}   # a form's base
+    out = {label: [n for n in names
+                   if not str(n).startswith("SPECIES_") or n in mine]
+           for label, names in drift.items()}
+    return {label: names for label, names in out.items() if names}
 
 
 #: Editor data made of several tables: table -> name in the report.
@@ -1308,7 +1342,8 @@ def export_species(manager, root: str, species: Iterable[str] | None = None,
     doc.update({
         "source_check": _source_check(
             d, facts, reference, records,
-            source_drift(manager) if check_source else None),
+            drift_for(d, source_drift(manager), chosen)
+            if check_source else None),
         "reference": reference,
         "reference_fingerprints": {k: fingerprint(v)
                                    for k, v in reference.items()},
@@ -1895,7 +1930,7 @@ def plan_import(manager, root: str, doc: Any, *,
     d = _Data(manager)
     c = _Checker(d, facts, plan)
 
-    for kind, names in (drift or {}).items():
+    for kind, names in drift_for(d, drift or {}, chosen).items():
         c.warn("", "", "reference", f"{len(names)} {kind.replace('_', ' ')} "
                "changed in the project's files after it was opened; press F5 "
                "and import again to check against them")

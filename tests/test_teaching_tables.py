@@ -8,6 +8,7 @@ project with 90 machines and 40 tutor moves built from lists.
 import difflib
 import json
 import os
+import re
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -380,16 +381,26 @@ def test_reports_hold_every_row(root):
          *r["egg_species"]}) for r in doc["moves"])
 
 
-def test_a_new_form_gets_rows_in_the_projects_own_style(root):
+def test_a_new_form_learns_what_its_base_learns(root):
+    """The rows a new form is created with: the base's own, in the project's
+    style, and that style's empty row when the base learns nothing."""
     from core import append_species as A
     with open(os.path.join(H.pm.VANILLA, "src", "pokemon_icon.c"),
               encoding="utf-8", newline="") as f:
         T._put(root, "src/pokemon_icon.c", f.read())
-    got = A._parse_base(root, T.EDGES)
     t = tt.load_teaching(root)
     fields = t.machine_table.style == tt.FIELDS
+    got = A._parse_base(root, T.EDGES)
     assert got["tutor"] == t.tutor_table.value_text(T.EDGES)
-    assert got["machines"] == ("{}" if fields else "TMHM_LEARNSET(0)")
+    assert got["machines"] == t.machine_table.value_text(T.EDGES)
+    learnt = t.machine_entries(T.EDGES)
+    assert learnt and all(
+        re.search(rf"(?:\b|_){e['move'][len('MOVE_'):]}\b", got["machines"])
+        for e in learnt)
+    none = "SPECIES_CATERPIE"
+    assert t.machine_entries(none) == []
+    assert "".join(A._parse_base(root, none)["machines"].split()) == (
+        "{}" if fields else "TMHM_LEARNSET(0)")
 
 
 # ── the stored move list follows the project ──────────────────────────────

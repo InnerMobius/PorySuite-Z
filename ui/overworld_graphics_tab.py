@@ -3643,26 +3643,9 @@ class OverworldGraphicsTab(QWidget):
             self._detail_anim_combo.blockSignals(True)
             self._detail_anim_combo.clear()
             try:
-                from core.anim_table_upgrade import (
-                    scan_anim_tables, ensure_generic_loop_tables,
-                    ensure_directional_anim_tables,
-                )
-                # Install (or refresh) the project-wide generic loop presets
-                # before scanning so the dropdown picks them up.  Idempotent
-                # by sentinel — does nothing on subsequent loads once the
-                # block matches the current generator output, so every
-                # sprite-edit session inherits a stable set of reusable
-                # tables for 2-8 frame idle cycles.
-                try:
-                    ensure_generic_loop_tables(project_root)
-                    # And the no-mirror directional (facing) tables, so the
-                    # dropdown offers a "faces 4 ways, never flips" option for
-                    # head-turner NPCs whose left isn't a mirror of their right.
-                    ensure_directional_anim_tables(project_root)
-                except Exception:
-                    # Non-fatal — the dropdown will simply not show the
-                    # generic presets if the install ever fails.
-                    pass
+                # Includes the preset loop and facing tables. Saving a sprite
+                # that uses one installs it; opening writes nothing.
+                from core.anim_table_upgrade import scan_anim_tables
                 for value, label in scan_anim_tables(project_root):
                     self._detail_anim_combo.addItem(label, value)
             except Exception:
@@ -5551,8 +5534,8 @@ class OverworldGraphicsTab(QWidget):
         Behaviour:
           - Anim is not a per-sprite cycle → no-op.
           - New frame count is in GENERIC_LOOP_FRAME_COUNTS (2..8) →
-            ensure_generic_loop_tables() is run, then .anims is
-            rewritten to sAnimTable_Loop{N}Sequential.
+            .anims is rewritten to sAnimTable_Loop{N}Sequential (which
+            installs that table when the project lacks it).
           - New frame count is outside that range → no-op; the user
             will see the broken state in the Animation dropdown and
             can fix it manually.  (Sticking them with a 9-frame
@@ -5569,13 +5552,7 @@ class OverworldGraphicsTab(QWidget):
         if not target_sym or target_sym == old_anim_table:
             return
         try:
-            from core.anim_table_upgrade import (
-                ensure_generic_loop_tables,
-                _rewrite_sprite_anims,
-            )
-            ok_loops, _msgs = ensure_generic_loop_tables(self._project_root)
-            if not ok_loops:
-                return
+            from core.anim_table_upgrade import _rewrite_sprite_anims
             info_name = ""
             entry = self._all_sprites.get(gfx_const)
             if entry is not None:

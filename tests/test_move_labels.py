@@ -22,7 +22,7 @@ for _p in (_ROOT, os.path.join(_ROOT, "core"), os.path.join(_ROOT, "tests")):
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest  # noqa: E402
-from PyQt6.QtCore import Qt  # noqa: E402
+from PyQt6.QtCore import QObject, Qt  # noqa: E402
 from PyQt6.QtGui import QColor  # noqa: E402
 from PyQt6.QtWidgets import (  # noqa: E402
     QApplication, QGridLayout, QTableWidget, QWidget,
@@ -190,11 +190,14 @@ _METHODS = [n for n in MW.__dict__ if "learnset" in n.lower() or "move_label" in
     "_TEACH_MOVE_ROLE", "_TEACH_FACTS_ROLE", "_edit_family_teaching",
     "_open_machine_assignments",
     # The Level-Up tab's "Plan the family's level-up moves..." button.
-    "_plan_family_level_up"]
+    "_plan_family_level_up",
+    # The note about a list the game would not read whole.
+    "_show_level_up_limits"]
 
 
 def _window(tmp_path):
-    w = type("Win", (), {n: MW.__dict__[n] for n in _METHODS})()
+    # A QObject like the real window: it owns the timers the page creates.
+    w = type("Win", (QObject,), {n: MW.__dict__[n] for n in _METHODS})()
     w.dirty = []
     w.setWindowModified = lambda *_a: w.dirty.append(1)
     w.page = QWidget()

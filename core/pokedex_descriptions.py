@@ -79,6 +79,12 @@ _BLOCK_RE = re.compile(
     re.S,
 )
 _STRING_RE = re.compile(r'"((?:[^"\\]|\\.)*)"', re.S)
+#: A block with preprocessor lines among its strings.
+_IF_BLOCK_RE = re.compile(
+    r"const\s+u8\s+(g\w+)\s*\[\]\s*=\s*_\("
+    r"((?:\s|\"(?:[^\"\\]|\\.)*\"|\#[^\n]*)+)\)\s*;")
+_REVISION_IF_RE = re.compile(
+    r"#\s*if\s+\(?\s*REVISION\s*(==|!=|>=|<=|>|<)\s*(\d+)\s*\)?\s*$")
 _POINTER_RE = re.compile(r"\.(?:unused)?[Dd]escription\s*=\s*(g\w+)\s*,")
 
 
@@ -102,6 +108,8 @@ class DescriptionPlan:
     new_blocks: dict[str, str] = field(default_factory=dict)
     #: human-readable reasons something was NOT written
     conflicts: list[str] = field(default_factory=list)
+    #: the game revision whose words the editor shows
+    revision: int = 0
 
     @property
     def is_empty(self) -> bool:
@@ -117,16 +125,100 @@ class DescriptionPlan:
 # Reading what is there
 # ---------------------------------------------------------------------------
 
-def parse_blocks(text: str) -> dict[str, str]:
+def game_revision(source_file: str) -> int:
+    """The revision the project builds, for a file in src/data/pokemon."""
+    root = os.path.abspath(source_file)
+    for _ in range(4):
+        root = os.path.dirname(root)
+    try:
+        with open(os.path.join(root, "config.mk"), encoding="utf-8",
+                  errors="replace") as fh:
+            found = re.findall(
+                r"^\s*GAME_REVISION\s*([:?]?)=\s*(\d+)", fh.read(), re.M)
+    except OSError:
+        return 0
+    fixed = [n for op, n in found if op != "?"]
+    return int(fixed[-1] if fixed else found[0][1]) if found else 0
+
+
+@dataclass
+class _IfBlock:
+    """A description worded differently per game revision::
+
+        const u8 gXxx[] = _(
+        #if REVISION == 0
+            "..."
+        #else
+            "..."
+        #endif
+            "...");
+    """
+    start: int
+    end: int
+    condition: str          # the #if line, as written
+    mine: list[str]         # string lines of the revision being built
+    others: list[str]       # string lines of the other revisions
+    mine_first: bool        # the #if half is the one being built
+
+
+def _if_blocks(text: str, revision: int) -> dict[str, _IfBlock]:
+    """Every block holding ONE plain ``#if REVISION`` choice. A block with
+    any other condition is left out: what it says cannot be known here."""
+    out: dict[str, _IfBlock] = {}
+    for m in _IF_BLOCK_RE.finditer(text):
+        if "#" not in _STRING_RE.sub("", m.group(2)):
+            continue
+        halves: tuple[list[str], list[str]] = ([], [])
+        into, condition, stage = (0, 1), None, 0
+        for line in m.group(2).splitlines():
+            line = line.strip()
+            word = line[1:].strip() if line.startswith("#") else None
+            if not line:
+                continue
+            if word is None:
+                for half in into:
+                    halves[half].append(line)
+            elif stage == 0 and _REVISION_IF_RE.match(line):
+                condition, into, stage = line, (0,), 1
+            elif stage == 1 and word.startswith("else"):
+                into, stage = (1,), 2
+            elif stage in (1, 2) and word.startswith("endif"):
+                into, stage = (0, 1), 3
+            else:
+                break
+        else:
+            if stage != 3:
+                continue
+            op, number = _REVISION_IF_RE.match(condition).groups()
+            number = int(number)
+            first = {"==": revision == number, "!=": revision != number,
+                     ">=": revision >= number, "<=": revision <= number,
+                     ">": revision > number, "<": revision < number}[op]
+            out[m.group(1)] = _IfBlock(
+                m.start(), m.end(), condition, halves[0 if first else 1],
+                halves[1 if first else 0], first)
+    return out
+
+
+def revision_texts(text: str, revision: int) -> dict[str, str]:
+    """symbol -> string content, as written between the quotes, of the blocks
+    that are worded per revision."""
+    return {sym: "".join("".join(_STRING_RE.findall(ln)) for ln in b.mine)
+            for sym, b in _if_blocks(text, revision).items()}
+
+
+def parse_blocks(text: str, revision: int = 0) -> dict[str, str]:
     """Every ``const u8 gXxx[] = _( ... );`` in *text*, as symbol -> plain text.
 
     The stored form escapes line breaks as a literal ``\\n`` inside the string
     pieces; this returns what the player would read, so it can be compared
-    against what the editor holds.
+    against what the editor holds. Of a block worded per revision, the words
+    of *revision*.
     """
     out: dict[str, str] = {}
-    for sym, body in _BLOCK_RE.findall(text):
-        joined = "".join(_STRING_RE.findall(body))
+    found = [(sym, "".join(_STRING_RE.findall(body)))
+             for sym, body in _BLOCK_RE.findall(text)]
+    for sym, joined in found + list(revision_texts(text, revision).items()):
         joined = joined.replace("\\n", "\n").replace('\\"', '"')
         joined = joined.replace("\\\\", "\\")
         out[sym] = joined
@@ -237,7 +329,8 @@ def _is_null_entry(const: str, entry) -> bool:
 
 
 def plan_descriptions(
-    natdex, entries_text: str, primary_text: str, *other_texts: str
+    natdex, entries_text: str, primary_text: str, *other_texts: str,
+    revision: int = 0
 ) -> DescriptionPlan:
     """Decide what to write for every entry in *natdex*.
 
@@ -252,18 +345,19 @@ def plan_descriptions(
     editor shows FireRed's text and LeafGreen's differs for 256 of them. They
     are still scanned, for name collisions and for whether a symbol exists.
     """
-    on_disk: dict[str, str] = parse_blocks(primary_text) if primary_text else {}
+    on_disk: dict[str, str] = (
+        parse_blocks(primary_text, revision) if primary_text else {})
     defined_anywhere = dict(on_disk)
     for t in other_texts:
         if t:
-            for sym, body in parse_blocks(t).items():
+            for sym, body in parse_blocks(t, revision).items():
                 defined_anywhere.setdefault(sym, body)
 
     taken = taken_symbols(entries_text, primary_text, *other_texts)
     pointed_at = referenced_symbols(entries_text)
     engine_pointer = description_pointers(entries_text)
 
-    plan = DescriptionPlan()
+    plan = DescriptionPlan(revision=revision)
     # symbol -> [(name, text)] for symbols shared by more than one creature
     shared_edits: dict[str, list[tuple[str, str]]] = {}
 
@@ -275,6 +369,8 @@ def plan_descriptions(
         if not isinstance(desired, str):
             desired = ""
         if const not in engine_pointer:
+            if not desired.strip():
+                continue        # a number without an entry, and no text for it
             plan.conflicts.append(
                 f"{const} is not in pokedex_entries.h, so its description "
                 "could not be written."
@@ -286,13 +382,22 @@ def plan_descriptions(
         if sym and sym != DUMMY:
             # Its own block already. Rewrite in place when the text moved.
             current = on_disk.get(sym)
-            if current is None and sym not in defined_anywhere:
+            if current is None and _same_text(
+                    defined_anywhere.get(sym, ""), desired):
+                continue        # not edited; its block cannot be read here
+            if current is None and sym in taken:
+                plan.conflicts.append(
+                    f"{const}: {sym} is written in a way PorySuite cannot "
+                    "edit, so its text was not written."
+                )
+                continue
+            if current is None:
                 plan.conflicts.append(
                     f"{const} points at {sym}, which is not defined in the "
                     "description text files, so its text was not written."
                 )
                 continue
-            if current is None or not _same_text(current, desired):
+            if not _same_text(current, desired):
                 plan.rewrites[sym] = desired
             continue
 
@@ -373,8 +478,10 @@ def render_block(symbol: str, text: str) -> str:
     return f"const u8 {symbol}[] = _(\n" + "\n".join(parts) + ");"
 
 
-def replace_block(text: str, symbol: str, new_text: str) -> str:
-    """Replace *symbol*'s block in place. Raises if it is not there."""
+def replace_block(text: str, symbol: str, new_text: str,
+                  revision: int = 0) -> str:
+    """Replace *symbol*'s block in place. Raises if it is not there. In a
+    block worded per revision the other revisions keep their words."""
     if symbol == DUMMY:
         raise DescriptionError(
             "Refusing to rewrite the shared placeholder description. "
@@ -383,6 +490,15 @@ def replace_block(text: str, symbol: str, new_text: str) -> str:
     for m in _BLOCK_RE.finditer(text):
         if m.group(1) == symbol:
             return text[:m.start()] + render_block(symbol, new_text) + text[m.end():]
+    block = _if_blocks(text, revision).get(symbol)
+    if block is not None:
+        head, body = render_block(symbol, new_text).split("\n", 1)
+        mine = [body[:-2]]                            # without the ");"
+        others = ["    " + ln for ln in block.others]
+        first, second = (mine, others) if block.mine_first else (others, mine)
+        new = "\n".join([head, block.condition, *first, "#else", *second,
+                         "#endif", ");"])
+        return text[:block.start] + new + text[block.end:]
     raise DescriptionError(
         f"The description block {symbol} could not be found, so nothing was "
         "changed. No engine file was modified."
@@ -465,11 +581,12 @@ def apply(
     new_texts: dict[str, str] = {}
     for key, content in text_files.items():
         updated = content
-        present = parse_blocks(content)
+        present = parse_blocks(content, plan.revision)
         if key == primary_key:
             for symbol, body in plan.rewrites.items():
                 if symbol in present:
-                    updated = replace_block(updated, symbol, body)
+                    updated = replace_block(updated, symbol, body,
+                                            plan.revision)
         missing = {s: b for s, b in plan.new_blocks.items() if s not in present}
         updated = append_blocks(updated, missing)
         new_texts[key] = updated
@@ -529,6 +646,7 @@ def write_descriptions(
         plan = plan_descriptions(
             natdex, originals[entries_path], originals[primary_path],
             *[originals[p] for p in paths[1:]],
+            revision=game_revision(primary_path),
         )
     except DescriptionError as exc:
         return WriteResult(failure=str(exc))
@@ -601,7 +719,7 @@ def verify(
             )
 
     for key, content in text_files.items():
-        blocks = parse_blocks(content)
+        blocks = parse_blocks(content, plan.revision)
         for symbol, body in plan.new_blocks.items():
             if symbol not in blocks:
                 raise DescriptionError(
